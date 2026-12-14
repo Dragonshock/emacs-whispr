@@ -92,56 +92,92 @@ bash scripts/install-helper.sh
 
 ```elisp
 ;; ~/.emacs.d/init.el
-(add-to-list 'load-path "~/path/to/emacs-whispr/code-root/emacs-whispr/lisp")
-(require 'whispr)
+(use-package whispr
+  :load-path "~/.emacs.d/site-lisp/emacs-whispr/lisp"  ; 换成你 clone 下来的仓库里的 lisp/ 目录
+  :custom
+  ;; —— ASR 引擎：改这一个字符串就能切换 ——
+  ;; "sensevoice"（默认，快，中英混说） / "whisper"（large-v3-turbo，更准更慢，Metal GPU）
+  (whispr-engine "sensevoice")
+  (whispr-language "auto")                             ; "zh" / "en" / "auto"
+  (whispr-hotwords '("张三" "Kubernetes" "Emacs"))     ; 术语表，提升专名识别
 
-;; 常用自定义项（都有合理默认值，按需调整）
-(setq whispr-engine "sensevoice")      ; 或 "whisper"（更准，更慢）
-(setq whispr-language "auto")          ; "zh" / "en" / "auto"
-(setq whispr-hotwords '("张三" "Kubernetes" "Emacs")) ; 术语表，提升专名识别
+  ;; —— 会议：同时录对方（电脑系统音频），并写整场混音 WAV 供回听 ——
+  (whispr-meeting-system-audio t)
+  (whispr-meeting-save-audio t)
 
-;; 会议默认同时录对方（电脑系统音频），并按句写 WAV 供回听
-(setq whispr-meeting-system-audio t)
-(setq whispr-meeting-save-audio t)
+  ;; —— 历史库与导出目录（默认值，写出来只为看得见）——
+  (whispr-db-path (expand-file-name "~/.whispr/whispr.db"))
+  (whispr-export-directory (expand-file-name "~/.whispr/exports"))
 
-;; 历史库与导出目录
-(setq whispr-db-path (expand-file-name "~/.whispr/whispr.db"))
-(setq whispr-export-directory (expand-file-name "~/.whispr/exports"))
+  ;; —— AI 纪要：本机 Ollama（OpenAI 兼容，不需要 key）——
+  (whispr-llm-base-url "http://127.0.0.1:11434/v1")
+  (whispr-llm-api-format 'openai-chat)
+  (whispr-llm-model "qwen2.5:7b")
+  (whispr-llm-api-key nil)
 
-;; AI 纪要：默认本机 Ollama（OpenAI 兼容）
-(setq whispr-llm-base-url "http://127.0.0.1:11434/v1")
-(setq whispr-llm-api-format 'openai-chat)
-(setq whispr-llm-model "qwen2.5:7b")
-
-;; 全局快捷键（可选）
-(global-set-key (kbd "C-c d") #'whispr-dictate)
-(global-set-key (kbd "C-c m") #'whispr-meeting)
-(global-set-key (kbd "C-c h") #'whispr-history)
-(global-set-key (kbd "C-c s") #'whispr-search)
+  :config
+  (global-set-key (kbd "C-c d") #'whispr-dictate)
+  (global-set-key (kbd "C-c m") #'whispr-meeting)
+  (global-set-key (kbd "C-c h") #'whispr-history)
+  (global-set-key (kbd "C-c s") #'whispr-search))
 ```
 
-换成 OpenAI / Anthropic 只需三行：
+想换引擎只改 `whispr-engine` 一处（`"sensevoice"` ⇄ `"whisper"`），记得先用
+`bash scripts/fetch-models.sh --whisper` 把 whisper 模型下好；两个引擎可以在不同次
+`M-x whispr-meeting` 之间自由来回切。
+
+换成云端或自建网关，只需改 `whispr-llm-*` 那一组：
 
 ```elisp
+;; Magpie 网关 / 任何 OpenAI 兼容网关（key 从环境变量或 auth-source 读，不写死在配置里）
+(setq whispr-llm-base-url "https://your-gateway.example.com/v1"
+      whispr-llm-api-format 'openai-chat
+      whispr-llm-model "deepseek-chat"
+      whispr-llm-api-key (lambda () (getenv "MAGPIE_API_KEY")))
+
 ;; OpenAI
 (setq whispr-llm-base-url "https://api.openai.com/v1"
       whispr-llm-api-format 'openai-chat
       whispr-llm-model "gpt-4o-mini"
-      whispr-llm-api-key "sk-...")        ; 也可以给函数，或 'auth-source
+      whispr-llm-api-key 'auth-source)   ; 用 auth-source 查找，不把 key 写进配置
 
 ;; Anthropic
 (setq whispr-llm-base-url "https://api.anthropic.com/v1"
       whispr-llm-api-format 'anthropic-messages
       whispr-llm-model "claude-sonnet-4-5"
-      whispr-llm-api-key 'auth-source)   ; 用 auth-source 查找，不把 key 写进配置
+      whispr-llm-api-key 'auth-source)
 ```
 
 `whispr-llm-api-key` 支持：`nil`（本地 Ollama 不需要）、明文字符串、返回字符串的函数、
-或符号 `auth-source`。
+或符号 `auth-source`。仓库和文档里不要放真实 key。
 
 ---
 
-## 五、全部命令
+## 五、数据自动保存（正文 + 纪要 + 原声）
+
+**不需要手动保存**。会议转写正文和 AI 纪要都在「生成 / 结束」的那一刻自动写进
+本机 SQLite 数据库 `~/.whispr/whispr.db`，重启 Emacs 后可全文检索、可原样还原。
+
+| 内容 | 何时写盘 | 写到哪里 |
+| --- | --- | --- |
+| 转写正文（元信息 + 逐句时间戳/说话人） | 点「停止」（`C-c C-s` / `M-x whispr-stop`）收尾时整场归档 | `~/.whispr/whispr.db` 的 `sessions` 表（会话行）+ `segments` 表（每句一行） |
+| AI 会议纪要 | `C-c C-g` 流式生成结束（或 `C-c C-k` 中断，保留已生成部分）时 | 同库 `sessions` 表按模板分列：`summary_meeting`（会议纪要）/ `summary_brief`（要点速览）/ `summary_polish`（口语润色） |
+| 原始混音录音（麦克风 + 系统音频） | 会议开始即开写，默认开启（`whispr-meeting-save-audio` = t） | `~/.whispr/audio/YYYYMMDD_HHMMSS.wav`（16 kHz 单声道，路径同时记进 `sessions.audio_path`） |
+
+要点：
+
+- 数据库路径由 `whispr-db-path` 控制（默认 `~/.whispr/whispr.db`），WAL 模式 + FTS5 全文索引；
+  `M-x whispr-doctor` 会显示它是否可用。
+- 三种纪要各占一列，同一场会议可以分别生成、互不覆盖；重新生成同一类型是整篇覆盖。
+- 原声目录由 `whispr-meeting-audio-directory` 控制（默认 `~/.whispr/audio`），
+  文件名格式 `YYYYMMDD_HHMMSS.wav`；也可以用 `whispr-meeting-audio` 强制指定文件。
+  关掉保存就设 `(setq whispr-meeting-save-audio nil)`，代价是无法再按 `RET` 回听原声。
+- 归档失败只会 `message` 提示，不影响退出转写；磁盘上已有数据不会被清掉。
+- 所有文件都在 `~/.whispr/` 下，不写系统目录。
+
+---
+
+## 六、全部命令
 
 | 命令 | 作用 |
 | --- | --- |
@@ -189,7 +225,7 @@ bash scripts/install-helper.sh
 
 ---
 
-## 六、典型工作流
+## 七、典型工作流
 
 1. `M-x whispr-meeting` 开始会议；`mode-line` 出现 `[REC 🎤▅▃▂▁ 🔊▂▁▁▁]` 电平条。
 2. 说话时先出现灰字（临时结果），停顿后定稿成
@@ -203,7 +239,7 @@ bash scripts/install-helper.sh
 
 ---
 
-## 七、自测
+## 八、自测
 
 ```bash
 cd code-root/emacs-whispr
@@ -227,7 +263,7 @@ ctest --test-dir build --output-on-failure
 
 ---
 
-## 八、目录结构
+## 九、目录结构
 
 ```
 code-root/emacs-whispr/
@@ -247,7 +283,7 @@ code-root/emacs-whispr/
 
 ---
 
-## 九、常见问题
+## 十、常见问题
 
 - **`M-x whispr-doctor` 里 `sqlite3` 显示不可用**：Emacs 编译时没有 `--with-sqlite3`，
   换成带 sqlite 的构建（macOS 官方 Emacs 29+ 默认带）。
