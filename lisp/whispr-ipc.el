@@ -108,16 +108,38 @@ nil 表示自动探测：优先仓库内 `build/whisper-core`（开发时的最�
 同步回复也从这里流过，所以异步监听不会漏掉任何一条。")
 
 ;; 命令 -> 期望的回复事件。没有列出的命令按“任意非流式事件”处理。
+;;
+;; 值是事件名（字符串）或 (事件名 状态名)：start / pause / resume / stop /
+;; transcribe_file 的回复都是一条 status 事件，必须连 state 一起匹配，
+;; 否则 loading_model / model_ready / transcribing 这些中途状态会被
+;; 误当成最终回复。
 (defconst whispr-ipc--reply-events
   '(("hello" . "hello")
     ("list_devices" . "devices")
     ("ping" . "pong")
-    ("shutdown" . "bye"))
+    ("shutdown" . "bye")
+    ("start" . ("status" "started"))
+    ("pause" . ("status" "paused"))
+    ("resume" . ("status" "resumed"))
+    ("stop" . ("status" "stopped"))
+    ("transcribe_file" . ("status" "transcribe_done")))
   "同步请求和回复事件的对应关系。")
 
 (defconst whispr-ipc--stream-events
   '("level" "partial" "final" "status")
   "流式事件：不是任何请求的回复，同步等待时必须跳过。")
+
+(defun whispr-ipc--reply-p (expected event)
+  "EVENT 是否就是 EXPECTED 描述的那条回复。
+
+EXPECTED 为 `any' 时永远返回 nil：只有 error 能结束等待（由调用方判断）。"
+  (let ((ev (plist-get event :ev)))
+    (cond
+     ((eq expected 'any) nil)
+     ((consp expected)
+      (and (equal ev (car expected))
+           (equal (plist-get event :state) (cadr expected))))
+     (t (equal ev expected)))))
 
 (defun whispr-ipc--expand (path)
   "展开 PATH 里的 ~ 与环境变量（不做远程文件处理）。"
@@ -316,9 +338,8 @@ stdio 模式下子进程会被结束。"
     (when (and (or (eq proc whispr-ipc-process)
                    (eq proc whispr-ipc--pending-proc))
                whispr-ipc--pending-expected
-               (let ((ev (plist-get event :ev)))
-                 (or (equal ev whispr-ipc--pending-expected)
-                     (equal ev "error"))))
+               (or (whispr-ipc--reply-p whispr-ipc--pending-expected event)
+                   (equal (plist-get event :ev) "error")))
       (setq whispr-ipc--pending-reply event))
     (with-demoted-errors "whispr-ipc 事件处理出错：%S"
       (run-hook-with-args 'whispr-ipc-events-functions event))))

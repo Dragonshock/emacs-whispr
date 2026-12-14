@@ -1,19 +1,430 @@
-;;; whispr.el --- emacs-whispr 入口与实机诊断  -*- lexical-binding: t; -*-
+;;; whispr.el --- emacs-whispr 入口：听写、会议、离线转写与诊断  -*- lexical-binding: t; -*-
 
 ;;; Commentary:
 
-;; M0-B 阶段本文件只提供 `M-x whispr-doctor` —— 实机验收入口。
-;; 它会（按需）拉起 WhisperCore.app，然后把 Emacs 能力、Helper 状态、
-;; TCC 权限与真实 CoreAudio 输入设备（UID + 名称 + 传输类型）摆出来。
+;; M1-B 的入口层，把「IPC 事件」翻译成「用户看得见的行为」：
 ;;
-;; 听写（whispr-dictate）与会议（whispr-meeting）在 M1 起加入本文件。
+;;   M-x whispr-dictate          在当前缓冲区光标处开始/结束实时听写
+;;   M-x whispr-meeting          新建 `*Whispr: MM-DD HH:MM*' 并开始会议转写
+;;   M-x whispr-stop             结束当前会话（核心会先把最后一句定稿）
+;;   M-x whispr-pause-or-resume  暂停/继续（暂停前同样先定稿）
+;;   M-x whispr-toggle-mute      静音/取消静音（静音时不采集、不报无声）
+;;   M-x whispr-transcribe-file  离线转写本地 WAV/MP3/FLAC
+;;   M-x whispr-doctor           实机诊断（Emacs 能力 / Helper / TCC / 设备）
+;;
+;; 事件全部来自 `whispr-ipc-events-functions'：level 驱动 mode-line 电平条，
+;; partial 走灰字 overlay，final 落进正文并带上时间戳属性。本文件只管会话
+;; 状态与命令；缓冲区排版在 `whispr-buffer'，会议模式在 `whispr-meeting'。
 
 ;;; Code:
 
-(require 'whispr-ipc)
 (require 'subr-x)
+(require 'whispr-ipc)
+(require 'whispr-buffer)
+(require 'whispr-meeting)
 
-;;; ============================== 环境探测 ==============================
+;;;; ============================== 用户可调项 ==============================
+
+(defcustom whispr-engine "sensevoice"
+  "start 时使用的 ASR 引擎。"
+  :type '(choice (const :tag "SenseVoice（默认，中英混说）" "sensevoice")
+                 (const :tag "Whisper（M3 起可用）" "whisper"))
+  :group 'whispr)
+
+(defcustom whispr-language "auto"
+  "识别语言：`zh'、`en' 或 `auto'。"
+  :type '(choice (const :tag "自动" "auto")
+                 (const :tag "中文" "zh")
+                 (const :tag "英文" "en"))
+  :group 'whispr)
+
+(defcustom whispr-mic-uid nil
+  "要使用的麦克风设备 UID；nil 表示用系统默认输入设备。"
+  :type '(choice (const :tag "系统默认" nil) string)
+  :group 'whispr)
+
+(defcustom whispr-start-timeout 30.0
+  "等待 `start' 回复（含首次加载模型）的最长秒数。"
+  :type 'number
+  :group 'whispr)
+
+(defcustom whispr-command-timeout 10.0
+  "等待 pause / resume / stop 等控制命令回复的最长秒数。"
+  :type 'number
+  :group 'whispr)
+
+(defcustom whispr-transcribe-timeout 600.0
+  "离线转写一个文件的最长等待秒数。"
+  :type 'number
+  :group 'whispr)
+
+(defcustom whispr-recordings-directory (expand-file-name "~/.whispr/recordings")
+  "原声 WAV 的保存目录（由 `whispr-meeting-save-audio' 控制是否保存）。"
+  :type 'directory
+  :group 'whispr)
+
+(defcustom whispr-meeting-save-audio t
+  "会议模式是否把 16 kHz 单声道原声写进 `whispr-recordings-directory'。
+
+保留原声才能在会议缓冲区里按 RET 回放核对（M2）。"
+  :type 'boolean
+  :group 'whispr)
+
+(defcustom whispr-dictation-save-audio nil
+  "听写模式是否也保存原声。默认不保存：随手记录不该悄悄落盘。"
+  :type 'boolean
+  :group 'whispr)
+
+(defconst whispr--fatal-error-codes
+  '("permission_microphone" "permission_system_audio"
+    "model_load" "audio_device" "audio_open" "engine"
+    "out_of_memory" "internal")
+  "出现这些错误时整个会话已经不可用，必须收尾。")
+
+;;;; ============================== 会话状态 ==============================
+
+(defvar whispr--session nil
+  "当前会话的 plist；nil 表示没有会话。
+
+键：:mode（dictation / meeting）、:buffer、:state（starting / running）、
+:paused（用户暂停）、:muted（用户静音）、:core-paused（核心实际采集状态）、
+:engine、:audio、:started、:last-error。")
+
+(defun whispr--sget (key)
+  "读当前会话的 KEY。"
+  (plist-get whispr--session key))
+
+(defun whispr--sput (key value)
+  "把当前会话的 KEY 设为 VALUE。"
+  (setq whispr--session (plist-put whispr--session key value)))
+
+(defun whispr--session-active-p ()
+  "是否有正在进行的转写会话。"
+  (and whispr--session t))
+
+(defun whispr--session-buffer ()
+  "当前会话的缓冲区；缓冲区已死则返回 nil。"
+  (let ((buffer (whispr--sget :buffer)))
+    (and (buffer-live-p buffer) buffer)))
+
+(defun whispr-connect (&optional transport)
+  "确保与 Helper 的连接并返回 process。
+
+TRANSPORT 为 nil 时用 `whispr-ipc-transport'；不过非交互（`emacs
+--batch'）且没有 Helper 在监听时会自动退回 `stdio'：批量测试与脚本化
+验收不该被 TCC / GUI 会话卡住。"
+  (or (whispr-ipc-connected-p)
+      (whispr-ipc-connect
+       (or transport
+           (if (and noninteractive (not (whispr-ipc-helper-running-p)))
+               'stdio
+             whispr-ipc-transport)))))
+
+(defun whispr--start-params (audio)
+  "构造 start 命令的参数；AUDIO 为 nil 时不带 `save_audio_path'。"
+  (append (list :engine whispr-engine :lang whispr-language)
+          (when (and whispr-mic-uid (not (string-empty-p whispr-mic-uid)))
+            (list :mic_uid whispr-mic-uid))
+          (when audio
+            (list :save_audio_path audio))))
+
+(defun whispr--next-audio-path (mode)
+  "按 MODE 决定这次会话的原声路径；不保存原声时返回 nil。"
+  (when (if (eq mode 'meeting)
+            whispr-meeting-save-audio
+          whispr-dictation-save-audio)
+    (let ((dir (expand-file-name whispr-recordings-directory)))
+      (make-directory dir t)
+      (expand-file-name (format "%s-%s.wav"
+                                (format-time-string "%Y-%m-%d-%H%M%S")
+                                (if (eq mode 'meeting) "meeting" "dictation"))
+                        dir))))
+
+;;;; ============================== 事件处理 ==============================
+
+(defun whispr--sync-buffer-state ()
+  "把会话状态同步给电平条与静音看门狗。"
+  (whispr-buffer-set-state
+   (and whispr--session t)
+   (whispr--sget :muted)
+   (or (whispr--sget :core-paused) (whispr--sget :paused))))
+
+(defun whispr--on-partial (text)
+  "把临时识别结果 TEXT 显示为灰字。"
+  (when-let* ((buffer (whispr--session-buffer)))
+    (whispr-buffer-update-partial buffer (or text ""))))
+
+(defun whispr--on-final (event)
+  "把定稿事件 EVENT 写进会话缓冲区。"
+  (when-let* ((buffer (whispr--session-buffer)))
+    (whispr-buffer-append-final buffer event)))
+
+(defun whispr--handle-status (event)
+  "处理核心的 status 事件 EVENT。"
+  (pcase (plist-get event :state)
+    ("started"
+     (whispr--sput :state 'running)
+     (whispr--sput :core-paused nil)
+     (whispr--sync-buffer-state))
+    ("paused"
+     (whispr--sput :core-paused t)
+     (whispr--sync-buffer-state))
+    ("resumed"
+     (whispr--sput :core-paused nil)
+     (whispr--sync-buffer-state))
+    ("stopped"
+     (whispr--end-session))
+    (_ nil)))
+
+(defun whispr--handle-error (event)
+  "处理核心的 error 事件 EVENT。
+
+启动阶段的错误由 `whispr--begin-session' 统一报出，这里只记下来，
+避免同一条错误在 minibuffer 里说两遍。"
+  (let ((text (or (plist-get event :message)
+                  (plist-get event :code)
+                  "未知错误"))
+        (code (plist-get event :code))
+        (state (whispr--sget :state)))
+    (when state
+      (whispr--sput :last-error text))
+    (unless (eq state 'starting)
+      (message "whispr：%s" text)
+      (when (member code whispr--fatal-error-codes)
+        (whispr--end-session)))))
+
+(defun whispr--handle-event (event)
+  "把一条 NDJSON 事件 EVENT 分派给渲染层与会话状态机。"
+  (pcase (plist-get event :ev)
+    ("level"
+     (whispr-buffer-note-level
+      (or (plist-get event :mic) 0.0)
+      (or (plist-get event :sys) 0.0)))
+    ("partial" (whispr--on-partial (plist-get event :text)))
+    ("final" (whispr--on-final event))
+    ("status" (when whispr--session (whispr--handle-status event)))
+    ("error" (when whispr--session (whispr--handle-error event)))
+    ("disconnected"
+     (when whispr--session
+       (whispr--end-session "与 WhisperCore 的连接断开，转写已停止")))
+    (_ nil)))
+
+(defun whispr--end-session (&optional note)
+  "收尾当前会话：清掉未定稿的文字、拆掉 overlay 与电平条。
+
+NOTE 非空时在 minibuffer 里说一句。可以重复调用。"
+  (let ((buffer (whispr--session-buffer)))
+    (when buffer
+      (whispr-buffer-clear-partial buffer)
+      (whispr-buffer-teardown buffer)))
+  (whispr-buffer-reset-level)
+  (setq whispr--session nil)
+  (when (and note (not (string-empty-p note)))
+    (message "%s" note)))
+
+;;;; ============================== 启动与命令 ==============================
+
+(defun whispr--begin-session (mode buffer audio)
+  "在 BUFFER 里开始 MODE 会话，原声写进 AUDIO（可为 nil）。
+
+听写的写入点永远是「当前光标处」（蓝图 4.2 / `whispr-dictate' 的承诺）：
+即使光标在文档中间，语音文字也从那里插入，而不是追到文件末尾。会议模式
+沿用 `whispr-meeting-create' 已经放在正文标题下的锚点。
+
+成功返回 t，失败时报错（并且已经把会话收尾干净）。"
+  (when whispr--session
+    (user-error "whispr：已有转写在进行中，先 M-x whispr-stop"))
+  (whispr-connect)
+  (with-current-buffer buffer
+    (setq whispr--audio-path audio
+          whispr--final-format (if (eq mode 'meeting) 'meeting 'dictation))
+    (if (eq mode 'meeting)
+        ;; 会议缓冲区的锚点由 `whispr-meeting-create' 设置在正文标题下；
+        ;; 它已经有效就不要动，否则（极罕见的）重新定位到末尾。
+        (unless (whispr-buffer--position-valid-p)
+          (whispr-buffer-setup (point-max)))
+      ;; 听写：每次开始都重新锚在光标处，不复用上一次的位置。
+      (whispr-buffer-setup (point))))
+  (setq whispr--session
+        (list :mode mode :buffer buffer :state 'starting
+              :paused nil :muted nil :core-paused nil
+              :engine whispr-engine :audio audio
+              :started (float-time)))
+  (whispr-buffer-reset-level t nil nil)
+  (let ((reply (whispr-ipc-call "start" (whispr--start-params audio)
+                                whispr-start-timeout)))
+    (if (equal (plist-get reply :ev) "status")
+        (progn
+          (whispr--sput :state 'running)
+          (whispr--sync-buffer-state)
+          t)
+      (let ((why (or (whispr--sget :last-error)
+                     (plist-get reply :message)
+                     (plist-get reply :code)
+                     "未知原因")))
+        (whispr--end-session)
+        (user-error "whispr：启动失败（%s）" why)))))
+
+(defun whispr--apply-capture-state ()
+  "让核心的采集状态与「暂停 / 静音」两个标志一致。"
+  (let ((desired (and (or (whispr--sget :paused)
+                          (whispr--sget :muted))
+                      t))
+        (current (and (whispr--sget :core-paused) t)))
+    (when (not (eq desired current))
+      (let ((reply (whispr-ipc-call (if desired "pause" "resume")
+                                    nil whispr-command-timeout)))
+        (when (equal (plist-get reply :ev) "status")
+          (whispr--sput :core-paused desired))))
+    (whispr--sync-buffer-state)))
+
+;;;###autoload
+(defun whispr-dictate ()
+  "在当前缓冲区的光标处开始实时听写；再执行一次结束听写。
+
+听写模式把定稿文字无缝插进光标处的正文（光标在文档中间就插在中间），
+不带时间戳，适合随手记想法、写文档和写代码注释。开会请用
+`whispr-meeting'。"
+  (interactive)
+  (cond
+   ((whispr--session-active-p)
+    (if (eq (whispr--sget :mode) 'dictation)
+        (whispr-stop)
+      (user-error "whispr：会议转写正在进行中，先 M-x whispr-stop")))
+   ((minibufferp) (user-error "whispr：不能在 minibuffer 里听写"))
+   (buffer-read-only
+    (user-error "whispr：当前缓冲区是只读的，无法听写"))
+   (t
+    (whispr--begin-session 'dictation (current-buffer)
+                           (whispr--next-audio-path 'dictation))
+    (message "whispr：开始听写 —— 停顿会自动定稿；再执行一次或 M-x whispr-stop 结束"))))
+
+;;;###autoload
+(defun whispr-meeting ()
+  "新建会议缓冲区 `*Whispr: MM-DD HH:MM*' 并开始实时转写。
+
+缓冲区自带 `#+TITLE:' / `#+ENGINE:' / `#+AUDIO:' 元信息头、
+`* 转写正文' 与 `* AI 会议纪要'；定稿文字按 `- [HH:MM:SS] [我/对方] 文本'
+落进正文区。快捷键：C-c C-p 暂停/继续、C-c C-m 静音、C-c C-s 停止。"
+  (interactive)
+  (when (whispr--session-active-p)
+    (user-error "whispr：已有转写在进行中，先 M-x whispr-stop"))
+  (let* ((audio (whispr--next-audio-path 'meeting))
+         (buffer (whispr-meeting-create whispr-engine audio)))
+    (pop-to-buffer buffer)
+    (whispr--begin-session 'meeting buffer audio)
+    (message "whispr：会议转写已开始（C-c C-p 暂停 / C-c C-m 静音 / C-c C-s 停止）")))
+
+;;;###autoload
+(defun whispr-stop ()
+  "结束当前转写会话。核心会先把当前句收尾成 final 再停设备。"
+  (interactive)
+  (cond
+   ((null whispr--session)
+    (message "whispr：当前没有进行中的转写"))
+   (t
+    (let* ((mode (whispr--sget :mode))
+           (reply (and (whispr-ipc-connected-p)
+                       (whispr-ipc-call "stop" nil whispr-command-timeout))))
+      (unless (and reply (equal (plist-get reply :ev) "status"))
+        (whispr--end-session)
+        (message "whispr：停止请求未确认（%s），已在本地收尾"
+                 (or (and reply (plist-get reply :message)) "连接已断开")))
+      (message "whispr：%s已停止"
+               (if (eq mode 'meeting) "会议转写" "听写"))))))
+
+;;;###autoload
+(defun whispr-pause-or-resume ()
+  "暂停或继续当前转写。暂停前会先把当前句定稿。"
+  (interactive)
+  (unless whispr--session
+    (user-error "whispr：当前没有进行中的转写"))
+  (let ((paused (not (whispr--sget :paused))))
+    (whispr--sput :paused paused)
+    (whispr--apply-capture-state)
+    (message "whispr：%s" (if paused "已暂停（当前句已定稿）" "已继续"))))
+
+;;;###autoload
+(defun whispr-toggle-mute ()
+  "静音或取消静音。
+
+核心 M1 没有单路静音命令，这里用 pause/resume 实现「停止采集」语义：
+静音期间不会有 level 事件，也不会触发无声提醒；会话本身继续存活。
+静音和暂停互不影响：两者都取消后才会真正恢复采集。"
+  (interactive)
+  (unless whispr--session
+    (user-error "whispr：当前没有进行中的转写"))
+  (let ((muted (not (whispr--sget :muted))))
+    (whispr--sput :muted muted)
+    (whispr--apply-capture-state)
+    (message "whispr：%s" (if muted "麦克风已静音（不采集、不提醒）" "已取消静音"))))
+
+;;;; ============================== 离线转写 ==============================
+
+;;;###autoload
+(defun whispr-transcribe-file (file &optional buffer)
+  "离线转写音频 FILE，把每一段结果写进 BUFFER（默认新建一个）并返回 BUFFER。
+
+走的是和实时采集完全相同的 VAD + ASR 管线，只是音频来自文件而不是麦克风。
+结果按 `- [HH:MM:SS] [我/对方] 文本' 逐句写入，并带上 `whispr-start'、
+`whispr-end'、`whispr-speaker'、`whispr-seg-id'、`whispr-audio' 属性。
+
+BUFFER 非 nil 时只往它末尾追加，不改变它的主模式与已有内容。"
+  (interactive "f要转写的音频文件: ")
+  (when whispr--session
+    (user-error "whispr：先 M-x whispr-stop 结束正在进行的转写"))
+  (let* ((file (expand-file-name file))
+         (own-buffer (or (null buffer) (not (buffer-live-p buffer))))
+         (buffer (if own-buffer
+                     (get-buffer-create
+                      (format "*Whispr 转写：%s*" (file-name-nondirectory file)))
+                   buffer))
+         (was-connected (whispr-ipc-connected-p))
+         (finals 0)
+         (reply nil))
+    (unless (file-readable-p file)
+      (user-error "whispr：读不到音频文件 %s" file))
+    (with-current-buffer buffer
+      ;; 只有自己新建的缓冲区才清空并设主模式；调用方传进来的缓冲区
+      ;; 只追加，不破坏它原来的内容与主模式。
+      (when own-buffer
+        (let ((inhibit-read-only t)
+              (buffer-undo-list t))
+          (erase-buffer))
+        (text-mode))
+      (setq-local whispr--final-format 'meeting
+                  whispr--audio-path file)
+      (whispr-buffer-setup (point-max)))
+    (unwind-protect
+        (let ((whispr-ipc-events-functions
+               (cons (lambda (event)
+                       (when (equal (plist-get event :ev) "final")
+                         (setq finals (1+ finals))
+                         (whispr-buffer-append-final buffer event)))
+                     whispr-ipc-events-functions)))
+          (unless (whispr-ipc-connected-p)
+            (whispr-connect))
+          (setq reply (whispr-ipc-call "transcribe_file" (list :path file)
+                                       whispr-transcribe-timeout))
+          (unless (equal (plist-get reply :ev) "status")
+            (error "whispr：转写失败（%s）"
+                   (or (plist-get reply :message)
+                       (plist-get reply :code)
+                       "未知原因"))))
+      (whispr-buffer-teardown buffer)
+      (unless was-connected
+        (whispr-ipc-disconnect)))
+    (message "whispr：%s 转写完成（%d 段）"
+             (file-name-nondirectory file) finals)
+    buffer))
+
+;;;; ============================== 全局事件接线 ==============================
+
+;; 一次装好，会话结束时只把 `whispr--session' 置空；这样 status stopped
+;; 这类「在 hook 里结束会话」的路径不会一边遍历 hook 一边改写 hook 列表。
+(add-hook 'whispr-ipc-events-functions #'whispr--handle-event)
+
+;;;; ============================== 环境探测 ==============================
 
 (defun whispr-doctor--json-capable-p ()
   "Emacs 内置 JSON 解析（Emacs 27+ 的 json-parse-string）是否可用。"
