@@ -13,10 +13,12 @@
  *   toggle           没跑就 start，在跑就 stop
  *   transcribe_file  离线解码本地 WAV/MP3/FLAC -> 同一套 VAD + SenseVoice
  *
- * M2-A 新增（macOS 平台层能力，混音在 M2-B 接入会话）：
- *   list_audio_processes  枚举正在使用 CoreAudio 的 App 进程（按 PID 定向内录的候选）
- *   设备热插拔             kAudioHardwarePropertyDevices -> 广播 {"ev":"devices_changed"}
- *   hello / list_devices   额外带 system_audio（Process Tap 支持与权限状态）
+ * M2-B 新增（双流混音，详见 mixer.h）：
+ *   start 的 system_audio / system_audio_pid   开系统音频内录并与麦克风弹性混音
+ *   mute 命令                                录音中热静音麦克风或系统音频
+ *   final 事件的 speaker                     由双轨 RMS 时间轴推断 me / system
+ *   level 事件同时带 mic / sys                mode-line 双电平条
+ *   save_audio_path                          落盘的是“混音后”的 16 kHz WAV
  *
  * 线程边界：
  *   - 事件循环线程（本文件所有 handler）只做命令解析与状态机切换
@@ -39,6 +41,7 @@
 #include "audio_mic.h"
 #include "ipc_server.h"
 #include "miniaudio.h"
+#include "mixer.h"
 #include "streaming.h"
 #include "vad_silero.h"
 #include "whispr_types.h"
@@ -107,8 +110,21 @@ typedef struct {
     whispr_vad_t        *vad;       /* 每会话 */
     whispr_stream_t     *stream;    /* 每会话 */
     whispr_mic_t        *mic;       /* 每会话 */
-    bool                 running;   /* 麦克风流是否开着 */
-    bool                 paused;
+    whispr_sys_audio_t  *sys;       /* 每会话：系统音频内录（可空） */
+    whispr_mixer_t      *mixer;     /* 每会话：双流混音（sys 打开时才建） */
+
+    /* 混音输出缓冲区：麦克风主时钟交付的块最大 100 ms（1600 帧），
+     * 这里给足余量，热路径零分配。 */
+    float  *mix_buf;
+    size_t  mix_cap;
+
+    /* 上一句 final 的说话人标签：灰区/平局时沿用它，避免标签抖动 */
+    char    prev_speaker[16];
+
+    bool    mic_muted;              /* 用户热静音麦克风 */
+    bool    sys_muted;              /* 用户热静音系统音频 */
+    bool    running;                /* 麦克风流是否开着 */
+    bool    paused;
 } whispr_session_t;
 
 static whispr_session_t g_session;
@@ -140,13 +156,51 @@ static void emit_status(whispr_session_t *s, const char *state)
 
 /* ============================== 音频回调 ============================== */
 
-/* 消费线程：一块 16 kHz f32 PCM 到手，交给滑窗调度器 */
+/* 系统音频源：mixer 在消费线程上把 Tap 里已经就绪的帧取走 */
+static size_t session_sys_read(void *ctx, float *dst, size_t max_frames)
+{
+    whispr_session_t *s = (whispr_session_t *)ctx;
+    if (s == NULL || s->sys == NULL) {
+        return 0;
+    }
+    return whispr_sys_audio_read_16k(s->sys, dst, max_frames);
+}
+
+/*
+ * 消费线程：一块 16 kHz f32 PCM 到手。
+ *
+ * 有系统音频时先走 mixer：麦克风是主时钟，mixer 产出同样帧数的混音块；
+ * 没有系统音频时直接交给滑窗调度器（热静音麦克风则喂等长零样本，主时钟
+ * 与时间轴照常推进）。
+ */
 static void on_mic_block(void *ctx, const float *samples, size_t n_frames)
 {
     whispr_session_t *s = (whispr_session_t *)ctx;
-    if (s->stream == NULL) {
+    if (s->stream == NULL || samples == NULL || n_frames == 0) {
         return;
     }
+
+    if (s->mixer != NULL) {
+        if (s->mix_buf == NULL || s->mix_cap < n_frames) {
+            /* 理论上到不了：只推进时钟/落盘，不交付这一块 */
+            (void)whispr_mixer_process(s->mixer, samples, n_frames, NULL, 0);
+            return;
+        }
+        (void)whispr_mixer_process(s->mixer, samples, n_frames,
+                                   s->mix_buf, s->mix_cap);
+        (void)whispr_stream_feed(s->stream, s->mix_buf, n_frames);
+        return;
+    }
+
+    if (s->mic_muted) {
+        if (s->mix_buf == NULL || s->mix_cap < n_frames) {
+            return;
+        }
+        memset(s->mix_buf, 0, n_frames * sizeof(float));
+        (void)whispr_stream_feed(s->stream, s->mix_buf, n_frames);
+        return;
+    }
+
     (void)whispr_stream_feed(s->stream, samples, n_frames);
 }
 
@@ -155,6 +209,14 @@ static void on_mic_level(void *ctx, float level)
 {
     whispr_session_t *s = (whispr_session_t *)ctx;
 
+    float mic = level;
+    float sys = 0.0f;
+    if (s->mixer != NULL) {
+        /* 混音口径：热静音的那一路电平会迅速衰减到 0，UI 不会说谎 */
+        mic = whispr_mixer_mic_level(s->mixer);
+        sys = whispr_mixer_sys_level(s->mixer);
+    }
+
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (doc == NULL) {
         return;
@@ -162,7 +224,8 @@ static void on_mic_level(void *ctx, float level)
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_str(doc, root, "ev", "level");
-    yyjson_mut_obj_add_real(doc, root, "mic", (double)level);
+    yyjson_mut_obj_add_real(doc, root, "mic", (double)mic);
+    yyjson_mut_obj_add_real(doc, root, "sys", (double)sys);
     post_doc(s, doc);
     yyjson_mut_doc_free(doc);
 }
@@ -177,6 +240,30 @@ static void on_stream_event(void *ctx, const whispr_stream_event_t *ev)
 
     bool is_final = (ev->kind == WHISPR_STREAM_FINAL);
 
+    /* 说话人只由混音器的双轨 RMS 时间轴推断。句子定稿时把标签写进
+     * prev_speaker 冻结下来；灰区/平局沿用上一句，绝不随续写闪烁。
+     * 没有混音器（纯麦克风 / 离线转写）时恒为 "me"。 */
+    char speaker_buf[16];
+    const char *speaker = "me";
+    if (s->mixer != NULL) {
+        double start_sec = (double)ev->start_ms / 1000.0;
+        double end_sec   = (double)ev->end_ms / 1000.0;
+        const char *prev = s->prev_speaker[0] != '\0' ? s->prev_speaker : NULL;
+        const char *inferred = whispr_mixer_infer_speaker(s->mixer, start_sec,
+                                                           end_sec, prev);
+        if (inferred == NULL) {
+            inferred = "";
+        }
+        /* 先把结果拷到本地：inferred 可能就指向 s->prev_speaker，
+         * 直接 snprintf 回同一块缓冲是重叠拷贝（UB）。 */
+        snprintf(speaker_buf, sizeof(speaker_buf), "%s", inferred);
+        speaker = speaker_buf;
+        if (is_final) {
+            snprintf(s->prev_speaker, sizeof(s->prev_speaker), "%s", speaker_buf);
+            speaker = s->prev_speaker;
+        }
+    }
+
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (doc == NULL) {
         return;
@@ -188,7 +275,7 @@ static void on_stream_event(void *ctx, const whispr_stream_event_t *ev)
     yyjson_mut_obj_add_uint(doc, root, "id", ev->id);
     yyjson_mut_obj_add_real(doc, root, "start", (double)ev->start_ms / 1000.0);
     yyjson_mut_obj_add_real(doc, root, "end", (double)ev->end_ms / 1000.0);
-    yyjson_mut_obj_add_str(doc, root, "speaker", "me");
+    yyjson_mut_obj_add_strcpy(doc, root, "speaker", speaker);
     yyjson_mut_obj_add_bool(doc, root, "final", is_final);
     yyjson_mut_obj_add_str(doc, root, "text", ev->text);
     post_doc(s, doc);
@@ -227,6 +314,19 @@ static void session_teardown_audio(whispr_session_t *s)
         whispr_mic_destroy(s->mic);
         s->mic = NULL;
     }
+    /* mixer 必须晚于 mic：消费线程已经 join，之后才能安全回填 WAV 头。 */
+    if (s->mixer != NULL) {
+        whispr_mixer_destroy(s->mixer);
+        s->mixer = NULL;
+    }
+    if (s->sys != NULL) {
+        whispr_sys_audio_stop(s->sys);
+        whispr_sys_audio_destroy(s->sys);
+        s->sys = NULL;
+    }
+    free(s->mix_buf);
+    s->mix_buf = NULL;
+    s->mix_cap = 0;
     if (s->stream != NULL) {
         whispr_stream_destroy(s->stream);
         s->stream = NULL;
@@ -235,6 +335,9 @@ static void session_teardown_audio(whispr_session_t *s)
         whispr_vad_destroy(s->vad);
         s->vad = NULL;
     }
+    s->prev_speaker[0] = '\0';
+    s->mic_muted      = false;
+    s->sys_muted      = false;
     s->running = false;
     s->paused  = false;
 }
@@ -266,7 +369,7 @@ static void print_usage(FILE *out)
             "  -h, --help               显示本帮助\n"
             "\n"
             "命令: hello / list_devices / list_audio_processes / ping / shutdown / start /\n"
-            "      pause / resume / stop / toggle / transcribe_file\n"
+            "      pause / resume / mute / stop / toggle / transcribe_file\n"
             "单行 NDJSON 上限 256 KiB；每条命令必须在同一行内。\n"
             "环境变量 WHISPR_DEBUG=1 打开 stderr 排障日志。\n",
             WHISPR_VERSION, WHISPR_DEFAULT_SOCKET);
@@ -374,7 +477,8 @@ static void add_permissions(yyjson_mut_doc *doc, yyjson_mut_val *root)
  *   permission : TCC 探测结果，仅作参考（macOS 15+ 系统音频捕获与屏幕录制
  *                权限可能解耦，真正的判据是 start 时 CreateProcessTap 的结果）
  */
-static void add_system_audio_status(yyjson_mut_doc *doc, yyjson_mut_val *root)
+static void add_system_audio_status(yyjson_mut_doc *doc, yyjson_mut_val *root,
+                                    const whispr_session_t *s)
 {
     whispr_sys_audio_caps_t caps;
     memset(&caps, 0, sizeof(caps));
@@ -385,8 +489,10 @@ static void add_system_audio_status(yyjson_mut_doc *doc, yyjson_mut_val *root)
     yyjson_mut_obj_add_str(doc, obj, "api", caps.supported ? "process_tap" : "none");
     yyjson_mut_obj_add_str(doc, obj, "permission", whispr_perm_status_str(caps.permission));
     yyjson_mut_obj_add_str(doc, obj, "min_macos", "14.2");
-    /* 本进程当前的系统音频采集状态（M2-B 接入混音后会变成 active） */
-    yyjson_mut_obj_add_bool(doc, obj, "capturing", false);
+    /* 本进程当前的系统音频采集状态（M2-B 起真实反映） */
+    yyjson_mut_obj_add_bool(doc, obj, "capturing",
+                            s != NULL && s->sys != NULL
+                                && whispr_sys_audio_running(s->sys));
     yyjson_mut_obj_add_val(doc, root, "system_audio", obj);
 }
 
@@ -451,7 +557,7 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
     yyjson_mut_obj_add_bool(doc, root, "model_loaded", s->asr != NULL);
 
     add_permissions(doc, root);
-    add_system_audio_status(doc, root);
+    add_system_audio_status(doc, root, s);
 
     if (whispr_ipc_send_doc(client, doc) != WHISPR_OK) {
         /* 连接已坏，调用方会在事件循环里回收 */
@@ -459,7 +565,7 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
     yyjson_mut_doc_free(doc);
 }
 
-static void reply_devices(whispr_ipc_client_t *client)
+static void reply_devices(whispr_ipc_client_t *client, whispr_session_t *s)
 {
     int total = whispr_mac_list_input_devices(NULL, 0);
     if (total < 0) {
@@ -525,7 +631,7 @@ static void reply_devices(whispr_ipc_client_t *client)
 
     /* 协议约定：list_devices 一并返回“当前发声 App 列表”与系统内录能力，
      * 这样 Emacs 一次请求就能同时刷新设备栏与内录候选列表。 */
-    add_system_audio_status(doc, root);
+    add_system_audio_status(doc, root, s);
     add_audio_processes(doc, root, true, "audio_processes");
 
     (void)whispr_ipc_send_doc(client, doc);
@@ -592,7 +698,7 @@ static void reply_audio_processes(whispr_ipc_client_t *client)
     }
     yyjson_mut_obj_add_val(doc, root, "processes", array);
 
-    add_system_audio_status(doc, root);
+    add_system_audio_status(doc, root, NULL);
 
     (void)whispr_ipc_send_doc(client, doc);
 
@@ -606,6 +712,12 @@ static void reply_audio_processes(whispr_ipc_client_t *client)
 static void apply_start_options(whispr_session_t *s, const whispr_ipc_request_t *req)
 {
     const char *value = NULL;
+
+    /* 这两个开关是“每次 start 显式决定”的：请求里没带就回到关闭，
+     * 避免上一次会议的原声路径 / 系统内录设置泄漏到下一次听写。 */
+    s->cfg.save_audio_path[0] = '\0';
+    s->cfg.system_audio      = false;
+    s->cfg.system_audio_pid  = 0;
 
     value = whispr_ipc_request_str_field(req, "engine");
     if (value != NULL) {
@@ -638,6 +750,27 @@ static void apply_start_options(whispr_session_t *s, const whispr_ipc_request_t 
     }
 
     const yyjson_val *field = NULL;
+
+    /* system_audio: true / false / 目标 App PID（>0 时定向捕获单个进程）。
+     * 每次都显式重置，避免上一次会议的设置泄漏到这一次听写。 */
+    field = whispr_ipc_request_field(req, "system_audio");
+    if (yyjson_is_bool(field)) {
+        s->cfg.system_audio = yyjson_get_bool(field);
+        if (!s->cfg.system_audio) {
+            s->cfg.system_audio_pid = 0;
+        }
+    } else if (yyjson_is_int(field)) {
+        int pid = (int)yyjson_get_sint(field);
+        s->cfg.system_audio_pid = pid > 0 ? pid : 0;
+        s->cfg.system_audio     = pid > 0;
+    }
+
+    field = whispr_ipc_request_field(req, "system_audio_pid");
+    if (yyjson_is_int(field)) {
+        int pid = (int)yyjson_get_sint(field);
+        s->cfg.system_audio_pid = pid > 0 ? pid : 0;
+        s->cfg.system_audio     = pid > 0;
+    }
 
     field = whispr_ipc_request_field(req, "level_hz");
     if (yyjson_is_int(field)) {
@@ -678,6 +811,30 @@ static void apply_start_options(whispr_session_t *s, const whispr_ipc_request_t 
             s->cfg.vad.vad_max_speech_ms = (int)v;
         }
     }
+}
+
+/*
+ * 系统音频打不开时的**非致命**通知：会议降级为纯麦克风，但把原因如实
+ * 告诉客户端（Emacs 把它显成一条提示，而不是把整场会议判死）。
+ */
+static void emit_system_audio_unavailable(whispr_session_t *s, whispr_error_t rc,
+                                          const char *why)
+{
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (doc == NULL) {
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "ev", "status");
+    yyjson_mut_obj_add_str(doc, root, "state", "system_audio_unavailable");
+    yyjson_mut_obj_add_str(doc, root, "code", whispr_error_str(rc));
+    yyjson_mut_obj_add_str(doc, root, "message",
+                           (why != NULL && why[0] != '\0')
+                               ? why
+                               : "系统音频内录不可用，本次只录麦克风");
+    post_doc(s, doc);
+    yyjson_mut_doc_free(doc);
 }
 
 /*
@@ -726,7 +883,69 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
     }
     whispr_stream_set_event_fn(s->stream, on_stream_event, s);
 
-    s->mic = whispr_mic_create(&s->cfg);
+    /* ---- 可选：系统音频内录 + 双流弹性混音（M2-B） ----
+     * 麦克风是主时钟，系统音频只被 mixer 弹性消费。
+     * 任一步失败都降级为纯麦克风（发出非致命 status），不把整场会议判死。 */
+    if (s->cfg.system_audio || s->cfg.system_audio_pid > 0) {
+        whispr_sys_audio_config_t scfg;
+        memset(&scfg, 0, sizeof(scfg));
+        scfg.target_pid = s->cfg.system_audio_pid;
+
+        s->sys = whispr_sys_audio_create(&scfg);
+        if (s->sys == NULL) {
+            session_teardown_audio(s);
+            *detail = "系统音频采集器初始化失败（内存不足？）";
+            return WHISPR_ERR_OOM;
+        }
+
+        rc = whispr_sys_audio_start(s->sys);
+        if (rc != WHISPR_OK) {
+            emit_system_audio_unavailable(s, rc, whispr_sys_audio_detail(s->sys));
+            whispr_sys_audio_stop(s->sys);
+            whispr_sys_audio_destroy(s->sys);
+            s->sys = NULL;
+        }
+    }
+
+    if (s->sys != NULL) {
+        whispr_mixer_config_t mcfg;
+        whispr_mixer_config_defaults(&mcfg);
+        mcfg.sys_read     = session_sys_read;
+        mcfg.sys_read_ctx = s;
+        mcfg.save_audio_path = s->cfg.save_audio_path[0] != '\0'
+                                   ? s->cfg.save_audio_path
+                                   : NULL;
+
+        whispr_error_t mix_rc = WHISPR_OK;
+        s->mixer = whispr_mixer_create(&mcfg, &mix_rc);
+        if (s->mixer == NULL) {
+            emit_system_audio_unavailable(
+                s, mix_rc, "混音器 / WAV 初始化失败，已降级为纯麦克风");
+            whispr_sys_audio_stop(s->sys);
+            whispr_sys_audio_destroy(s->sys);
+            s->sys = NULL;
+        }
+    }
+
+    /* 混音输出缓冲：麦克风主时钟一块最大 100 ms（1600 帧），给足余量 */
+    s->mix_cap = 4096;
+    s->mix_buf = (float *)malloc(s->mix_cap * sizeof(float));
+    if (s->mix_buf == NULL) {
+        session_teardown_audio(s);
+        *detail = "混音缓冲区分配失败（内存不足？）";
+        return WHISPR_ERR_OOM;
+    }
+    s->prev_speaker[0] = '\0';
+    s->mic_muted       = false;
+    s->sys_muted       = false;
+
+    /* 混音时 WAV 由 mixer 写（最终混音）；纯麦克风时才由 mic 层写。 */
+    whispr_config_t mic_cfg = s->cfg;
+    if (s->mixer != NULL) {
+        mic_cfg.save_audio_path[0] = '\0';
+    }
+
+    s->mic = whispr_mic_create(&mic_cfg);
     if (s->mic == NULL) {
         session_teardown_audio(s);
         *detail = "采集器初始化失败（内存不足？）";
@@ -767,6 +986,13 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
                                (int64_t)whispr_mic_native_sample_rate(s->mic));
         yyjson_mut_obj_add_int(doc, root, "sample_rate", WHISPR_SAMPLE_RATE);
         yyjson_mut_obj_add_bool(doc, root, "paused", false);
+        yyjson_mut_obj_add_bool(doc, root, "system_audio", s->mixer != NULL);
+        yyjson_mut_obj_add_str(doc, root, "audio",
+                               s->mixer != NULL
+                                   ? whispr_mixer_audio_path(s->mixer)
+                                   : s->cfg.save_audio_path);
+        yyjson_mut_obj_add_bool(doc, root, "mic_muted", s->mic_muted);
+        yyjson_mut_obj_add_bool(doc, root, "sys_muted", s->sys_muted);
         post_doc(s, doc);
         yyjson_mut_doc_free(doc);
     }
@@ -943,7 +1169,7 @@ static whispr_ipc_reply_t dispatch_request(whispr_ipc_server_t *srv,
     }
 
     if (strcmp(req->cmd, "list_devices") == 0) {
-        reply_devices(client);
+        reply_devices(client, s);
         return WHISPR_IPC_REPLY_OK;
     }
 
@@ -973,6 +1199,44 @@ static whispr_ipc_reply_t dispatch_request(whispr_ipc_server_t *srv,
                                   rc == WHISPR_ERR_PERM_MIC ? "permission_microphone"
                                                             : whispr_error_str(rc),
                                   detail != NULL ? detail : "无法开始录音");
+        }
+        return WHISPR_IPC_REPLY_OK;
+    }
+
+    /* 热静音单路：录音中随时切麦克风或电脑系统音频，主时钟/另一路不受影响。
+     * 字段都是可选的绝对状态：{"cmd":"mute","mic":true} 只管麦克风，
+     * {"cmd":"mute","sys":true} 只管系统音频；两者可以同时出现。 */
+    if (strcmp(req->cmd, "mute") == 0) {
+        if (!s->running) {
+            whispr_ipc_send_error(client, "not_running", "当前没有正在进行的采集");
+            return WHISPR_IPC_REPLY_OK;
+        }
+
+        const yyjson_val *field = whispr_ipc_request_field(req, "mic");
+        if (yyjson_is_bool(field)) {
+            s->mic_muted = yyjson_get_bool(field);
+        }
+        field = whispr_ipc_request_field(req, "sys");
+        if (yyjson_is_bool(field)) {
+            s->sys_muted = yyjson_get_bool(field);
+        }
+
+        if (s->mixer != NULL) {
+            whispr_mixer_set_mic_muted(s->mixer, s->mic_muted);
+            whispr_mixer_set_sys_muted(s->mixer, s->sys_muted);
+        }
+
+        yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+        if (doc != NULL) {
+            yyjson_mut_val *root = yyjson_mut_obj(doc);
+            yyjson_mut_doc_set_root(doc, root);
+            yyjson_mut_obj_add_str(doc, root, "ev", "status");
+            yyjson_mut_obj_add_str(doc, root, "state", "muted");
+            yyjson_mut_obj_add_bool(doc, root, "mic", s->mic_muted);
+            yyjson_mut_obj_add_bool(doc, root, "sys", s->sys_muted);
+            yyjson_mut_obj_add_bool(doc, root, "system_audio", s->mixer != NULL);
+            post_doc(s, doc);
+            yyjson_mut_doc_free(doc);
         }
         return WHISPR_IPC_REPLY_OK;
     }
@@ -1064,7 +1328,8 @@ static whispr_ipc_reply_t dispatch_request(whispr_ipc_server_t *srv,
 
     whispr_ipc_send_error(client, "unknown_command",
                           "未知命令；支持 hello / list_devices / list_audio_processes / ping / "
-                          "shutdown / start / pause / resume / stop / toggle / transcribe_file");
+                          "shutdown / start / pause / resume / mute / stop / toggle / "
+                          "transcribe_file");
     return WHISPR_IPC_REPLY_OK;
 }
 

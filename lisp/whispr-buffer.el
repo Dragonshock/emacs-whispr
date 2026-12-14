@@ -85,10 +85,14 @@
 (defconst whispr-buffer-speaker-labels
   '(("me" . "我")
     ("myself" . "我")
+    ("system" . "对方")
     ("other" . "对方")
     ("others" . "对方")
     ("them" . "对方"))
-  "核心上报的 speaker 标识到中文标签的映射。")
+  "核心上报的 speaker 标识到中文标签的映射。
+
+M2-B 起核心用 `me' / `system' 区分本机麦克风与电脑系统音频；`other' /
+`them' 等旧值继续兼容。")
 
 ;; ---- 每个转写缓冲区的局部状态 ----
 
@@ -146,7 +150,10 @@ insertion-type 为 t 只为一件事：用户在灰字末尾继续打字时（�
   "最近一次收到的系统音频电平（0.0–1.0，M1 由核心留空）。")
 
 (defvar whispr-buffer-level-history nil
-  "最近若干个电平值（最新的在末尾），用于画电平条。")
+  "最近若干个麦克风电平值（最新的在末尾），用于画电平条。")
+
+(defvar whispr-buffer-sys-level-history nil
+  "最近若干个系统音频电平值（最新的在末尾），用于画 🔊 电平条。")
 
 (defvar whispr-buffer--recording nil
   "当前是否有正在采集的会话。")
@@ -444,20 +451,32 @@ EVENT 是 `whispr-ipc' 的 final 事件 plist（:text :start :end :speaker :id�
 
 (defun whispr-buffer--push-level (level)
   "把 LEVEL 推进电平历史，只保留电平条需要的长度。"
-  (let ((width (max 1 whispr-level-bar-width)))
-    (setq whispr-buffer-level-history
-          (append (last whispr-buffer-level-history (1- width))
-                  (list level)))))
+  (let* ((width (max 1 whispr-level-bar-width))
+         (history (append (last whispr-buffer-level-history (1- width))
+                          (list level))))
+    (setq whispr-buffer-level-history history)))
+
+(defun whispr-buffer--push-sys-level (level)
+  "把系统音频 LEVEL 推进它自己的电平历史。"
+  (let* ((width (max 1 whispr-level-bar-width))
+         (history (append (last whispr-buffer-sys-level-history (1- width))
+                          (list level))))
+    (setq whispr-buffer-sys-level-history history)))
 
 (defun whispr-buffer-mode-line-string ()
-  "mode-line 上显示的电平片段。
+  "mode-line 上显示的双电平片段，例如 `[REC 🎤▅▃▂▁ 🔊▂▁▁▁]'。
 
 只装在正在转写的缓冲区里（`whispr-buffer-mode-line-enable'），
 其余缓冲区返回空串，保证不会打扰用户原有的 mode-line。"
   (cond
-   (whispr-buffer--muted " [静音]")
-   (whispr-buffer--paused " [暂停]")
-   (whispr-buffer--recording (concat " " (whispr-buffer-level-string)))
+   (whispr-buffer--muted " [REC 🔇 静音]")
+   (whispr-buffer--paused " [REC ⏸ 暂停]")
+   (whispr-buffer--recording
+    (concat " [REC 🎤"
+            (whispr-buffer-level-string whispr-buffer-level-history)
+            " 🔊"
+            (whispr-buffer-level-string whispr-buffer-sys-level-history)
+            "]"))
    (t "")))
 
 (defun whispr-buffer-mode-line-enable ()
@@ -498,19 +517,24 @@ EVENT 是 `whispr-ipc' 的 final 事件 plist（:text :start :end :speaker :id�
   (max 1 (round (* whispr-silence-warning-seconds
                    (max 1 whispr-buffer-level-rate)))))
 
-(defun whispr-buffer--check-silence (level)
-  "根据 LEVEL 维护静音计数；本次会话第一次超阈值时提醒一次。"
+(defun whispr-buffer--check-silence (level &optional sys)
+  "根据 LEVEL（可选系统音频电平 SYS）维护静音计数；本次会话第一次
+超阈值时提醒一次。
+
+只要两路中有一路有声音就不算静音 —— 会议里对方一直在说、我沉默，
+不该弹“麦克风没电平”。"
   (cond
    ((or (not whispr-buffer--recording)
         whispr-buffer--muted
         whispr-buffer--paused)
     (setq whispr-buffer--silent-samples 0))
-   ((<= (or level 0.0) whispr-silence-threshold)
+   ((and (<= (or level 0.0) whispr-silence-threshold)
+         (<= (or sys 0.0) whispr-silence-threshold))
     (setq whispr-buffer--silent-samples (1+ whispr-buffer--silent-samples))
     (when (and (not whispr-buffer--silence-warned)
                (>= whispr-buffer--silent-samples (whispr-buffer--silence-samples)))
       (setq whispr-buffer--silence-warned t)
-      (message "whispr：麦克风已连续 %.1f 秒没有电平 —— 检查输入设备（M-x whispr-doctor）或系统静音键"
+      (message "whispr：已连续 %.1f 秒没有任何声音 —— 检查输入设备（M-x whispr-doctor）或系统静音键"
                whispr-silence-warning-seconds)))
    (t
     (setq whispr-buffer--silent-samples 0))))
@@ -518,11 +542,12 @@ EVENT 是 `whispr-ipc' 的 final 事件 plist（:text :start :end :speaker :id�
 (defun whispr-buffer-note-level (mic &optional sys)
   "记录一次 10 Hz 的麦克风电平 MIC（可选系统音频电平 SYS）。
 
-同时更新 mode-line 电平条与静音看门狗。返回 MIC。"
+同时更新 mode-line 双电平条与静音看门狗。返回 MIC。"
   (setq whispr-buffer--level (or mic 0.0)
         whispr-buffer--sys-level (or sys 0.0))
   (whispr-buffer--push-level whispr-buffer--level)
-  (whispr-buffer--check-silence whispr-buffer--level)
+  (whispr-buffer--push-sys-level whispr-buffer--sys-level)
+  (whispr-buffer--check-silence whispr-buffer--level whispr-buffer--sys-level)
   (whispr-buffer-refresh-mode-line)
   whispr-buffer--level)
 
@@ -543,6 +568,7 @@ RECORDING 表示正在采集；MUTED 是用户手动静音；PAUSED 表示采集
   (setq whispr-buffer--level 0.0
         whispr-buffer--sys-level 0.0
         whispr-buffer-level-history nil
+        whispr-buffer-sys-level-history nil
         whispr-buffer--silent-samples 0
         whispr-buffer--silence-warned nil)
   (whispr-buffer-set-state recording muted paused))

@@ -14,6 +14,9 @@
 ;;   5. 连续 3 秒 mic == 0.0 只提醒一次；静音/暂停时不提醒
 ;;   6. `whispr-transcribe-file' 通过 `--stdio' 端到端跑真实模型，
 ;;      把中英文识别结果写进 Emacs buffer（模型缺失时自动 skip）
+;;   7. M2-B：会议默认原声路径、ffplay/afplay 回放命令构造、
+;;      按 RET 回放 / 再次按键停止、双说话人（我 / 对方）渲染、
+;;      双电平条与热静音 IPC 命令
 ;;
 ;; 运行：
 ;;   emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-buffer.el \
@@ -131,6 +134,10 @@
                       'whispr-stop))
           (should (eq (lookup-key whispr-meeting-mode-map (kbd "C-c C-m"))
                       'whispr-toggle-mute))
+          (should (eq (lookup-key whispr-meeting-mode-map (kbd "C-c C-y"))
+                      'whispr-toggle-system-audio-mute))
+          (should (eq (lookup-key whispr-meeting-mode-map (kbd "C-c C-o"))
+                      'whispr-meeting-play-at-point))
           (should (eq (lookup-key whispr-meeting-mode-map (kbd "RET"))
                       'whispr-meeting-return)))
       (kill-buffer buffer))))
@@ -454,14 +461,24 @@
                   (whispr-buffer-reset-level t nil t)
                   (dotimes (_ 100) (whispr-buffer-note-level 0.0))))))
 
+(ert-deftest whispr-buffer-test-silence-suppressed-by-system-audio ()
+  "对方（系统音频）一直在说、我沉默时，不该报“没有声音”。"
+  (whispr-buffer-reset-level t nil nil)
+  (should (null (whispr-buffer-test--capture-messages
+                  (dotimes (_ 120) (whispr-buffer-note-level 0.0 0.4)))))
+  (whispr-buffer-reset-level))
+
 (ert-deftest whispr-buffer-test-mode-line-string ()
   "mode-line 片段随状态变化，且未录音时不显示电平。"
   (whispr-buffer-reset-level)
   (should (string-empty-p (whispr-buffer-mode-line-string)))
   (whispr-buffer-set-state t nil nil)
-  (should (string-match-p "\\` [▁▂▃▄▅▆▇█]+\\'"
-                          (progn (whispr-buffer-note-level 0.7)
+  ;; 双电平条：[REC 🎤▅▃▂▁ 🔊▂▁▁▁]
+  (should (string-match-p "\\` \\[REC 🎤[▁▂▃▄▅▆▇█]+ 🔊[▁▂▃▄▅▆▇█]+\\]\\'"
+                          (progn (whispr-buffer-note-level 0.7 0.2)
                                  (whispr-buffer-mode-line-string))))
+  (should (string-match-p "🎤" (whispr-buffer-mode-line-string)))
+  (should (string-match-p "🔊" (whispr-buffer-mode-line-string)))
   (whispr-buffer-set-state t t nil)
   (should (string-match-p "静音" (whispr-buffer-mode-line-string)))
   (whispr-buffer-set-state t nil t)
@@ -481,7 +498,170 @@
       (should-not (local-variable-p 'mode-line-format))
       (should-not (memq (current-buffer) whispr-buffer--active-buffers)))))
 
-;;; ============================== 6. 端到端离线转写 ==============================
+;;; ============================== 6. M2-B 原声回放与双说话人 ==============================
+
+(ert-deftest whispr-buffer-test-meeting-default-audio-path ()
+  "会议默认在原声目录下分配 `YYYYMMDD_HHMMSS.wav' 并写进 `#+AUDIO:'。"
+  (let* ((dir (make-temp-file "whispr-audio-test-" t))
+         (whispr-meeting-audio-directory dir)
+         (whispr-meeting-audio nil)
+         ;; 2026-12-15 22:32:00
+         (path (whispr-meeting-next-audio-path
+                (encode-time (list 0 32 22 15 12 2026 nil nil nil)))))
+    (unwind-protect
+        (progn
+          (should (equal (file-name-nondirectory path) "20261215_223200.wav"))
+          (should (equal (file-name-directory path)
+                         (file-name-as-directory dir)))
+          (let ((buffer (whispr-meeting-create "sensevoice" path)))
+            (unwind-protect
+                (with-current-buffer buffer
+                  (should (string-match-p
+                           (regexp-quote (concat "#+AUDIO: " path))
+                           (buffer-string)))
+                  (should (equal whispr--audio-path path)))
+              (kill-buffer buffer))))
+      (delete-directory dir t))))
+
+(ert-deftest whispr-buffer-test-playback-command-construction ()
+  "优先 ffplay 做秒级跳转；只有 afplay 时只能在开头回放；都没有返回 nil。"
+  (cl-letf (((symbol-function 'executable-find)
+             (lambda (program)
+               (pcase program
+                 ("ffplay" "/opt/ffplay")
+                 ("afplay" "/usr/bin/afplay")
+                 (_ nil)))))
+    (let* ((command (whispr-meeting-playback-command "/tmp/orig.wav" 65.0 70.5))
+           (ss (cl-position "-ss" command :test #'equal))
+           (limit (cl-position "-t" command :test #'equal)))
+      (should (equal (car command) "/opt/ffplay"))
+      (should ss)
+      (should (equal (nth (1+ ss) command) "65.000"))
+      (should limit)
+      (should (equal (nth (1+ limit) command) "5.500"))
+      (should (equal (car (last command)) "/tmp/orig.wav"))
+      (should (member "-nodisp" command))
+      (should (member "-autoexit" command))))
+  (cl-letf (((symbol-function 'executable-find)
+             (lambda (program) (when (equal program "afplay") "/usr/bin/afplay"))))
+    (let ((command (whispr-meeting-playback-command "/tmp/orig.wav" 0.0 2.0)))
+      (should (equal (car command) "/usr/bin/afplay"))
+      (should (member "-t" command)))
+    ;; afplay 不能 seek：从 12 秒开始必须明确拒绝，而不是从头误播
+    (should-not (whispr-meeting-playback-command "/tmp/orig.wav" 12.0 13.0)))
+  (cl-letf (((symbol-function 'executable-find) (lambda (_program) nil)))
+    (should-not (whispr-meeting-playback-command "/tmp/orig.wav" 0.0 1.0))))
+
+(ert-deftest whispr-buffer-test-meeting-play-at-point ()
+  "光标在转写段落上时，回放函数收到该句的 (AUDIO START END)。"
+  (let* ((buffer (whispr-meeting-create "sensevoice" "/tmp/whispr-orig.wav"))
+         (captured nil))
+    (unwind-protect
+        (with-current-buffer buffer
+          (whispr-buffer-append-final
+           buffer (list :text "要回放的句子。" :start 12.5 :end 15.25
+                        :speaker "me" :id 1))
+          (goto-char (cdr (whispr-buffer-test--region-of
+                           (concat (regexp-quote "* 转写正文") "\n") buffer)))
+          (let ((whispr-meeting-playback-function
+                 (lambda (audio start end)
+                   (setq captured (list audio start end)))))
+            (whispr-meeting-play-at-point))
+          (should (equal captured '("/tmp/whispr-orig.wav" 12.5 15.25)))
+          ;; 普通行没有 whispr-start：不触发回放
+          (goto-char (point-min))
+          (let ((whispr-meeting-playback-function
+                 (lambda (&rest _) (ert-fail "普通行不该回放"))))
+            (whispr-meeting-play-at-point)))
+      (kill-buffer buffer))))
+
+(ert-deftest whispr-buffer-test-meeting-playback-toggle-stop ()
+  "正在回放时再按一次回放键 = 停止回放。"
+  (let* ((buffer (whispr-meeting-create "sensevoice" "/tmp/whispr-orig.wav"))
+         (process (make-process :name "whispr-test-playback"
+                                :command '("sleep" "30")
+                                :noquery t)))
+    (unwind-protect
+        (with-current-buffer buffer
+          (whispr-buffer-append-final
+           buffer (list :text "句子。" :start 1.0 :end 2.0 :speaker "me" :id 1))
+          (goto-char (cdr (whispr-buffer-test--region-of
+                           (concat (regexp-quote "* 转写正文") "\n") buffer)))
+          (let ((whispr-meeting--playback process))
+            (whispr-meeting-play-at-point)
+            (should-not whispr-meeting--playback)
+            (should-not (process-live-p process))))
+      (when (process-live-p process)
+        (delete-process process))
+      (kill-buffer buffer))))
+
+(ert-deftest whispr-buffer-test-level-event-updates-both-bars ()
+  "`level' 事件同时驱动麦克风与系统音频两条电平条。"
+  (whispr-buffer-reset-level t nil nil)
+  (whispr--handle-event (list :ev "level" :mic 0.8 :sys 0.2))
+  (should (= whispr-buffer--level 0.8))
+  (should (= whispr-buffer--sys-level 0.2))
+  (should (= (car (last whispr-buffer-level-history)) 0.8))
+  (should (= (car (last whispr-buffer-sys-level-history)) 0.2))
+  (whispr-buffer-reset-level))
+
+(ert-deftest whispr-buffer-test-dual-speaker-rendering ()
+  "核心的 me / system 渲染成 [我] / [对方]，空说话人不加标签。"
+  (let ((buffer (whispr-meeting-create "sensevoice" "/tmp/whispr-orig.wav")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (whispr-buffer-append-final
+           buffer (list :text "我这一句。" :start 1.0 :end 2.0
+                        :speaker "me" :id 0))
+          (whispr-buffer-append-final
+           buffer (list :text "对方那一句。" :start 2.0 :end 3.0
+                        :speaker "system" :id 1))
+          (should (string-match-p "\\[我\\] 我这一句。" (buffer-string)))
+          (should (string-match-p "\\[对方\\] 对方那一句。" (buffer-string)))
+          (should (equal (whispr-buffer-speaker-label "system") "对方"))
+          (should (equal (whispr-buffer-speaker-label "me") "我"))
+          (should-not (whispr-buffer-speaker-label "")))
+      (kill-buffer buffer))))
+
+(ert-deftest whispr-buffer-test-toggle-mute-sends-command ()
+  "C-c C-m / C-c C-y 走核心的 `mute' 命令（不再用 pause 冒充静音）。"
+  (let ((whispr--session (list :mode 'meeting :state 'running :paused nil
+                               :core-paused nil :mic-muted nil :sys-muted nil))
+        (calls nil))
+    (cl-letf (((symbol-function 'whispr-ipc-connected-p) (lambda () t))
+              ((symbol-function 'whispr-ipc-call)
+               (lambda (cmd params &optional _timeout)
+                 (push (cons cmd params) calls)
+                 (list :ev "status" :state "muted"
+                       :mic (plist-get params :mic)
+                       :sys (plist-get params :sys)))))
+      (whispr-toggle-mute)
+      (should (equal (car calls) '("mute" :mic t)))
+      (should (whispr--sget :mic-muted))
+      (whispr-toggle-system-audio-mute)
+      (should (equal (car calls) '("mute" :sys t)))
+      (should (whispr--sget :sys-muted)))
+    ;; 回复失败时回滚本地状态，UI 不能与核心分叉
+    (whispr--sput :mic-muted nil)
+    (cl-letf (((symbol-function 'whispr-ipc-connected-p) (lambda () t))
+              ((symbol-function 'whispr-ipc-call)
+               (lambda (&rest _) (list :ev "error" :code "timeout"))))
+      (whispr-toggle-mute)
+      (should-not (whispr--sget :mic-muted)))))
+
+(ert-deftest whispr-buffer-test-start-params-system-audio ()
+  "start 请求显式带 system_audio：会议按配置请求，听写永远关掉。"
+  (let ((whispr-meeting-system-audio t))
+    (should (eq (plist-get (whispr--start-params "/tmp/a.wav" 'meeting)
+                           :system_audio)
+                t)))
+  (let ((whispr-meeting-system-audio nil))
+    (should (eq (plist-get (whispr--start-params nil 'meeting) :system_audio)
+                :false)))
+  (should (eq (plist-get (whispr--start-params nil 'dictation) :system_audio)
+              :false)))
+
+;;; ============================== 7. 端到端离线转写 ==============================
 
 (defun whispr-buffer-test--fixture (name)
   "返回 SenseVoice 模型自带的测试音频 NAME，不存在时返回 nil。"

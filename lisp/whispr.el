@@ -8,7 +8,8 @@
 ;;   M-x whispr-meeting          新建 `*Whispr: MM-DD HH:MM*' 并开始会议转写
 ;;   M-x whispr-stop             结束当前会话（核心会先把最后一句定稿）
 ;;   M-x whispr-pause-or-resume  暂停/继续（暂停前同样先定稿）
-;;   M-x whispr-toggle-mute      静音/取消静音（静音时不采集、不报无声）
+;;   M-x whispr-toggle-mute      热静音/恢复麦克风（对方声音与主时钟继续）
+;;   M-x whispr-toggle-system-audio-mute  热静音/恢复电脑系统音频
 ;;   M-x whispr-transcribe-file  离线转写本地 WAV/MP3/FLAC
 ;;   M-x whispr-doctor           实机诊断（Emacs 能力 / Helper / TCC / 设备）
 ;;
@@ -59,14 +60,27 @@
   :group 'whispr)
 
 (defcustom whispr-recordings-directory (expand-file-name "~/.whispr/recordings")
-  "原声 WAV 的保存目录（由 `whispr-meeting-save-audio' 控制是否保存）。"
+  "听写模式原声 WAV 的保存目录。
+
+会议模式有自己的 `whispr-meeting-audio-directory'（默认 `~/.whispr/audio'，
+文件名 `YYYYMMDD_HHMMSS.wav'），两者互不影响。"
   :type 'directory
   :group 'whispr)
 
 (defcustom whispr-meeting-save-audio t
-  "会议模式是否把 16 kHz 单声道原声写进 `whispr-recordings-directory'。
+  "会议模式是否把最终混音的 16 kHz 单声道原声写成 WAV。
 
-保留原声才能在会议缓冲区里按 RET 回放核对（M2）。"
+保留原声才能在会议缓冲区里按 RET / C-c C-o 回放核对。路径默认由
+`whispr-meeting-next-audio-path' 分配（`~/.whispr/audio/YYYYMMDD_HHMMSS.wav'）。"
+  :type 'boolean
+  :group 'whispr)
+
+(defcustom whispr-meeting-system-audio t
+  "会议模式是否同时录制电脑系统音频（对方的声音）并与麦克风混音。
+
+对应 start 的 `system_audio: true'。核心用 macOS 14.2+ 的 Core Audio
+Process Tap 采集，不需要 BlackHole；失败时会在 minibuffer 提示并自动
+降级为只录麦克风，不会让整场会议起不来。"
   :type 'boolean
   :group 'whispr)
 
@@ -94,8 +108,9 @@
   "当前会话的 plist；nil 表示没有会话。
 
 键：:mode（dictation / meeting）、:buffer、:state（starting / running）、
-:paused（用户暂停）、:muted（用户静音）、:core-paused（核心实际采集状态）、
-:engine、:audio、:started、:last-error。")
+:paused（用户暂停）、:core-paused（核心实际采集状态）、
+:mic-muted / :sys-muted（两路热静音）、:engine、:audio、:started、
+:last-error。")
 
 (defun whispr--sget (key)
   "读当前会话的 KEY。"
@@ -127,25 +142,36 @@ TRANSPORT 为 nil 时用 `whispr-ipc-transport'；不过非交互（`emacs
                'stdio
              whispr-ipc-transport)))))
 
-(defun whispr--start-params (audio)
-  "构造 start 命令的参数；AUDIO 为 nil 时不带 `save_audio_path'。"
-  (append (list :engine whispr-engine :lang whispr-language)
+(defun whispr--start-params (audio &optional mode)
+  "构造 start 命令的参数；AUDIO 为 nil 时不带 `save_audio_path'。
+
+MODE 为 `meeting' 且 `whispr-meeting-system-audio' 非 nil 时请求系统
+音频内录（混音在核心 mixer 里完成）。"
+  (append (list :engine whispr-engine :lang whispr-language
+                :system_audio (if (and (eq mode 'meeting)
+                                       whispr-meeting-system-audio)
+                                  t :false))
           (when (and whispr-mic-uid (not (string-empty-p whispr-mic-uid)))
             (list :mic_uid whispr-mic-uid))
           (when audio
             (list :save_audio_path audio))))
 
 (defun whispr--next-audio-path (mode)
-  "按 MODE 决定这次会话的原声路径；不保存原声时返回 nil。"
-  (when (if (eq mode 'meeting)
-            whispr-meeting-save-audio
-          whispr-dictation-save-audio)
+  "按 MODE 决定这次会话的原声路径；不保存原声时返回 nil。
+
+会议：`~/.whispr/audio/YYYYMMDD_HHMMSS.wav'（可用 `whispr-meeting-audio'
+强制指定）；听写：`whispr-recordings-directory' 下带 `-dictation' 后缀。"
+  (cond
+   ((eq mode 'meeting)
+    (when whispr-meeting-save-audio
+      (or whispr-meeting-audio (whispr-meeting-next-audio-path))))
+   (whispr-dictation-save-audio
     (let ((dir (expand-file-name whispr-recordings-directory)))
       (make-directory dir t)
-      (expand-file-name (format "%s-%s.wav"
-                                (format-time-string "%Y-%m-%d-%H%M%S")
-                                (if (eq mode 'meeting) "meeting" "dictation"))
-                        dir))))
+      (expand-file-name (format "%s-dictation.wav"
+                                (format-time-string "%Y-%m-%d-%H%M%S"))
+                        dir)))
+   (t nil)))
 
 ;;;; ============================== 事件处理 ==============================
 
@@ -153,7 +179,7 @@ TRANSPORT 为 nil 时用 `whispr-ipc-transport'；不过非交互（`emacs
   "把会话状态同步给电平条与静音看门狗。"
   (whispr-buffer-set-state
    (and whispr--session t)
-   (whispr--sget :muted)
+   (whispr--sget :mic-muted)
    (or (whispr--sget :core-paused) (whispr--sget :paused))))
 
 (defun whispr--on-partial (text)
@@ -179,6 +205,17 @@ TRANSPORT 为 nil 时用 `whispr-ipc-transport'；不过非交互（`emacs
     ("resumed"
      (whispr--sput :core-paused nil)
      (whispr--sync-buffer-state))
+    ("muted"
+     ;; 热静音状态以核心回复为准（用 `mute' 命令直接设置，不经过 pause）
+     (whispr--sput :mic-muted (and (plist-get event :mic) t))
+     (whispr--sput :sys-muted (and (plist-get event :sys) t))
+     (whispr--sync-buffer-state))
+    ("system_audio_unavailable"
+     ;; 非致命：会议降级为只录麦克风，但要让用户知道对方的声音没录进去
+     (message "whispr：系统音频不可用（%s），本次只录麦克风"
+              (or (plist-get event :message)
+                  (plist-get event :code)
+                  "未知原因")))
     ("stopped"
      (whispr--end-session))
     (_ nil)))
@@ -257,11 +294,11 @@ NOTE 非空时在 minibuffer 里说一句。可以重复调用。"
       (whispr-buffer-setup (point))))
   (setq whispr--session
         (list :mode mode :buffer buffer :state 'starting
-              :paused nil :muted nil :core-paused nil
+              :paused nil :mic-muted nil :sys-muted nil :core-paused nil
               :engine whispr-engine :audio audio
               :started (float-time)))
   (whispr-buffer-reset-level t nil nil)
-  (let ((reply (whispr-ipc-call "start" (whispr--start-params audio)
+  (let ((reply (whispr-ipc-call "start" (whispr--start-params audio mode)
                                 whispr-start-timeout)))
     (if (equal (plist-get reply :ev) "status")
         (progn
@@ -276,10 +313,11 @@ NOTE 非空时在 minibuffer 里说一句。可以重复调用。"
         (user-error "whispr：启动失败（%s）" why)))))
 
 (defun whispr--apply-capture-state ()
-  "让核心的采集状态与「暂停 / 静音」两个标志一致。"
-  (let ((desired (and (or (whispr--sget :paused)
-                          (whispr--sget :muted))
-                      t))
+  "让核心的采集状态与「暂停」标志一致。
+
+热静音（麦克风/系统音频）是 mixer 内部的独立开关，**不**通过 pause /
+resume 实现：静音麦克风时对方的声音与主时钟都要继续。"
+  (let ((desired (and (whispr--sget :paused) t))
         (current (and (whispr--sget :core-paused) t)))
     (when (not (eq desired current))
       (let ((reply (whispr-ipc-call (if desired "pause" "resume")
@@ -314,8 +352,11 @@ NOTE 非空时在 minibuffer 里说一句。可以重复调用。"
   "新建会议缓冲区 `*Whispr: MM-DD HH:MM*' 并开始实时转写。
 
 缓冲区自带 `#+TITLE:' / `#+ENGINE:' / `#+AUDIO:' 元信息头、
-`* 转写正文' 与 `* AI 会议纪要'；定稿文字按 `- [HH:MM:SS] [我/对方] 文本'
-落进正文区。快捷键：C-c C-p 暂停/继续、C-c C-m 静音、C-c C-s 停止。"
+`* 转写正文' 与 `* AI 会议纪要'；原声默认写到
+`~/.whispr/audio/YYYYMMDD_HHMMSS.wav'。定稿文字按
+`- [HH:MM:SS] [我/对方] 文本' 落进正文区。快捷键：C-c C-p 暂停/继续、
+C-c C-m 麦克风静音、C-c C-y 电脑系统音频静音、C-c C-s 停止、
+RET / C-c C-o 回放该句原声。"
   (interactive)
   (when (whispr--session-active-p)
     (user-error "whispr：已有转写在进行中，先 M-x whispr-stop"))
@@ -323,7 +364,7 @@ NOTE 非空时在 minibuffer 里说一句。可以重复调用。"
          (buffer (whispr-meeting-create whispr-engine audio)))
     (pop-to-buffer buffer)
     (whispr--begin-session 'meeting buffer audio)
-    (message "whispr：会议转写已开始（C-c C-p 暂停 / C-c C-m 静音 / C-c C-s 停止）")))
+    (message "whispr：会议转写已开始（C-c C-p 暂停 / C-c C-m 麦克风 / C-c C-y 系统音频 / C-c C-s 停止）")))
 
 ;;;###autoload
 (defun whispr-stop ()
@@ -356,18 +397,53 @@ NOTE 非空时在 minibuffer 里说一句。可以重复调用。"
 
 ;;;###autoload
 (defun whispr-toggle-mute ()
-  "静音或取消静音。
+  "热静音 / 取消静音麦克风（C-c C-m）。
 
-核心 M1 没有单路静音命令，这里用 pause/resume 实现「停止采集」语义：
-静音期间不会有 level 事件，也不会触发无声提醒；会话本身继续存活。
-静音和暂停互不影响：两者都取消后才会真正恢复采集。"
+通过核心的 `mute' 命令实现：麦克风静音时它在本方的混音输出里变成零
+样本，但主时钟继续跑、对方（系统音频）照常出声，也照常定稿。"
   (interactive)
+  (whispr--toggle-mute-target 'mic))
+
+;;;###autoload
+(defun whispr-toggle-system-audio-mute ()
+  "热静音 / 取消静音电脑系统音频（C-c C-y）。
+
+静音后转写只剩麦克风（[我]），但系统音频仍被持续消费，取消静音不会
+冒出积压的旧声音。未开系统内录时只更新本地状态。"
+  (interactive)
+  (whispr--toggle-mute-target 'sys))
+
+(defun whispr--toggle-mute-target (target)
+  "把 TARGET（`mic' / `sys'）的静音状态翻转并同步给核心。
+
+回复没确认时回滚本地状态，避免 UI 和实际采集状态分叉。"
   (unless whispr--session
     (user-error "whispr：当前没有进行中的转写"))
-  (let ((muted (not (whispr--sget :muted))))
-    (whispr--sput :muted muted)
-    (whispr--apply-capture-state)
-    (message "whispr：%s" (if muted "麦克风已静音（不采集、不提醒）" "已取消静音"))))
+  (let* ((key (if (eq target 'sys) :sys-muted :mic-muted))
+         (new (not (whispr--sget key)))
+         (field (if (eq target 'sys) :sys :mic)))
+    (whispr--sput key new)
+    (let* ((reply (if (whispr-ipc-connected-p)
+                      (whispr-ipc-call "mute" (list field new)
+                                       whispr-command-timeout)
+                    (list :ev "error" :code "disconnected")))
+           (ok (equal (plist-get reply :ev) "status")))
+      (unless ok
+        (whispr--sput key (not new))
+        (message "whispr：静音请求未确认（%s）"
+                 (or (plist-get reply :message)
+                     (plist-get reply :code)
+                     "未知原因"))))
+    (whispr--sync-buffer-state)
+    (if (eq target 'sys)
+        (message "whispr：%s"
+                 (if (whispr--sget :sys-muted)
+                     "电脑系统音频已静音（只录我）"
+                   "电脑系统音频已恢复"))
+      (message "whispr：%s"
+               (if (whispr--sget :mic-muted)
+                   "麦克风已静音（只录对方）"
+                 "麦克风已恢复")))))
 
 ;;;; ============================== 离线转写 ==============================
 
