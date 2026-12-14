@@ -4,6 +4,7 @@
  * 保持纯 C，不依赖任何第三方库，方便单测与 ObjC 平台层共用。
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "whispr_types.h"
@@ -112,4 +113,36 @@ void whispr_config_defaults(whispr_config_t *cfg)
     cfg->vad.vad_max_speech_ms  = 15000;
     cfg->vad.window_ms          = 1250;
     cfg->vad.keep_tail_words    = true;
+}
+
+whispr_error_t whispr_expand_path(const char *in, char *out, size_t cap)
+{
+    if (in == NULL || out == NULL || cap == 0) {
+        return WHISPR_ERR_INVALID_ARG;
+    }
+
+    const char *tail = in;
+    size_t prefix_len = 0;
+
+    if (in[0] == '~' && (in[1] == '/' || in[1] == '\0')) {
+        const char *home = getenv("HOME");
+        if (home == NULL || home[0] == '\0') {
+            return WHISPR_ERR_INVALID_ARG;
+        }
+        prefix_len = strlen(home);
+        if (prefix_len >= cap) {
+            return WHISPR_ERR_INVALID_ARG;
+        }
+        memcpy(out, home, prefix_len);
+        tail = in + 1;   /* 跳过 '~'，保留后面的 "/..." */
+    } else if (in[0] == '~') {
+        return WHISPR_ERR_INVALID_ARG;  /* "~user/..." 不支持，避免猜错家目录 */
+    }
+
+    size_t tail_len = strlen(tail);
+    if (prefix_len + tail_len >= cap) {
+        return WHISPR_ERR_INVALID_ARG;
+    }
+    memcpy(out + prefix_len, tail, tail_len + 1);
+    return WHISPR_OK;
 }

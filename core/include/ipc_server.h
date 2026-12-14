@@ -160,6 +160,13 @@ void whispr_ipc_server_free(whispr_ipc_server_t *srv);
 /* 实际监听/使用的 socket 路径（已展开 ~；stdio 模式为空串） */
 const char *whispr_ipc_server_path(const whispr_ipc_server_t *srv);
 
+/*
+ * 标记“服务器正在做长任务”（例如麦克风会话进行中）。
+ * busy 为真时空闲超时不会触发自动退出 —— 否则客户端意外断开会让一段
+ * 正在录制的会话在 idle-timeout 秒后被进程退出杀掉。
+ */
+void whispr_ipc_server_set_busy(whispr_ipc_server_t *srv, bool busy);
+
 /* ============================== 发送 ============================== */
 
 /*
@@ -181,6 +188,34 @@ whispr_error_t whispr_ipc_send_error(whispr_ipc_client_t *client,
 
 /* 把同一条事件推给所有客户端，返回成功入队的客户端数。 */
 size_t whispr_ipc_broadcast_doc(whispr_ipc_server_t *srv, yyjson_mut_doc *doc);
+
+/*
+ * 线程安全的事件投递（M1 起音频消费线程要用）。
+ *
+ * 事件循环是单线程的（kqueue + 每个客户端自己的缓冲），所以任何一个
+ * 非事件循环线程都不能直接调用 broadcast/send_line —— 那会和主线程
+ * 同时改同一个 client 的待发缓冲。这里的做法是：
+ *
+ *   post_json()  ->  pthread_mutex 保护的待发队列 + 往 self-pipe 写一个字节
+ *   事件循环     ->  EVFILT_READ 看到 pipe 可读，在**主线程**里广播出去
+ *
+ * json/len 是一整条已序列化的 JSON（不含 '\n'）。函数内部会拷贝一份，
+ * 调用方返回值后可以直接 free。任何线程、任何时候都可以调用。
+ *
+ * 返回 WHISPR_OK / WHISPR_ERR_INVALID_ARG / WHISPR_ERR_OOM。
+ */
+whispr_error_t whispr_ipc_post_json(whispr_ipc_server_t *srv,
+                                    const char *json, size_t len);
+
+/* 便捷封装：序列化 yyjson doc 后投递（序列化在调用线程完成） */
+whispr_error_t whispr_ipc_post_doc(whispr_ipc_server_t *srv, yyjson_mut_doc *doc);
+
+/*
+ * 在**事件循环线程**里立即把已排队的事件广播出去。
+ * 命令处理器内部会推送事件（例如 transcribe_file 的 final）时，回到 kevent
+ * 之前先排空一次，客户端才能在这一条命令的响应顺序里看到它们。
+ */
+void whispr_ipc_flush_posts(whispr_ipc_server_t *srv);
 
 #ifdef __cplusplus
 } /* extern "C" */

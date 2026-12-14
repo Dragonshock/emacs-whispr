@@ -217,6 +217,13 @@ const char *whispr_error_str(whispr_error_t e);
 /* 把配置结构体填成一套可直接开跑的默认值（16 kHz / sensevoice / 默认模型路径） */
 void whispr_config_defaults(whispr_config_t *cfg);
 
+/*
+ * 展开路径里前导的 "~"（只用 $HOME，不查 passwd，避免沙箱/launchd 下
+ * 拿到与启动进程不一致的家目录）。其余内容原样拷贝。
+ * 返回 WHISPR_OK / WHISPR_ERR_INVALID_ARG（含未展开 ~ 或超出 cap）。
+ */
+whispr_error_t whispr_expand_path(const char *in, char *out, size_t cap);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

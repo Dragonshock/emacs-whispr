@@ -4,21 +4,38 @@
  * 职责边界：
  *   - 解析 CLI（--stdio / --socket / --idle-timeout / --version）
  *   - 处理 SIGINT / SIGTERM，优雅退出并让 ipc_server 删掉自己的 socket 文件
- *   - 把 NDJSON 命令翻译成业务动作（hello / list_devices / ping / shutdown）
+ *   - 把 NDJSON 命令翻译成业务动作
  *
- * 传输、帧解析与 JSON 编解码都在 ipc_server.c；本文件只负责“回复什么”。
+ * M1 新增的命令（都在本文件里接线）：
+ *   start            开麦克风流：TCC 检查 -> 加载模型 -> VAD -> streaming -> mic
+ *   pause / resume   暂停时先把当前句收尾成 final，恢复后继续
+ *   stop             收尾当前句、停设备、释放 VAD/streaming
+ *   toggle           没跑就 start，在跑就 stop
+ *   transcribe_file  离线解码本地 WAV/MP3/FLAC -> 同一套 VAD + SenseVoice
+ *
+ * 线程边界：
+ *   - 事件循环线程（本文件所有 handler）只做命令解析与状态机切换
+ *   - 音频消费线程（audio_mic 内部）跑 ASR 并通过 whispr_ipc_post_json()
+ *     线程安全地把 partial/final/level 投递给事件循环
+ *
  * stdout 一行只允许出现 NDJSON 事件（--version/--help 除外），
  * 排障信息全部走 stderr。
  */
 #include <errno.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#include "asr_engine.h"
 #include "audio_capture.h"
+#include "audio_mic.h"
 #include "ipc_server.h"
+#include "miniaudio.h"
+#include "streaming.h"
+#include "vad_silero.h"
 #include "whispr_types.h"
 #include "yyjson.h"
 
@@ -34,7 +51,154 @@ static void on_fatal_signal(int signo)
     }
 }
 
-/* ============================== CLI ============================== */
+/* ============================== 会话 ============================== */
+
+/*
+ * 整个进程只有一份会话。模型（237 MB INT8）加载一次就一直缓存到退出，
+ * 避免每次 start 都阻塞几秒；VAD 与 streaming 有内部状态，则每次 start
+ * 都新建、stop 时销毁 —— 这样第二次开录不会带着上一次的语音/静音计数。
+ */
+typedef struct {
+    whispr_ipc_server_t *srv;
+    whispr_config_t      cfg;
+
+    whispr_asr_engine_t *asr;       /* 缓存，进程级 */
+    whispr_vad_t        *vad;       /* 每会话 */
+    whispr_stream_t     *stream;    /* 每会话 */
+    whispr_mic_t        *mic;       /* 每会话 */
+    bool                 running;   /* 麦克风流是否开着 */
+    bool                 paused;
+} whispr_session_t;
+
+static whispr_session_t g_session;
+
+/* ============================== 事件构造 ============================== */
+
+static void post_doc(whispr_session_t *s, yyjson_mut_doc *doc)
+{
+    if (s->srv != NULL && doc != NULL) {
+        if (whispr_ipc_post_doc(s->srv, doc) != WHISPR_OK) {
+            /* 队列满了就丢这一条：音频线程绝不能因此阻塞 */
+        }
+    }
+}
+
+static void emit_status(whispr_session_t *s, const char *state)
+{
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (doc == NULL) {
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "ev", "status");
+    yyjson_mut_obj_add_str(doc, root, "state", state);
+    post_doc(s, doc);
+    yyjson_mut_doc_free(doc);
+}
+
+/* ============================== 音频回调 ============================== */
+
+/* 消费线程：一块 16 kHz f32 PCM 到手，交给滑窗调度器 */
+static void on_mic_block(void *ctx, const float *samples, size_t n_frames)
+{
+    whispr_session_t *s = (whispr_session_t *)ctx;
+    if (s->stream == NULL) {
+        return;
+    }
+    (void)whispr_stream_feed(s->stream, samples, n_frames);
+}
+
+/* 消费线程：10 Hz 音量电平（平方根压缩后的 0..1） */
+static void on_mic_level(void *ctx, float level)
+{
+    whispr_session_t *s = (whispr_session_t *)ctx;
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (doc == NULL) {
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "ev", "level");
+    yyjson_mut_obj_add_real(doc, root, "mic", (double)level);
+    post_doc(s, doc);
+    yyjson_mut_doc_free(doc);
+}
+
+/* 消费线程 / 事件循环线程（transcribe_file）：partial / final */
+static void on_stream_event(void *ctx, const whispr_stream_event_t *ev)
+{
+    whispr_session_t *s = (whispr_session_t *)ctx;
+    if (ev == NULL || ev->text == NULL || ev->text_len == 0) {
+        return;
+    }
+
+    bool is_final = (ev->kind == WHISPR_STREAM_FINAL);
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (doc == NULL) {
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "ev", is_final ? "final" : "partial");
+    yyjson_mut_obj_add_uint(doc, root, "seq", ev->seq);
+    yyjson_mut_obj_add_uint(doc, root, "id", ev->id);
+    yyjson_mut_obj_add_real(doc, root, "start", (double)ev->start_ms / 1000.0);
+    yyjson_mut_obj_add_real(doc, root, "end", (double)ev->end_ms / 1000.0);
+    yyjson_mut_obj_add_str(doc, root, "speaker", "me");
+    yyjson_mut_obj_add_bool(doc, root, "final", is_final);
+    yyjson_mut_obj_add_str(doc, root, "text", ev->text);
+    post_doc(s, doc);
+    yyjson_mut_doc_free(doc);
+}
+
+/* ============================== 模型/VAD 生命周期 ============================== */
+
+/* 只加载一次；失败时释放干净，下次命令可以重试 */
+static whispr_error_t session_ensure_asr(whispr_session_t *s)
+{
+    if (s->asr != NULL) {
+        return WHISPR_OK;
+    }
+
+    whispr_asr_engine_t *engine = whispr_asr_engine_create(s->cfg.engine);
+    if (engine == NULL) {
+        return WHISPR_ERR_MODEL_LOAD;   /* 目前只有 sensevoice；whisper 属于 M3 */
+    }
+
+    emit_status(s, "loading_model");
+    whispr_error_t rc = engine->init(engine, &s->cfg);
+    if (rc != WHISPR_OK) {
+        engine->destroy(engine);
+        return rc;
+    }
+    s->asr = engine;
+    emit_status(s, "model_ready");
+    return WHISPR_OK;
+}
+
+static void session_teardown_audio(whispr_session_t *s)
+{
+    if (s->mic != NULL) {
+        whispr_mic_stop(s->mic);
+        whispr_mic_destroy(s->mic);
+        s->mic = NULL;
+    }
+    if (s->stream != NULL) {
+        whispr_stream_destroy(s->stream);
+        s->stream = NULL;
+    }
+    if (s->vad != NULL) {
+        whispr_vad_destroy(s->vad);
+        s->vad = NULL;
+    }
+    s->running = false;
+    s->paused  = false;
+}
+
+/* ============================== 命令行参数 ============================== */
 
 typedef struct {
     whispr_run_mode_t mode;
@@ -60,6 +224,8 @@ static void print_usage(FILE *out)
             "  --version                打印版本后退出\n"
             "  -h, --help               显示本帮助\n"
             "\n"
+            "命令: hello / list_devices / ping / shutdown / start / pause / resume / stop /\n"
+            "      toggle / transcribe_file\n"
             "单行 NDJSON 上限 256 KiB；每条命令必须在同一行内。\n"
             "环境变量 WHISPR_DEBUG=1 打开 stderr 排障日志。\n",
             WHISPR_VERSION, WHISPR_DEFAULT_SOCKET);
@@ -160,7 +326,7 @@ static void add_permissions(yyjson_mut_doc *doc, yyjson_mut_val *root)
     yyjson_mut_obj_add_val(doc, root, "permissions", permissions);
 }
 
-static void reply_hello(whispr_ipc_client_t *client)
+static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
 {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (doc == NULL) {
@@ -177,6 +343,10 @@ static void reply_hello(whispr_ipc_client_t *client)
     yyjson_mut_arr_add_str(doc, engines, "sensevoice");
     yyjson_mut_arr_add_str(doc, engines, "whisper");
     yyjson_mut_obj_add_val(doc, root, "engines", engines);
+
+    yyjson_mut_obj_add_bool(doc, root, "running", s->running);
+    yyjson_mut_obj_add_bool(doc, root, "paused", s->paused);
+    yyjson_mut_obj_add_bool(doc, root, "model_loaded", s->asr != NULL);
 
     add_permissions(doc, root);
 
@@ -256,18 +426,334 @@ static void reply_devices(whispr_ipc_client_t *client)
     free(devices);
 }
 
-/* ============================== 命令分发 ============================== */
+/* ============================== 命令：start / pause / resume / stop ============================== */
 
-static whispr_ipc_reply_t handle_request(whispr_ipc_server_t *srv,
-                                         whispr_ipc_client_t *client,
-                                         const whispr_ipc_request_t *req,
-                                         void *userdata)
+/* 从请求里取可选字段覆盖 cfg（只影响后续的 start） */
+static void apply_start_options(whispr_session_t *s, const whispr_ipc_request_t *req)
 {
-    (void)userdata;
+    const char *value = NULL;
 
-    if (srv == NULL || req == NULL) {
+    value = whispr_ipc_request_str_field(req, "engine");
+    if (value != NULL) {
+        if (strcmp(value, "whisper") == 0) {
+            s->cfg.engine = WHISPR_ENGINE_WHISPER;
+        } else if (strcmp(value, "sensevoice") == 0) {
+            s->cfg.engine = WHISPR_ENGINE_SENSEVOICE;
+        }
+    }
+
+    value = whispr_ipc_request_str_field(req, "lang");
+    if (value != NULL) {
+        if (strcmp(value, "zh") == 0) {
+            s->cfg.lang = WHISPR_LANG_ZH;
+        } else if (strcmp(value, "en") == 0) {
+            s->cfg.lang = WHISPR_LANG_EN;
+        } else if (strcmp(value, "auto") == 0) {
+            s->cfg.lang = WHISPR_LANG_AUTO;
+        }
+    }
+
+    value = whispr_ipc_request_str_field(req, "mic_uid");
+    if (value != NULL) {
+        snprintf(s->cfg.mic_uid, sizeof(s->cfg.mic_uid), "%s", value);
+    }
+
+    value = whispr_ipc_request_str_field(req, "save_audio_path");
+    if (value != NULL) {
+        snprintf(s->cfg.save_audio_path, sizeof(s->cfg.save_audio_path), "%s", value);
+    }
+
+    const yyjson_val *field = NULL;
+
+    field = whispr_ipc_request_field(req, "level_hz");
+    if (yyjson_is_int(field)) {
+        int hz = (int)yyjson_get_sint(field);
+        if (hz > 0 && hz <= 100) {
+            s->cfg.level_hz = hz;
+        }
+    }
+
+    field = whispr_ipc_request_field(req, "vad_threshold");
+    if (yyjson_is_num(field)) {
+        double v = yyjson_get_num(field);
+        if (v > 0.0 && v <= 1.0) {
+            s->cfg.vad.vad_threshold = (float)v;
+        }
+    }
+
+    field = whispr_ipc_request_field(req, "vad_min_silence_ms");
+    if (yyjson_is_int(field)) {
+        int64_t v = yyjson_get_sint(field);
+        if (v >= 50 && v <= 5000) {
+            s->cfg.vad.vad_min_silence_ms = (int)v;
+        }
+    }
+
+    field = whispr_ipc_request_field(req, "vad_min_speech_ms");
+    if (yyjson_is_int(field)) {
+        int64_t v = yyjson_get_sint(field);
+        if (v >= 0 && v <= 5000) {
+            s->cfg.vad.vad_min_speech_ms = (int)v;
+        }
+    }
+
+    field = whispr_ipc_request_field(req, "vad_max_speech_ms");
+    if (yyjson_is_int(field)) {
+        int64_t v = yyjson_get_sint(field);
+        if (v >= 1000 && v <= 120000) {
+            s->cfg.vad.vad_max_speech_ms = (int)v;
+        }
+    }
+}
+
+/*
+ * 开流。权限检查必须排在**最前面**：
+ *   denied / restricted -> 直接 error 事件并返回，绝不打开设备（否则就是
+ *   静默录一段全零音频，用户以为在转写其实什么都没发生）。
+ */
+static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_request_t *req,
+                                    const char **detail)
+{
+    *detail = NULL;
+
+    whispr_perm_status_t perm = whispr_mac_mic_permission();
+    if (perm == WHISPR_PERM_DENIED || perm == WHISPR_PERM_RESTRICTED) {
+        *detail = (perm == WHISPR_PERM_DENIED)
+                      ? "麦克风权限被拒绝：请到「系统设置 > 隐私与安全性 > 麦克风」勾选 WhisperCore，然后重新 start"
+                      : "麦克风被系统策略限制（家长控制 / MDM），无法开录";
+        return WHISPR_ERR_PERM_MIC;
+    }
+
+    if (req != NULL) {
+        apply_start_options(s, req);
+    }
+
+    session_teardown_audio(s);
+
+    whispr_error_t rc = session_ensure_asr(s);
+    if (rc != WHISPR_OK) {
+        *detail = "模型加载失败（检查 ~/.whispr/models/，可运行 scripts/fetch-models.sh）";
+        return rc;
+    }
+
+    /* VAD：每次开录都新建，避免带上上一次的语音/静音计数 */
+    s->vad = whispr_vad_create(&s->cfg.vad, s->cfg.vad_model_path, WHISPR_SAMPLE_RATE);
+    if (s->vad == NULL) {
+        *detail = "Silero VAD 加载失败（~/.whispr/models/silero_vad.onnx）";
+        return WHISPR_ERR_MODEL_LOAD;
+    }
+
+    whispr_vad_iface_t iface = whispr_vad_iface(s->vad);
+    s->stream = whispr_stream_create(s->asr, &iface, &s->cfg.vad);
+    if (s->stream == NULL) {
+        session_teardown_audio(s);
+        *detail = "滑窗调度器初始化失败（内存不足？）";
+        return WHISPR_ERR_OOM;
+    }
+    whispr_stream_set_event_fn(s->stream, on_stream_event, s);
+
+    s->mic = whispr_mic_create(&s->cfg);
+    if (s->mic == NULL) {
+        session_teardown_audio(s);
+        *detail = "采集器初始化失败（内存不足？）";
+        return WHISPR_ERR_OOM;
+    }
+
+    rc = whispr_mic_start(s->mic, on_mic_block, on_mic_level, s);
+    if (rc != WHISPR_OK) {
+        session_teardown_audio(s);
+        switch (rc) {
+        case WHISPR_ERR_PERM_MIC:
+            *detail = "麦克风权限不足，拒绝开录";
+            break;
+        case WHISPR_ERR_AUDIO_DEVICE:
+            *detail = "找不到指定麦克风（uid 可能已失效），请重新 list_devices";
+            break;
+        default:
+            *detail = "无法打开麦克风设备";
+            break;
+        }
+        return rc;
+    }
+
+    s->running = true;
+    s->paused  = false;
+    whispr_ipc_server_set_busy(s->srv, true);
+
+    /* 一条信息量足够的 started 事件：设备名 + 原生采样率便于排查重采样 */
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (doc != NULL) {
+        yyjson_mut_val *root = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, root);
+        yyjson_mut_obj_add_str(doc, root, "ev", "status");
+        yyjson_mut_obj_add_str(doc, root, "state", "started");
+        yyjson_mut_obj_add_str(doc, root, "engine", s->asr != NULL ? s->asr->name : "");
+        yyjson_mut_obj_add_str(doc, root, "device", whispr_mic_device_name(s->mic));
+        yyjson_mut_obj_add_int(doc, root, "native_sample_rate",
+                               (int64_t)whispr_mic_native_sample_rate(s->mic));
+        yyjson_mut_obj_add_int(doc, root, "sample_rate", WHISPR_SAMPLE_RATE);
+        yyjson_mut_obj_add_bool(doc, root, "paused", false);
+        post_doc(s, doc);
+        yyjson_mut_doc_free(doc);
+    }
+    return WHISPR_OK;
+}
+
+static void session_stop(whispr_session_t *s)
+{
+    if (s->mic != NULL) {
+        /* 先关闸并等消费线程退出 on_block，再 stop（stop 自己也会 join，
+         * 这里多一道同步是为了让逻辑在任何调用顺序下都成立） */
+        whispr_mic_pause_and_sync(s->mic);
+        whispr_mic_stop(s->mic);
+    }
+    if (s->stream != NULL && s->running) {
+        /* 把缓冲区里剩下的语音收尾成 final（stop 也绝不丢最后一句话） */
+        (void)whispr_stream_flush(s->stream);
+    }
+    session_teardown_audio(s);
+}
+
+/* ============================== 命令：transcribe_file ============================== */
+
+static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
+                                              whispr_ipc_client_t *client,
+                                              whispr_session_t *s,
+                                              const whispr_ipc_request_t *req)
+{
+    const char *path_arg = whispr_ipc_request_str_field(req, "path");
+    if (path_arg == NULL || path_arg[0] == '\0') {
+        whispr_ipc_send_error(client, "invalid_argument", "transcribe_file 需要 \"path\" 字段");
         return WHISPR_IPC_REPLY_OK;
     }
+
+    if (s->running) {
+        whispr_ipc_send_error(client, "busy",
+                              "麦克风采集正在进行中，先 stop 再 transcribe_file");
+        return WHISPR_IPC_REPLY_OK;
+    }
+
+    char path[WHISPR_PATH_MAX];
+    if (whispr_expand_path(path_arg, path, sizeof(path)) != WHISPR_OK) {
+        whispr_ipc_send_error(client, "invalid_argument", "path 过长或含不支持的 ~user 展开");
+        return WHISPR_IPC_REPLY_OK;
+    }
+
+    apply_start_options(s, req);
+
+    whispr_error_t rc = session_ensure_asr(s);
+    if (rc != WHISPR_OK) {
+        whispr_ipc_send_error(client, whispr_error_str(rc),
+                              "模型加载失败（检查 ~/.whispr/models/，可运行 scripts/fetch-models.sh）");
+        return WHISPR_IPC_REPLY_OK;
+    }
+
+    whispr_vad_t *vad = whispr_vad_create(&s->cfg.vad, s->cfg.vad_model_path,
+                                          WHISPR_SAMPLE_RATE);
+    if (vad == NULL) {
+        whispr_ipc_send_error(client, whispr_error_str(WHISPR_ERR_MODEL_LOAD),
+                              "Silero VAD 加载失败（~/.whispr/models/silero_vad.onnx）");
+        return WHISPR_IPC_REPLY_OK;
+    }
+    whispr_vad_iface_t iface = whispr_vad_iface(vad);
+
+    whispr_stream_t *stream = whispr_stream_create(s->asr, &iface, &s->cfg.vad);
+    if (stream == NULL) {
+        whispr_vad_destroy(vad);
+        whispr_ipc_send_error(client, whispr_error_str(WHISPR_ERR_OOM), "内存不足");
+        return WHISPR_IPC_REPLY_OK;
+    }
+    whispr_stream_set_event_fn(stream, on_stream_event, s);
+
+    /* 解码配置：直接要 16 kHz mono f32，miniaudio 内部用状态化转换器
+     * （同样的抗混叠重采样）把 44.1/48 kHz 的下采样一次做对。 */
+    ma_decoder_config dcfg = ma_decoder_config_init(ma_format_f32,
+                                                    WHISPR_CHANNELS,
+                                                    WHISPR_SAMPLE_RATE);
+    dcfg.resampling.algorithm       = ma_resample_algorithm_linear;
+    dcfg.resampling.linear.lpfOrder = MA_MAX_FILTER_ORDER;
+
+    ma_decoder decoder;
+    ma_result mr = ma_decoder_init_file(path, &dcfg, &decoder);
+    if (mr != MA_SUCCESS) {
+        whispr_stream_destroy(stream);
+        whispr_vad_destroy(vad);
+        whispr_ipc_send_error(client, whispr_error_str(WHISPR_ERR_NOT_FOUND),
+                              "无法解码该音频文件（支持 WAV / MP3 / FLAC）");
+        return WHISPR_IPC_REPLY_OK;
+    }
+
+    emit_status(s, "transcribing");
+
+    /* 每次 1600 帧（100 ms）喂一遍，和实时路径完全同一套调度器 */
+    enum { CHUNK_FRAMES = 1600 };
+    float *chunk = (float *)malloc(CHUNK_FRAMES * sizeof(float));
+    if (chunk == NULL) {
+        ma_decoder_uninit(&decoder);
+        whispr_stream_destroy(stream);
+        whispr_vad_destroy(vad);
+        whispr_ipc_send_error(client, whispr_error_str(WHISPR_ERR_OOM), "内存不足");
+        return WHISPR_IPC_REPLY_OK;
+    }
+
+    uint64_t total_frames = 0;
+    for (;;) {
+        ma_uint64 got = 0;
+        mr = ma_decoder_read_pcm_frames(&decoder, chunk, CHUNK_FRAMES, &got);
+        if (got == 0) {
+            break;
+        }
+        (void)whispr_stream_feed(stream, chunk, (size_t)got);
+        total_frames += got;
+        if (mr != MA_SUCCESS && mr != MA_AT_END) {
+            break;
+        }
+    }
+    (void)whispr_stream_flush(stream);
+
+    int64_t last_end_ms = whispr_stream_last_end_ms(stream);
+
+    free(chunk);
+    ma_decoder_uninit(&decoder);
+    whispr_stream_destroy(stream);
+    whispr_vad_destroy(vad);
+
+    /* 事件是投递到队列的，这里在主线程立即排一次，保证 transcribe_file
+     * 返回前客户端已经拿到全部 final（stdio 场景尤其重要）。 */
+    whispr_ipc_flush_posts(srv);
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (doc != NULL) {
+        yyjson_mut_val *root = yyjson_mut_obj(doc);
+        yyjson_mut_doc_set_root(doc, root);
+        yyjson_mut_obj_add_str(doc, root, "ev", "status");
+        yyjson_mut_obj_add_str(doc, root, "state", "transcribe_done");
+        yyjson_mut_obj_add_str(doc, root, "path", path);
+        yyjson_mut_obj_add_int(doc, root, "samples", (int64_t)total_frames);
+        yyjson_mut_obj_add_real(doc, root, "duration",
+                                (double)total_frames / (double)WHISPR_SAMPLE_RATE);
+        yyjson_mut_obj_add_real(doc, root, "last_end",
+                                (double)last_end_ms / 1000.0);
+        (void)whispr_ipc_send_doc(client, doc);
+        yyjson_mut_doc_free(doc);
+    }
+
+    return WHISPR_IPC_REPLY_OK;
+}
+
+/* ============================== 命令分发 ============================== */
+
+static whispr_ipc_reply_t dispatch_request(whispr_ipc_server_t *srv,
+                                           whispr_ipc_client_t *client,
+                                           const whispr_ipc_request_t *req,
+                                           void *userdata)
+{
+    whispr_session_t *s = (whispr_session_t *)userdata;
+
+    if (srv == NULL || req == NULL || s == NULL) {
+        return WHISPR_IPC_REPLY_OK;
+    }
+    s->srv = srv;
 
     if (strcmp(req->cmd, "hello") == 0) {
         /* proto 缺省（0）按兼容处理；显式声明了不兼容版本才报错 */
@@ -278,7 +764,7 @@ static whispr_ipc_reply_t handle_request(whispr_ipc_server_t *srv,
             whispr_ipc_send_error(client, "protocol_version", message);
             return WHISPR_IPC_REPLY_OK;
         }
-        reply_hello(client);
+        reply_hello(client, s);
         return WHISPR_IPC_REPLY_OK;
     }
 
@@ -300,7 +786,90 @@ static whispr_ipc_reply_t handle_request(whispr_ipc_server_t *srv,
         return WHISPR_IPC_REPLY_OK;
     }
 
+    if (strcmp(req->cmd, "start") == 0) {
+        const char *detail = NULL;
+        whispr_error_t rc = session_start(s, req, &detail);
+        if (rc != WHISPR_OK) {
+            whispr_ipc_send_error(client,
+                                  rc == WHISPR_ERR_PERM_MIC ? "permission_microphone"
+                                                            : whispr_error_str(rc),
+                                  detail != NULL ? detail : "无法开始录音");
+        }
+        return WHISPR_IPC_REPLY_OK;
+    }
+
+    if (strcmp(req->cmd, "pause") == 0) {
+        if (!s->running) {
+            whispr_ipc_send_error(client, "not_running", "当前没有正在进行的采集");
+            return WHISPR_IPC_REPLY_OK;
+        }
+        /* 暂停前先把当前句收尾成 final，避免半句话永远停在 partial。
+         *
+         * 关键：必须先用 pause_and_sync() 把消费线程挡在 on_block 外面，
+         * 否则这里 flush 会和消费线程的 whispr_stream_feed 并发：
+         *   - stream_append 的 realloc 与 flush 读句缓冲竞争 -> UAF/崩溃
+         *   - 同一个 sherpa-onnx recognizer/Stream 被两个线程并发 transcribe
+         * pause_and_sync 返回时保证「没有任何 on_block 在执行，且恢复前
+         * 不会再进入」，此时 flush 才是单线程独占的。 */
+        if (s->mic != NULL) {
+            whispr_mic_pause_and_sync(s->mic);
+        }
+        if (s->stream != NULL) {
+            (void)whispr_stream_flush(s->stream);
+        }
+        s->paused = true;
+        emit_status(s, "paused");
+        return WHISPR_IPC_REPLY_OK;
+    }
+
+    if (strcmp(req->cmd, "resume") == 0) {
+        if (!s->running) {
+            whispr_ipc_send_error(client, "not_running", "当前没有正在进行的采集");
+            return WHISPR_IPC_REPLY_OK;
+        }
+        if (s->mic != NULL) {
+            whispr_mic_set_paused(s->mic, false);
+        }
+        s->paused = false;
+        emit_status(s, "resumed");
+        return WHISPR_IPC_REPLY_OK;
+    }
+
+    if (strcmp(req->cmd, "stop") == 0) {
+        if (!s->running) {
+            emit_status(s, "stopped");
+            return WHISPR_IPC_REPLY_OK;
+        }
+        session_stop(s);
+        emit_status(s, "stopped");
+        return WHISPR_IPC_REPLY_OK;
+    }
+
+    if (strcmp(req->cmd, "toggle") == 0) {
+        if (s->running) {
+            session_stop(s);
+            emit_status(s, "stopped");
+            return WHISPR_IPC_REPLY_OK;
+        }
+        const char *detail = NULL;
+        whispr_error_t rc = session_start(s, req, &detail);
+        if (rc != WHISPR_OK) {
+            whispr_ipc_send_error(client,
+                                  rc == WHISPR_ERR_PERM_MIC ? "permission_microphone"
+                                                            : whispr_error_str(rc),
+                                  detail != NULL ? detail : "无法开始录音");
+        }
+        return WHISPR_IPC_REPLY_OK;
+    }
+
+    if (strcmp(req->cmd, "transcribe_file") == 0) {
+        return cmd_transcribe_file(srv, client, s, req);
+    }
+
     if (strcmp(req->cmd, "shutdown") == 0) {
+        if (s->running) {
+            session_stop(s);
+        }
         yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
         if (doc != NULL) {
             yyjson_mut_val *root = yyjson_mut_obj(doc);
@@ -315,8 +884,24 @@ static whispr_ipc_reply_t handle_request(whispr_ipc_server_t *srv,
     }
 
     whispr_ipc_send_error(client, "unknown_command",
-                          "未知命令；M0-B 支持 hello / list_devices / ping / shutdown");
+                          "未知命令；支持 hello / list_devices / ping / shutdown / start / "
+                          "pause / resume / stop / toggle / transcribe_file");
     return WHISPR_IPC_REPLY_OK;
+}
+
+/*
+ * handler 包装：命令处理器里产生的事件（status / error / final）是投递到
+ * 线程安全队列的。这里在回到 kevent 之前立刻排一次，保证“命令 -> 它自己的
+ * 事件”之间的顺序对客户端是确定的，也避免客户端在这一轮就断开时丢事件。
+ */
+static whispr_ipc_reply_t handle_request(whispr_ipc_server_t *srv,
+                                         whispr_ipc_client_t *client,
+                                         const whispr_ipc_request_t *req,
+                                         void *userdata)
+{
+    whispr_ipc_reply_t reply = dispatch_request(srv, client, req, userdata);
+    whispr_ipc_flush_posts(srv);
+    return reply;
 }
 
 /* ============================== main ============================== */
@@ -344,11 +929,16 @@ int main(int argc, char **argv)
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
+    memset(&g_session, 0, sizeof(g_session));
+    whispr_config_defaults(&g_session.cfg);
+    g_session.cfg.run_mode = cli.mode;
+
     whispr_ipc_server_t *server = whispr_ipc_server_new(cli.mode);
     if (server == NULL) {
         fprintf(stderr, "whisper-core: 无法初始化 IPC 服务器（kqueue 或内存分配失败）\n");
         return 1;
     }
+    g_session.srv = server;
     g_server = server;
 
     whispr_error_t rc;
@@ -377,8 +967,12 @@ int main(int argc, char **argv)
     }
 
     int exit_code = whispr_ipc_server_run(server, cli.idle_timeout_sec,
-                                          handle_request, NULL);
+                                          handle_request, &g_session);
 
+    /* 退出前把音频链路收干净：join 消费线程、停设备、释放模型 */
+    session_stop(&g_session);
+    whispr_asr_engine_destroy(&g_session.asr);
+    g_session.srv = NULL;
     g_server = NULL;
     whispr_ipc_server_free(server);   /* 内部会删掉自己创建的 socket 文件 */
     return exit_code;

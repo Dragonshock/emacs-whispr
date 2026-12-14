@@ -1,0 +1,93 @@
+/*
+ * audio_mic.h -- 物理麦克风采集（miniaudio）与 16 kHz float32 交付
+ *
+ * 线程模型（三道明确分工，红线就写在这里）：
+ *
+ *   1. 硬件回调线程（miniaudio data_callback）
+ *      —— 只做 whispr_ringbuf_write()。不分配、不加锁、不日志、不重采样。
+ *      采样率转换是 miniaudio 自己在设备线程里用**状态化**
+ *      ma_data_converter / ma_resampler（含抗混叠低通，跨回调连续维护
+ *      滤波器状态）完成的，不是我们逐块线性插值。
+ *
+ *   2. 消费线程（本模块自己 pthread_create 出来的）
+ *      —— 从环形缓冲读 16 kHz f32、可选用 ma_encoder 同步写 WAV、
+ *      每 100 ms 算一次 RMS 音量（平方根压缩到 0..1），然后把 PCM 块
+ *      交给上层（streaming 滑窗调度器）。ASR 推理也跑在这个线程上，
+ *      所以永远不会阻塞硬件回调。
+ *
+ *   3. 事件循环线程（ipc_server）
+ *      —— 收消费线程投递的事件（线程安全队列 + self-pipe 唤醒）。
+ */
+#ifndef WHISPR_AUDIO_MIC_H
+#define WHISPR_AUDIO_MIC_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "whispr_types.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct whispr_mic whispr_mic_t;
+
+/* 收到一块 16 kHz float32 单声道 PCM（在消费线程上调用） */
+typedef void (*whispr_mic_block_fn)(void *ctx, const float *samples, size_t n_frames);
+
+/* 音量电平：0.0 ~ 1.0，已做平方根压缩（在消费线程上调用） */
+typedef void (*whispr_mic_level_fn)(void *ctx, float level);
+
+/* 创建采集器（此时不打开设备）。cfg 会被拷贝一份。 */
+whispr_mic_t *whispr_mic_create(const whispr_config_t *cfg);
+
+void whispr_mic_destroy(whispr_mic_t *mic);
+
+/*
+ * 打开设备并启动消费线程。
+ *
+ * 开流前会显式检查 whispr_mac_mic_permission()：
+ *   DENIED / RESTRICTED -> 立即返回 WHISPR_ERR_PERM_MIC，绝不静默开录
+ *   NOT_DETERMINED      -> 继续（由 TCC 在真正取流时弹框），并返回 OK
+ * 设备打不开返回 WHISPR_ERR_AUDIO_OPEN / WHISPR_ERR_AUDIO_DEVICE
+ * （uid 不存在 -> DEVICE，便于客户端提示"设备已拔出"）。
+ */
+whispr_error_t whispr_mic_start(whispr_mic_t *mic,
+                                whispr_mic_block_fn on_block,
+                                whispr_mic_level_fn on_level,
+                                void *ctx);
+
+/* 暂停/恢复向滑窗调度器交付音频（电平事件仍然推送，UI 不掉线） */
+void whispr_mic_set_paused(whispr_mic_t *mic, bool paused);
+
+/*
+ * 暂停采集，并**同步等待**消费线程从正在执行的 on_block（=流式调度器
+ * feed + ASR 推理）里退出来。
+ *
+ * 返回后保证：直到再次 whispr_mic_set_paused(mic, false) 之前，消费线程
+ * 绝不会再调用 on_block；且所有已经交付的音频都已经 feed 完毕。
+ *
+ * 事件循环线程要做 whispr_stream_flush() / 读取 stream 状态时，必须先调这个
+ * （而不是只调 whispr_mic_set_paused）：否则 flush 会与消费线程的 feed
+ * 并发读写同一份句缓冲，并让不可重入的 sherpa recognizer 被两个线程同时用。
+ */
+void whispr_mic_pause_and_sync(whispr_mic_t *mic);
+
+/* 停止设备、join 消费线程、关闭 WAV。可重复调用。 */
+void whispr_mic_stop(whispr_mic_t *mic);
+
+/* 累计因写满被丢弃的样点数（SPSC 溢出计数，应该长期保持 0） */
+uint64_t whispr_mic_overflow_samples(const whispr_mic_t *mic);
+
+/* 实际打开的设备名（未打开时为空串） */
+const char *whispr_mic_device_name(const whispr_mic_t *mic);
+
+/* 硬件原生采样率（未打开时 0）。用于排障：16000 表示没有发生重采样。 */
+uint32_t whispr_mic_native_sample_rate(const whispr_mic_t *mic);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* WHISPR_AUDIO_MIC_H */

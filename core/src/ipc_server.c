@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -76,6 +77,8 @@ struct whispr_ipc_client {
     bool   broken;      /* 连接已坏，等待回收 */
 };
 
+#define WHISPR_IPC_POST_MAX 4096u  /* 待广播事件队列上限（防止消费线程刷爆内存） */
+
 struct whispr_ipc_server {
     whispr_run_mode_t mode;
 
@@ -84,7 +87,8 @@ struct whispr_ipc_server {
     int  kq;
 
     volatile sig_atomic_t stop;
-    int exit_code;
+    int  exit_code;
+    bool busy;      /* 有长任务在跑（麦克风会话），空闲退出被抑制 */
 
     struct whispr_ipc_client *clients;
     size_t client_count;
@@ -95,6 +99,15 @@ struct whispr_ipc_server {
     dev_t sock_dev;
     ino_t sock_ino;
 
+    /* ---- 跨线程事件投递（self-pipe 唤醒事件循环）---- */
+    char            post_tag;      /* kevent udata 哨兵地址（用于区分监听 fd） */
+    pthread_mutex_t post_lock;
+    bool            post_lock_inited;
+    int             post_pipe[2];  /* [0] 读（注册到 kqueue）/ [1] 写 */
+    char          **post_items;    /* 待广播的 JSON 行（不含 '\n'） */
+    size_t          post_len;
+    size_t          post_cap;
+    uint64_t        post_dropped;  /* 队列满时丢掉的条数 */
 };
 
 /* ============================== 小工具 ============================== */
@@ -558,6 +571,125 @@ size_t whispr_ipc_broadcast_doc(whispr_ipc_server_t *srv, yyjson_mut_doc *doc)
     return sent;
 }
 
+/* ============================== 跨线程事件投递 ============================== */
+
+whispr_error_t whispr_ipc_post_json(whispr_ipc_server_t *srv,
+                                    const char *json, size_t len)
+{
+    if (srv == NULL || json == NULL || len == 0) {
+        return WHISPR_ERR_INVALID_ARG;
+    }
+    if (!srv->post_lock_inited) {
+        return WHISPR_ERR_IPC;
+    }
+
+    /* 先在调用线程把内容拷贝好：调用方返回后可以立即复用/释放自己的缓冲 */
+    char *copy = (char *)malloc(len + 1u);
+    if (copy == NULL) {
+        return WHISPR_ERR_OOM;
+    }
+    memcpy(copy, json, len);
+    copy[len] = '\0';
+
+    pthread_mutex_lock(&srv->post_lock);
+
+    if (srv->post_len >= WHISPR_IPC_POST_MAX) {
+        /* 事件循环长时间被 ASR 占着、客户端又不读：丢最旧的，绝不无界增长 */
+        free(srv->post_items[0]);
+        memmove(&srv->post_items[0], &srv->post_items[1],
+                (srv->post_len - 1) * sizeof(char *));
+        srv->post_len--;
+        srv->post_dropped++;
+    }
+
+    if (srv->post_len == srv->post_cap) {
+        size_t cap = srv->post_cap != 0 ? srv->post_cap * 2u : 32u;
+        char **grown = (char **)realloc(srv->post_items, cap * sizeof(char *));
+        if (grown == NULL) {
+            pthread_mutex_unlock(&srv->post_lock);
+            free(copy);
+            return WHISPR_ERR_OOM;
+        }
+        srv->post_items = grown;
+        srv->post_cap   = cap;
+    }
+    srv->post_items[srv->post_len++] = copy;
+
+    pthread_mutex_unlock(&srv->post_lock);
+
+    /* 唤醒事件循环。管道满（EAGAIN）也没关系：里面那个字节已经代表“有待发”。 */
+    if (srv->post_pipe[1] >= 0) {
+        ssize_t n = write(srv->post_pipe[1], "x", 1);
+        (void)n;
+    }
+    return WHISPR_OK;
+}
+
+whispr_error_t whispr_ipc_post_doc(whispr_ipc_server_t *srv, yyjson_mut_doc *doc)
+{
+    if (srv == NULL || doc == NULL) {
+        return WHISPR_ERR_INVALID_ARG;
+    }
+    char *json = yyjson_mut_write(doc, YYJSON_WRITE_NOFLAG, NULL);
+    if (json == NULL) {
+        return WHISPR_ERR_OOM;
+    }
+    whispr_error_t rc = whispr_ipc_post_json(srv, json, strlen(json));
+    free(json);
+    return rc;
+}
+
+/* 事件循环线程：把已排队的事件全部广播出去 */
+static void post_drain(whispr_ipc_server_t *srv)
+{
+    if (srv == NULL) {
+        return;
+    }
+
+    /* 先把唤醒字节读干净（不清空的话 kevent 会一直报可读） */
+    if (srv->post_pipe[0] >= 0) {
+        char buf[256];
+        while (read(srv->post_pipe[0], buf, sizeof(buf)) > 0) {
+            /* 只是唤醒信号，内容无意义 */
+        }
+    }
+
+    char  **batch = NULL;
+    size_t  count = 0;
+
+    pthread_mutex_lock(&srv->post_lock);
+    if (srv->post_len > 0) {
+        batch         = srv->post_items;
+        count         = srv->post_len;
+        srv->post_items = NULL;
+        srv->post_len   = 0;
+        srv->post_cap   = 0;
+    }
+    pthread_mutex_unlock(&srv->post_lock);
+
+    if (batch == NULL) {
+        return;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        const char *json = batch[i];
+        size_t len = strlen(json);
+        for (whispr_ipc_client_t *c = srv->clients; c != NULL; c = c->next) {
+            if (c->broken || c->closing) {
+                continue;
+            }
+            (void)whispr_ipc_send_line(c, json, len);
+        }
+        free(batch[i]);
+    }
+    free(batch);
+}
+
+void whispr_ipc_flush_posts(whispr_ipc_server_t *srv)
+{
+    post_drain(srv);
+}
+
 /* ============================== 客户端生命周期 ============================== */
 
 static whispr_ipc_client_t *client_new(whispr_ipc_server_t *srv, int fd,
@@ -814,6 +946,8 @@ whispr_ipc_server_t *whispr_ipc_server_new(whispr_run_mode_t mode)
     srv->mode        = mode;
     srv->listen_fd   = -1;
     srv->max_clients = WHISPR_IPC_MAX_CLIENTS;
+    srv->post_pipe[0] = -1;
+    srv->post_pipe[1] = -1;
 
     srv->kq = kqueue();
     if (srv->kq < 0) {
@@ -821,6 +955,37 @@ whispr_ipc_server_t *whispr_ipc_server_new(whispr_run_mode_t mode)
         return NULL;
     }
     set_cloexec(srv->kq);
+
+    /* 跨线程事件投递基础设施：互斥锁 + self-pipe */
+    if (pthread_mutex_init(&srv->post_lock, NULL) != 0) {
+        close(srv->kq);
+        free(srv);
+        return NULL;
+    }
+    srv->post_lock_inited = true;
+
+    if (pipe(srv->post_pipe) != 0) {
+        pthread_mutex_destroy(&srv->post_lock);
+        srv->post_lock_inited = false;
+        close(srv->kq);
+        free(srv);
+        return NULL;
+    }
+    set_cloexec(srv->post_pipe[0]);
+    set_cloexec(srv->post_pipe[1]);
+    (void)set_nonblock(srv->post_pipe[0]);
+    (void)set_nonblock(srv->post_pipe[1]);
+
+    if (kq_update(srv, srv->post_pipe[0], EVFILT_READ, EV_ADD | EV_ENABLE,
+                  &srv->post_tag) != 0) {
+        close(srv->post_pipe[0]);
+        close(srv->post_pipe[1]);
+        pthread_mutex_destroy(&srv->post_lock);
+        srv->post_lock_inited = false;
+        close(srv->kq);
+        free(srv);
+        return NULL;
+    }
     return srv;
 }
 
@@ -966,12 +1131,13 @@ int whispr_ipc_server_run(whispr_ipc_server_t *srv, int idle_timeout_sec,
                               : 0;
     int64_t idle_since = now_ms();
     size_t  prev_clients = srv->client_count;
+    bool    prev_busy = srv->busy;
 
     while (!srv->stop) {
         struct timespec ts_buf;
         struct timespec *ts = NULL;
 
-        if (idle_timeout_ms > 0 && srv->client_count == 0) {
+        if (idle_timeout_ms > 0 && srv->client_count == 0 && !srv->busy) {
             int64_t left = idle_timeout_ms - (now_ms() - idle_since);
             if (left <= 0) {
                 IPC_DEBUG("连续 %d 秒没有客户端，优雅退出", idle_timeout_sec);
@@ -1002,6 +1168,12 @@ int whispr_ipc_server_run(whispr_ipc_server_t *srv, int idle_timeout_sec,
                 continue;
             }
 
+            if (ev->udata == &srv->post_tag) {
+                /* 跨线程投递的事件：在这里（主线程）统一广播 */
+                post_drain(srv);
+                continue;
+            }
+
             if (ev->udata == NULL) {
                 /* 监听 fd 的读事件 */
                 if (ev->filter == EVFILT_READ && (int)ev->ident == srv->listen_fd) {
@@ -1023,13 +1195,21 @@ int whispr_ipc_server_run(whispr_ipc_server_t *srv, int idle_timeout_sec,
 
         clients_sweep(srv);
 
-        if (srv->client_count == 0 && prev_clients > 0) {
-            idle_since = now_ms();   /* 最后一个客户端刚走，重新开始计时空闲 */
+        if (srv->client_count == 0 && (prev_clients > 0 || prev_busy)) {
+            idle_since = now_ms();   /* 最后一个客户端刚走 / 刚结束长任务，重新计时 */
         }
         prev_clients = srv->client_count;
+        prev_busy    = srv->busy;
     }
 
     return srv->exit_code;
+}
+
+void whispr_ipc_server_set_busy(whispr_ipc_server_t *srv, bool busy)
+{
+    if (srv != NULL) {
+        srv->busy = busy;
+    }
 }
 
 void whispr_ipc_server_stop(whispr_ipc_server_t *srv)
@@ -1044,6 +1224,9 @@ void whispr_ipc_server_free(whispr_ipc_server_t *srv)
     if (srv == NULL) {
         return;
     }
+
+    /* 还留在跨线程队列里的最后一批事件（例如 shutdown 前那条 status）先送出去 */
+    post_drain(srv);
 
     /* 先给每个客户端最多 100 ms 把已入队的回复写完（shutdown 的 bye 就在里面） */
     for (whispr_ipc_client_t *c = srv->clients; c != NULL; c = c->next) {
@@ -1072,6 +1255,28 @@ void whispr_ipc_server_free(whispr_ipc_server_t *srv)
 
     if (srv->kq >= 0) {
         close(srv->kq);
+    }
+
+    /* 跨线程投递资源 */
+    if (srv->post_items != NULL) {
+        for (size_t i = 0; i < srv->post_len; i++) {
+            free(srv->post_items[i]);
+        }
+        free(srv->post_items);
+        srv->post_items = NULL;
+        srv->post_len   = 0;
+    }
+    if (srv->post_pipe[0] >= 0) {
+        close(srv->post_pipe[0]);
+        srv->post_pipe[0] = -1;
+    }
+    if (srv->post_pipe[1] >= 0) {
+        close(srv->post_pipe[1]);
+        srv->post_pipe[1] = -1;
+    }
+    if (srv->post_lock_inited) {
+        pthread_mutex_destroy(&srv->post_lock);
+        srv->post_lock_inited = false;
     }
     free(srv);
 }
