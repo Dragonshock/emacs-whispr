@@ -1,8 +1,8 @@
 /*
- * audio_sys_mac.m -- macOS 平台层：TCC 权限探测与 CoreAudio 设备枚举
+ * audio_sys_mac.m -- macOS 平台层：TCC 权限探测、CoreAudio 设备/进程枚举、
+ *                    Core Audio Process Tap 系统音频采集、设备热插拔监听
  *
- * 本文件只做“查询”，不做采集、不弹权限框、不启动音频设备。ARC 由
- * CMakeLists.txt 的 -fobjc-arc 统一开启。
+ * ARC 由 CMakeLists.txt 的 -fobjc-arc 统一开启。
  *
  * 两个关键约定：
  *   1. 设备只能用 CoreAudio UID 标识。AudioDeviceID 是运行期整数，热插拔
@@ -10,19 +10,41 @@
  *   2. 虚拟设备（BlackHole / Soundflower / 聚合设备）必须靠
  *      kAudioDevicePropertyTransportType 判断。名字和 UID 都是驱动随意起的，
  *      按 “BlackHole” 之类的白名单去猜，换一个虚拟驱动就失效。
+ *
+ * 系统音频（M2-A）：macOS 14.2 起的 Core Audio Process Tap，不需要任何
+ * 虚拟声卡驱动。链路是
+ *
+ *   CATapDescription -> AudioHardwareCreateProcessTap（Tap 对象）
+ *     -> AudioHardwareCreateAggregateDevice（私有聚合设备，tap 作为子 tap）
+ *     -> AudioDeviceCreateIOProcIDWithBlock 之外的 C IOProc
+ *     -> AudioDeviceStart
+ *
+ * 回调线程红线（与 audio_mic.c 同一套规矩）：
+ *   sys_tap_ioproc() 是实时上下文，只允许调用 whispr_ringbuf_write()。
+ *   不要在里面 malloc / 加锁 / printf / 发 ObjC 消息 / 重采样 —— 那些全部
+ *   放在消费者侧（whispr_sys_audio_read_16k）。
  */
 #import <AVFoundation/AVFoundation.h>
 #import <CoreAudio/CoreAudio.h>
 #import <CoreAudio/AudioHardware.h>
+#import <CoreAudio/AudioHardwareTapping.h>
+#import <CoreAudio/CATapDescription.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 
+#include <libproc.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "audio_capture.h"
+#include "miniaudio.h"
+#include "ringbuf.h"
 
 /* ============================== CoreAudio 小工具 ============================== */
 
@@ -321,4 +343,999 @@ int whispr_mac_list_input_devices(whispr_device_t *out, size_t max_count)
         free(tmp);
         return (int)written;
     }
+}
+
+/* ========================== 发声的 App 进程枚举 ========================== */
+
+/* macOS 14.2 才有 kAudioHardwarePropertyProcessObjectList / Process 类对象 */
+static bool ca_process_objects_available(void)
+{
+    if (@available(macOS 14.2, *)) {
+        return true;
+    }
+    return false;
+}
+
+/* PID -> Process 对象的 AudioObjectID；进程没有 CoreAudio 客户端时返回 false */
+static bool ca_translate_pid(pid_t pid, AudioObjectID *out_obj)
+{
+    if (out_obj == NULL) {
+        return false;
+    }
+    *out_obj = kAudioObjectUnknown;
+    if (pid <= 0) {
+        return false;
+    }
+
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyTranslatePIDToProcessObject,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    pid_t       qualifier = pid;
+    AudioObjectID obj     = kAudioObjectUnknown;
+    UInt32      size      = (UInt32)sizeof(obj);
+    OSStatus    st        = AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr,
+                                                      (UInt32)sizeof(qualifier), &qualifier,
+                                                      &size, &obj);
+    if (st != noErr || obj == kAudioObjectUnknown) {
+        return false;
+    }
+    *out_obj = obj;
+    return true;
+}
+
+/*
+ * 进程可读名：Process 对象本身不实现 kAudioObjectPropertyName（查询会返回
+ * kAudioHardwareUnknownPropertyError），所以从 libproc 取可执行文件名。
+ * 不用 NSRunningApplication：那要把 AppKit 链进无 GUI 的守护进程。
+ */
+static void process_display_name(pid_t pid, char *dst, size_t cap)
+{
+    if (cap == 0) {
+        return;
+    }
+    dst[0] = '\0';
+    if (pid <= 0) {
+        return;
+    }
+
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    if (proc_pidpath(pid, path, (uint32_t)sizeof(path)) > 0) {
+        const char *base = strrchr(path, '/');
+        copy_utf8_truncated(dst, cap, base != NULL ? base + 1 : path);
+        if (dst[0] != '\0') {
+            return;
+        }
+    }
+
+    char com[2 * MAXCOMLEN + 1];
+    if (proc_name(pid, com, (uint32_t)sizeof(com)) > 0) {
+        copy_utf8_truncated(dst, cap, com);
+    }
+}
+
+/* 正在发声的排前面，其次按名称、PID —— 与“用户在 doctor 里最想先看到什么”一致 */
+static int audio_process_cmp(const void *a, const void *b)
+{
+    const whispr_audio_process_t *pa = (const whispr_audio_process_t *)a;
+    const whispr_audio_process_t *pb = (const whispr_audio_process_t *)b;
+
+    if (pa->is_running_output != pb->is_running_output) {
+        return pa->is_running_output ? -1 : 1;
+    }
+    int by_name = strcasecmp(pa->name, pb->name);
+    if (by_name != 0) {
+        return by_name;
+    }
+    return (pa->pid < pb->pid) ? -1 : (pa->pid > pb->pid ? 1 : 0);
+}
+
+int whispr_mac_list_audio_processes(whispr_audio_process_t *out, size_t max_count)
+{
+    if (out == NULL && max_count != 0) {
+        return -WHISPR_ERR_INVALID_ARG;
+    }
+    if (!ca_process_objects_available()) {
+        return -WHISPR_ERR_AUDIO_DEVICE;
+    }
+
+    @autoreleasepool {
+        AudioObjectPropertyAddress addr = {
+            kAudioHardwarePropertyProcessObjectList,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        UInt32 size = 0;
+        if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &size) != noErr) {
+            return -WHISPR_ERR_AUDIO_DEVICE;
+        }
+        size_t id_count = (size_t)size / sizeof(AudioObjectID);
+        if (id_count == 0) {
+            return 0;
+        }
+
+        AudioObjectID *ids = (AudioObjectID *)calloc(id_count, sizeof(AudioObjectID));
+        if (ids == NULL) {
+            return -WHISPR_ERR_OOM;
+        }
+        if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, ids) != noErr) {
+            free(ids);
+            return -WHISPR_ERR_AUDIO_DEVICE;
+        }
+        id_count = (size_t)size / sizeof(AudioObjectID);
+
+        whispr_audio_process_t *tmp =
+            (whispr_audio_process_t *)calloc(id_count, sizeof(whispr_audio_process_t));
+        if (tmp == NULL) {
+            free(ids);
+            return -WHISPR_ERR_OOM;
+        }
+
+        size_t count = 0;
+        for (size_t i = 0; i < id_count; i++) {
+            pid_t pid = 0;
+            if (!ca_get_data(ids[i], kAudioProcessPropertyPID, kAudioObjectPropertyScopeGlobal,
+                             &pid, (UInt32)sizeof(pid))
+                || pid <= 0) {
+                continue;   /* 进程刚退出：Process 对象还在但 PID 已经没了 */
+            }
+
+            whispr_audio_process_t *p = &tmp[count];
+            memset(p, 0, sizeof(*p));
+            p->pid = (int32_t)pid;
+
+            UInt32 running = 0;
+            if (ca_get_data(ids[i], kAudioProcessPropertyIsRunningOutput,
+                            kAudioObjectPropertyScopeGlobal, &running, (UInt32)sizeof(running))) {
+                p->is_running_output = running != 0;
+            }
+
+            ca_copy_cfstring(ids[i], kAudioProcessPropertyBundleID,
+                             kAudioObjectPropertyScopeGlobal, p->bundle_id, sizeof(p->bundle_id));
+            process_display_name(pid, p->name, sizeof(p->name));
+            if (p->name[0] == '\0') {
+                if (p->bundle_id[0] != '\0') {
+                    copy_utf8_truncated(p->name, sizeof(p->name), p->bundle_id);
+                } else {
+                    snprintf(p->name, sizeof(p->name), "pid %d", (int)pid);
+                }
+            }
+            count++;
+        }
+        free(ids);
+
+        if (count > 1) {
+            qsort(tmp, count, sizeof(tmp[0]), audio_process_cmp);
+        }
+
+        if (out == NULL) {
+            free(tmp);
+            return (int)count;
+        }
+        size_t written = count < max_count ? count : max_count;
+        if (written > 0) {
+            memcpy(out, tmp, written * sizeof(whispr_audio_process_t));
+        }
+        free(tmp);
+        return (int)written;
+    }
+}
+
+/* ========================== 系统音频能力状态 ========================== */
+
+whispr_error_t whispr_mac_sys_audio_caps(whispr_sys_audio_caps_t *out)
+{
+    if (out == NULL) {
+        return WHISPR_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+
+    if (ca_process_objects_available()) {
+        out->supported  = true;
+        out->permission = whispr_mac_sys_audio_permission();
+    } else {
+        out->supported  = false;
+        out->permission = WHISPR_PERM_UNKNOWN;
+    }
+    return WHISPR_OK;
+}
+
+/* =========================== 设备热插拔监听 =========================== */
+
+/*
+ * AudioObjectAddPropertyListenerBlock 的 listener block 必须用**同一个 block
+ * 指针**才能注销，所以把 block 存进字典（key = 令牌）。block 在 ARC 下由字典
+ * 持有，注销时一起释放 —— 这是本文件里唯一需要显式管理生命周期的 ObjC 对象。
+ *
+ * 回调跑在自建的串行 dispatch 队列上（不能用 main queue：守护进程没有跑
+ * runloop 的主线程），因此回调实现必须非阻塞。
+ */
+static pthread_mutex_t      g_devlistener_lock = PTHREAD_MUTEX_INITIALIZER;
+static dispatch_queue_t     g_devlistener_queue;
+static NSMutableDictionary *g_devlisteners;
+static uint64_t             g_devlistener_next_token = 1;
+static _Atomic uint64_t     g_devices_generation;
+
+static const AudioObjectPropertyAddress kDevicesPropertyAddress = {
+    kAudioHardwarePropertyDevices,
+    kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyElementMain
+};
+
+/*
+ * 队列身份标记：注销监听时要 dispatch_sync 排空在飞 block（quiesce），
+ * 但如果注销恰好在监听队列线程上被调用（例如回调里自行注销），
+ * dispatch_sync 到自己的队列会死锁 —— 用 queue-specific 标记识别这种情形。
+ */
+static const char kDevListenerQueueKey;
+
+whispr_error_t whispr_mac_add_device_listener(whispr_devices_changed_fn fn,
+                                              void *ctx,
+                                              uint64_t *out_token)
+{
+    if (fn == NULL || out_token == NULL) {
+        if (out_token != NULL) {
+            *out_token = 0;
+        }
+        return WHISPR_ERR_INVALID_ARG;
+    }
+    *out_token = 0;
+
+    @autoreleasepool {
+        pthread_mutex_lock(&g_devlistener_lock);
+
+        if (g_devlistener_queue == NULL) {
+            g_devlistener_queue = dispatch_queue_create("com.emacs-whispr.devices",
+                                                       DISPATCH_QUEUE_SERIAL);
+            if (g_devlistener_queue == NULL) {
+                pthread_mutex_unlock(&g_devlistener_lock);
+                return WHISPR_ERR_INTERNAL;
+            }
+            /* 供 whispr_mac_remove_device_listener() 判断“我是否已在队列上” */
+            dispatch_queue_set_specific(g_devlistener_queue, &kDevListenerQueueKey,
+                                        (void *)&kDevListenerQueueKey, NULL);
+        }
+        if (g_devlisteners == nil) {
+            g_devlisteners = [[NSMutableDictionary alloc] initWithCapacity:4];
+            if (g_devlisteners == nil) {
+                pthread_mutex_unlock(&g_devlistener_lock);
+                return WHISPR_ERR_OOM;
+            }
+        }
+
+        /* 只捕获 C 函数指针 + void*：block 里不碰任何 ObjC 状态 */
+        AudioObjectPropertyListenerBlock block =
+            ^(UInt32 in_number_addresses, const AudioObjectPropertyAddress *in_addresses) {
+                (void)in_number_addresses;
+                (void)in_addresses;
+                atomic_fetch_add_explicit(&g_devices_generation, 1, memory_order_release);
+                fn(ctx);
+            };
+        AudioObjectPropertyListenerBlock stored = [block copy];
+
+        OSStatus st = AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject,
+                                                          &kDevicesPropertyAddress,
+                                                          g_devlistener_queue,
+                                                          stored);
+        if (st != noErr) {
+            pthread_mutex_unlock(&g_devlistener_lock);
+            return WHISPR_ERR_INTERNAL;
+        }
+
+        uint64_t token = g_devlistener_next_token++;
+        g_devlisteners[[NSNumber numberWithUnsignedLongLong:token]] = stored;
+
+        pthread_mutex_unlock(&g_devlistener_lock);
+        *out_token = token;
+        return WHISPR_OK;
+    }
+}
+
+void whispr_mac_remove_device_listener(uint64_t token)
+{
+    if (token == 0) {
+        return;
+    }
+
+    dispatch_queue_t drain_queue = NULL;
+
+    @autoreleasepool {
+        pthread_mutex_lock(&g_devlistener_lock);
+
+        NSNumber *key = [NSNumber numberWithUnsignedLongLong:token];
+        AudioObjectPropertyListenerBlock stored = g_devlisteners[key];
+        if (stored != nil) {
+            (void)AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject,
+                                                         &kDevicesPropertyAddress,
+                                                         g_devlistener_queue,
+                                                         stored);
+            [g_devlisteners removeObjectForKey:key];
+            /* HAL 只是不再投递新事件；已经投递到串行队列上的 block
+             * 仍可能正在执行或排队。把队列带出去，在锁外排空。 */
+            drain_queue = g_devlistener_queue;
+        }
+        /* 全部注销后把字典也放掉，避免进程生命周期里挂着一个空容器 */
+        if (g_devlisteners != nil && g_devlisteners.count == 0) {
+            g_devlisteners = nil;
+        }
+
+        pthread_mutex_unlock(&g_devlistener_lock);
+    }
+
+    /*
+     * quiesce：串行队列上排一个空 block 并同步等待。前面已经投递的监听
+     * 回调会先跑完，dispatch_sync 返回后保证没有在飞回调还持有调用方的
+     * ctx（调用方因此可以安全释放 ctx 指向的对象）。
+     *
+     * 锁已在上面释放：回调实现不加 g_devlistener_lock，这里不会与它互锁。
+     * 若当前线程就是监听队列（回调里注销自己），同步等待会死锁，跳过。
+     */
+    if (drain_queue != NULL
+        && dispatch_get_specific(&kDevListenerQueueKey) == NULL) {
+        dispatch_sync(drain_queue, ^{ /* 排空在飞回调 */ });
+    }
+}
+
+uint64_t whispr_mac_device_change_generation(void)
+{
+    return atomic_load_explicit(&g_devices_generation, memory_order_acquire);
+}
+
+/* ====================== 系统音频采集（Process Tap） ====================== */
+
+/* 默认缓冲 2 秒（原生采样率下）——会议场景下消费线程偶尔被 ASR 拖慢几百毫秒
+ * 也不会溢出；48 kHz 双声道约 1 MB。 */
+#define SYS_TAP_DEFAULT_SECONDS     2u
+
+/* Tap 的原生输出声道数上限：Process Tap 是立体声下混，超过 2 声道说明拿到
+ * 的不是我们要求的格式，直接报错比静默乱混更安全。 */
+#define SYS_TAP_MAX_CHANNELS        8u
+
+/* 消费者单次调用可以要求的最大输出帧数（16 kHz）：8192 帧 = 512 ms */
+#define SYS_TAP_READ_FRAMES_MAX     8192u
+
+/* 重采样器输出可能比请求多出几帧（比率取整 + 内部相位），余量缓存在这里。
+ * 必须 >= SYS_TAP_READ_FRAMES_MAX 之外可能溢出的量，给足即可。 */
+#define SYS_TAP_PENDING_MAX         1024u
+
+struct whispr_sys_audio {
+    whispr_sys_audio_config_t cfg;
+
+    /* 硬件回调 -> 消费者：原生交错 float32 采样点（不是帧）。
+     * start() 在 AudioDeviceStart() 之前分配，回调里只写不读。 */
+    whispr_ringbuf_t *ring;
+
+    uint32_t native_rate;   /* 原生采样率（通常 48000） */
+    uint32_t channels;      /* 原生声道数（通常 2） */
+
+    /* CoreAudio 对象：销毁顺序固定 tap <- agg <- proc（见 sys_audio_release） */
+    AudioObjectID        tap_id;
+    AudioObjectID        agg_id;
+    AudioDeviceIOProcID  proc_id;
+    bool                 device_started;
+
+    /* 消费者侧重采样（状态化，跨调用连续维护滤波器状态） */
+    ma_resampler resampler;
+    bool         resampler_ready;
+
+    /* 消费者侧预分配暂存区（热路径零分配） */
+    float *raw;             /* 原生交错采样点 */
+    size_t raw_samples;
+    float *mono;            /* 原生采样率、单声道 */
+    size_t mono_frames;
+    float *out;             /* 重采样后的 16 kHz 帧 */
+    size_t out_frames;
+    float  pending[SYS_TAP_PENDING_MAX];
+    size_t pending_frames;
+
+    whispr_perm_status_t permission;
+    char                 detail[WHISPR_ERRMSG_MAX];
+    _Atomic bool         running;
+};
+
+/*
+ * Process Tap 的两个入口包一层 @available。部署目标仍是 14.0（12.3–14.1 回退
+ * ScreenCaptureKit 属于后续里程碑），所以必须显式把 14.2 才有的符号关在
+ * @available 里，否则 -Wunguarded-availability-new 会报未受保护的可用性。
+ */
+static OSStatus sys_tap_create(CATapDescription *desc, AudioObjectID *out_tap)
+{
+    if (@available(macOS 14.2, *)) {
+        return AudioHardwareCreateProcessTap(desc, out_tap);
+    }
+    return (OSStatus)kAudioHardwareUnsupportedOperationError;
+}
+
+static void sys_tap_destroy(AudioObjectID tap)
+{
+    if (@available(macOS 14.2, *)) {
+        (void)AudioHardwareDestroyProcessTap(tap);
+    }
+}
+
+/* 非 RT 路径的 detail 记录（start 的各种失败分支） */
+static void sys_audio_detail(whispr_sys_audio_t *sa, const char *fmt, ...)
+{
+    if (sa == NULL || fmt == NULL) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(sa->detail, sizeof(sa->detail), fmt, ap);
+    va_end(ap);
+}
+
+/* 4 字符 OSStatus -> 可读文本，便于用户在 stderr/JSON 里搜索 */
+static void sys_audio_status_str(OSStatus st, char *dst, size_t cap)
+{
+    if (cap < 16) {
+        if (cap > 0) {
+            dst[0] = '\0';
+        }
+        return;
+    }
+    unsigned int v = (unsigned int)st;
+    char c0 = (char)((v >> 24) & 0xFF);
+    char c1 = (char)((v >> 16) & 0xFF);
+    char c2 = (char)((v >> 8) & 0xFF);
+    char c3 = (char)(v & 0xFF);
+    bool printable = c0 > 0x20 && c0 < 0x7F && c1 > 0x20 && c1 < 0x7F
+                  && c2 > 0x20 && c2 < 0x7F && c3 > 0x20 && c3 < 0x7F;
+    if (printable) {
+        snprintf(dst, cap, "%d ('%c%c%c%c')", (int)st, c0, c1, c2, c3);
+    } else {
+        snprintf(dst, cap, "%d", (int)st);
+    }
+}
+
+/*
+ * 硬件 IOProc。**实时上下文**，只允许下面这些操作：
+ *   - 读几个只在 start() 里写过一次、之后不再改变的结构体字段
+ *   - whispr_ringbuf_writable() / whispr_ringbuf_write()（原子 + memcpy）
+ * 禁止：malloc / free / 锁 / printf / ObjC 消息 / 重采样 / 事件推送 / 系统调用。
+ */
+static OSStatus sys_tap_ioproc(AudioObjectID device,
+                               const AudioTimeStamp *now,
+                               const AudioBufferList *input,
+                               const AudioTimeStamp *input_time,
+                               AudioBufferList *output,
+                               const AudioTimeStamp *output_time,
+                               void *ctx)
+{
+    (void)device;
+    (void)now;
+    (void)input_time;
+    (void)output;
+    (void)output_time;
+
+    whispr_sys_audio_t *sa = (whispr_sys_audio_t *)ctx;
+    if (sa == NULL) {
+        return noErr;   /* 只剩静态只读访问，不可能是空指针 */
+    }
+    whispr_ringbuf_t *rb = sa->ring;
+    if (rb == NULL || input == NULL || input->mNumberBuffers == 0) {
+        return noErr;
+    }
+
+    const AudioBuffer *buf = &input->mBuffers[0];
+    if (buf->mData == NULL) {
+        return noErr;
+    }
+
+    size_t samples = (size_t)buf->mDataByteSize / sizeof(float);
+    size_t ch      = (size_t)sa->channels;
+    if (ch > 1) {
+        /* 保持“环形缓冲里的采样点数永远是声道数的整数倍”这一不变量：
+         * 否则写满时截断到奇数会让后续帧左右声道错位（隐性串音）。 */
+        samples -= samples % ch;
+        size_t free_samples = whispr_ringbuf_writable(rb);
+        if (free_samples < samples) {
+            samples = free_samples - (free_samples % ch);
+        }
+    }
+    if (samples != 0) {
+        (void)whispr_ringbuf_write(rb, (const float *)buf->mData, samples);
+    }
+    return noErr;
+}
+
+/*
+ * 释放全部采集资源。顺序是硬性约定（Apple 要求先停 IO 再拆聚合设备）：
+ *   1. AudioDeviceStop
+ *   2. AudioDeviceDestroyIOProcID
+ *   3. AudioHardwareDestroyAggregateDevice
+ *   4. AudioHardwareDestroyProcessTap
+ * 然后才是我们自己的重采样器 / 缓冲。任何字段为空都会跳过，可重复调用，
+ * 也可在 start() 的任意失败分支上调用（幂等回滚）。
+ */
+static void sys_audio_release(whispr_sys_audio_t *sa)
+{
+    if (sa == NULL) {
+        return;
+    }
+
+    if (sa->proc_id != NULL) {
+        if (sa->device_started && sa->agg_id != kAudioObjectUnknown) {
+            (void)AudioDeviceStop(sa->agg_id, sa->proc_id);
+        }
+        sa->device_started = false;
+        if (sa->agg_id != kAudioObjectUnknown) {
+            (void)AudioDeviceDestroyIOProcID(sa->agg_id, sa->proc_id);
+        }
+        sa->proc_id = NULL;
+    }
+    if (sa->agg_id != kAudioObjectUnknown) {
+        (void)AudioHardwareDestroyAggregateDevice(sa->agg_id);
+        sa->agg_id = kAudioObjectUnknown;
+    }
+    if (sa->tap_id != kAudioObjectUnknown) {
+        sys_tap_destroy(sa->tap_id);
+        sa->tap_id = kAudioObjectUnknown;
+    }
+
+    if (sa->resampler_ready) {
+        (void)ma_resampler_uninit(&sa->resampler, NULL);
+        sa->resampler_ready = false;
+    }
+    free(sa->raw);
+    sa->raw          = NULL;
+    sa->raw_samples  = 0;
+    free(sa->mono);
+    sa->mono         = NULL;
+    sa->mono_frames  = 0;
+    free(sa->out);
+    sa->out          = NULL;
+    sa->out_frames   = 0;
+    sa->pending_frames = 0;
+
+    whispr_ringbuf_destroy(sa->ring);
+    sa->ring = NULL;
+
+    atomic_store_explicit(&sa->running, false, memory_order_release);
+}
+
+whispr_sys_audio_t *whispr_sys_audio_create(const whispr_sys_audio_config_t *cfg)
+{
+    whispr_sys_audio_t *sa = (whispr_sys_audio_t *)calloc(1, sizeof(*sa));
+    if (sa == NULL) {
+        return NULL;
+    }
+
+    if (cfg != NULL) {
+        sa->cfg = *cfg;
+    } else {
+        memset(&sa->cfg, 0, sizeof(sa->cfg));
+    }
+    if (sa->cfg.target_pid < 0) {
+        sa->cfg.target_pid = 0;
+    }
+
+    sa->tap_id    = kAudioObjectUnknown;
+    sa->agg_id    = kAudioObjectUnknown;
+    sa->permission = WHISPR_PERM_UNKNOWN;
+    atomic_init(&sa->running, false);
+    return sa;
+}
+
+/*
+ * 从聚合设备（Tap 的宿主）读取真实输入格式。理论上 kAudioTapPropertyFormat
+ * 也能拿到同样的信息，但 IOProc 收到的是聚合设备 input scope 的格式，
+ * 必须按它来配置环形缓冲，否则读写会错位。
+ */
+static bool sys_audio_query_format(AudioObjectID agg_id, AudioObjectID tap_id,
+                                  AudioStreamBasicDescription *out_fmt)
+{
+    memset(out_fmt, 0, sizeof(*out_fmt));
+
+    if (agg_id != kAudioObjectUnknown) {
+        AudioObjectPropertyAddress addr = {
+            kAudioDevicePropertyStreamFormat,
+            kAudioObjectPropertyScopeInput,
+            kAudioObjectPropertyElementMain
+        };
+        UInt32 size = (UInt32)sizeof(*out_fmt);
+        if (AudioObjectGetPropertyData(agg_id, &addr, 0, NULL, &size, out_fmt) == noErr
+            && out_fmt->mSampleRate > 0.0 && out_fmt->mChannelsPerFrame > 0) {
+            return true;
+        }
+    }
+
+    memset(out_fmt, 0, sizeof(*out_fmt));
+    if (tap_id != kAudioObjectUnknown) {
+        AudioObjectPropertyAddress addr = {
+            kAudioTapPropertyFormat,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        UInt32 size = (UInt32)sizeof(*out_fmt);
+        if (AudioObjectGetPropertyData(tap_id, &addr, 0, NULL, &size, out_fmt) == noErr
+            && out_fmt->mSampleRate > 0.0 && out_fmt->mChannelsPerFrame > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+whispr_error_t whispr_sys_audio_start(whispr_sys_audio_t *sa)
+{
+    if (sa == NULL) {
+        return WHISPR_ERR_INVALID_ARG;
+    }
+    if (atomic_load_explicit(&sa->running, memory_order_acquire)) {
+        return WHISPR_OK;   /* 幂等 */
+    }
+
+    sa->detail[0] = '\0';
+
+    if (!ca_process_objects_available()) {
+        sys_audio_detail(sa, "系统音频内录需要 macOS 14.2+（Core Audio Process Tap）");
+        return WHISPR_ERR_AUDIO_DEVICE;
+    }
+
+    /* 显式权限检查：TCC 状态先记下来，失败时用它决定错误码的含义 */
+    sa->permission = whispr_mac_sys_audio_permission();
+    if (sa->permission == WHISPR_PERM_DENIED || sa->permission == WHISPR_PERM_RESTRICTED) {
+        sys_audio_detail(sa,
+                         "系统音频捕获被拒绝：请到「系统设置 > 隐私与安全性 > "
+                         "屏幕与系统音频录制」勾选 WhisperCore 后重试");
+        return WHISPR_ERR_PERM_SYSTEM;
+    }
+    if (sa->cfg.require_permission && sa->permission != WHISPR_PERM_AUTHORIZED) {
+        sys_audio_detail(sa,
+                         "系统音频捕获尚未授权：请到「系统设置 > 隐私与安全性 > "
+                         "屏幕与系统音频录制」勾选 WhisperCore 后重试");
+        return WHISPR_ERR_PERM_SYSTEM;
+    }
+
+    /* 目标 PID 必须在创建任何 CoreAudio 对象之前解析掉：失败路径最简单，
+     * 也避免“Tap 建好了才发现目标不存在”这种半成品状态。 */
+    AudioObjectID target_obj = kAudioObjectUnknown;
+    if (sa->cfg.target_pid > 0
+        && !ca_translate_pid((pid_t)sa->cfg.target_pid, &target_obj)) {
+        sys_audio_detail(sa,
+                         "找不到 PID %d 对应的 CoreAudio 进程对象"
+                         "（该 App 可能没有音频活动或已退出）",
+                         sa->cfg.target_pid);
+        return WHISPR_ERR_NOT_FOUND;
+    }
+
+    /* 自激防护：把自己排除掉。否则一旦本进程也播放声音（提示音/回放），
+     * 就会被自己录进来形成正反馈。 */
+    NSMutableArray<NSNumber *> *excluded = [NSMutableArray arrayWithCapacity:2];
+    AudioObjectID self_obj = kAudioObjectUnknown;
+    if (ca_translate_pid(getpid(), &self_obj)) {
+        [excluded addObject:[NSNumber numberWithUnsignedInt:self_obj]];
+    }
+    if (sa->cfg.exclude_pid > 0 && sa->cfg.exclude_pid != getpid()) {
+        AudioObjectID other = kAudioObjectUnknown;
+        if (ca_translate_pid((pid_t)sa->cfg.exclude_pid, &other) && other != self_obj) {
+            [excluded addObject:[NSNumber numberWithUnsignedInt:other]];
+        }
+    }
+
+    AudioStreamBasicDescription fmt;
+    memset(&fmt, 0, sizeof(fmt));
+
+    @autoreleasepool {
+        CATapDescription *desc = nil;
+        if (target_obj != kAudioObjectUnknown) {
+            /* 定向捕获单个 App：白名单里只有它 */
+            desc = [[CATapDescription alloc]
+                       initStereoMixdownOfProcesses:@[ [NSNumber numberWithUnsignedInt:target_obj] ]];
+        } else {
+            /* 全系统立体声下混，排除自身 */
+            desc = [[CATapDescription alloc]
+                       initStereoGlobalTapButExcludeProcesses:excluded];
+        }
+        if (desc == nil) {
+            sys_audio_detail(sa, "无法创建 CATapDescription（内存不足？）");
+            sys_audio_release(sa);
+            return WHISPR_ERR_OOM;
+        }
+
+        NSUUID *tap_uuid = [NSUUID UUID];
+        desc.name         = @"emacs-whispr system tap";
+        desc.UUID         = tap_uuid;
+        desc.privateTap   = YES;             /* 只本进程可见，不污染系统设备列表 */
+        desc.muteBehavior = CATapUnmuted;    /* 抓取的同时照常从扬声器出声 */
+
+        AudioObjectID tap = kAudioObjectUnknown;
+        OSStatus st = sys_tap_create(desc, &tap);
+        if (st != noErr || tap == kAudioObjectUnknown) {
+            char status[32];
+            sys_audio_status_str(st, status, sizeof(status));
+            if (sa->permission != WHISPR_PERM_AUTHORIZED) {
+                sys_audio_detail(sa,
+                                 "系统音频捕获未授权（macOS 拒绝创建 Process Tap，CoreAudio 错误 %s）："
+                                 "请到「系统设置 > 隐私与安全性 > 屏幕与系统音频录制」勾选 WhisperCore",
+                                 status);
+                sys_audio_release(sa);
+                return WHISPR_ERR_PERM_SYSTEM;
+            }
+            sys_audio_detail(sa, "AudioHardwareCreateProcessTap 失败：CoreAudio 错误 %s", status);
+            sys_audio_release(sa);
+            return WHISPR_ERR_AUDIO_DEVICE;
+        }
+        sa->tap_id = tap;
+
+        NSDictionary *sub_tap = @{
+            @(kAudioSubTapUIDKey): tap_uuid.UUIDString,
+            @(kAudioSubTapDriftCompensationKey): @0,
+        };
+        NSMutableDictionary *agg_desc = [@{
+            @(kAudioAggregateDeviceUIDKey):
+                [NSString stringWithFormat:@"com.emacs-whispr.systap.%@", tap_uuid.UUIDString],
+            @(kAudioAggregateDeviceNameKey): @"WhisperCore System Tap",
+            @(kAudioAggregateDeviceIsPrivateKey): @1,      /* 私有：只属于本进程，退出即消失 */
+            @(kAudioAggregateDeviceIsStackedKey): @0,
+            @(kAudioAggregateDeviceTapAutoStartKey): @1,   /* 等到第一个 tap 真的出声再启动 */
+            @(kAudioAggregateDeviceTapListKey): @[ sub_tap ],
+        } mutableCopy];
+        if (agg_desc == nil) {
+            sys_audio_detail(sa, "无法构造 Aggregate Device 描述（内存不足？）");
+            sys_audio_release(sa);
+            return WHISPR_ERR_OOM;
+        }
+
+        AudioObjectID agg = kAudioObjectUnknown;
+        st = AudioHardwareCreateAggregateDevice((__bridge CFDictionaryRef)agg_desc, &agg);
+        if (st != noErr || agg == kAudioObjectUnknown) {
+            char status[32];
+            sys_audio_status_str(st, status, sizeof(status));
+            sys_audio_detail(sa, "AudioHardwareCreateAggregateDevice 失败：CoreAudio 错误 %s", status);
+            sys_audio_release(sa);
+            return WHISPR_ERR_AUDIO_DEVICE;
+        }
+        sa->agg_id = agg;
+
+        if (!sys_audio_query_format(agg, tap, &fmt)) {
+            sys_audio_detail(sa, "无法读取 Tap 聚合设备的输入格式");
+            sys_audio_release(sa);
+            return WHISPR_ERR_AUDIO_DEVICE;
+        }
+    }
+
+    /* 只接受交错的 float32 PCM：非交错（mNumberBuffers > 1）或多平面格式
+     * 我们不会拼帧，强行处理只会得到错位的噪声。 */
+    bool is_float  = (fmt.mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    bool is_packed = (fmt.mFormatFlags & kAudioFormatFlagIsNonInterleaved) == 0;
+    if (fmt.mFormatID != kAudioFormatLinearPCM || !is_float || !is_packed
+        || fmt.mBitsPerChannel != 32) {
+        sys_audio_detail(sa,
+                         "Tap 输出不是交错 float32 PCM（formatID=0x%08x flags=0x%08x bits=%u）",
+                         (unsigned)fmt.mFormatID, (unsigned)fmt.mFormatFlags,
+                         (unsigned)fmt.mBitsPerChannel);
+        sys_audio_release(sa);
+        return WHISPR_ERR_AUDIO_DEVICE;
+    }
+    if (fmt.mChannelsPerFrame == 0 || fmt.mChannelsPerFrame > SYS_TAP_MAX_CHANNELS
+        || fmt.mSampleRate < 8000.0 || fmt.mSampleRate > 384000.0) {
+        sys_audio_detail(sa, "Tap 输出格式超出预期（%.0f Hz / %u 声道）",
+                         fmt.mSampleRate, (unsigned)fmt.mChannelsPerFrame);
+        sys_audio_release(sa);
+        return WHISPR_ERR_AUDIO_DEVICE;
+    }
+
+    sa->native_rate = (uint32_t)llround(fmt.mSampleRate);
+    sa->channels    = fmt.mChannelsPerFrame;
+
+    /* ---- 预分配缓冲：全部在 AudioDeviceStart 之前完成，回调里零分配 ---- */
+    size_t ring_frames = sa->cfg.ring_capacity > 0
+                             ? sa->cfg.ring_capacity
+                             : (size_t)sa->native_rate * SYS_TAP_DEFAULT_SECONDS;
+    if (ring_frames < 1024) {
+        ring_frames = 1024;
+    }
+    sa->ring = whispr_ringbuf_create(ring_frames * sa->channels);
+    if (sa->ring == NULL) {
+        sys_audio_detail(sa, "环形缓冲分配失败（%zu 帧 x %u 声道）",
+                         ring_frames, (unsigned)sa->channels);
+        sys_audio_release(sa);
+        return WHISPR_ERR_OOM;
+    }
+
+    /* 一次最多读多少原生帧：把 8192 帧（16 kHz）换算回原生采样率，再留 2 帧余量 */
+    size_t native_max = SYS_TAP_READ_FRAMES_MAX * (size_t)sa->native_rate
+                        / (size_t)WHISPR_SAMPLE_RATE + 2;
+    if (native_max > ring_frames) {
+        native_max = ring_frames;
+    }
+
+    sa->raw_samples = native_max * sa->channels;
+    sa->raw  = (float *)calloc(sa->raw_samples, sizeof(float));
+    sa->mono_frames = native_max;
+    sa->mono = (float *)calloc(sa->mono_frames, sizeof(float));
+    sa->out_frames  = SYS_TAP_READ_FRAMES_MAX + SYS_TAP_PENDING_MAX;
+    sa->out  = (float *)calloc(sa->out_frames, sizeof(float));
+    if (sa->raw == NULL || sa->mono == NULL || sa->out == NULL) {
+        sys_audio_detail(sa, "重采样暂存区分配失败");
+        sys_audio_release(sa);
+        return WHISPR_ERR_OOM;
+    }
+
+    /* 原生采样率恰好 16 kHz 时不用重采样器（避免空转与额外延迟） */
+    if (sa->native_rate != WHISPR_SAMPLE_RATE) {
+        ma_resampler_config rcfg = ma_resampler_config_init(ma_format_f32, 1,
+                                                            sa->native_rate,
+                                                            WHISPR_SAMPLE_RATE,
+                                                            ma_resample_algorithm_linear);
+        /* 下采样必须先抗混叠：把低通阶数拉满，阻止 8 kHz 以上的能量折回语音带
+         * （那是 ASR 幻觉的主要来源之一）。滤波器状态跨调用连续维护。 */
+        rcfg.linear.lpfOrder = MA_MAX_FILTER_ORDER;
+        if (ma_resampler_init(&rcfg, NULL, &sa->resampler) != MA_SUCCESS) {
+            sys_audio_detail(sa, "重采样器初始化失败（%u Hz -> %d Hz）",
+                             (unsigned)sa->native_rate, WHISPR_SAMPLE_RATE);
+            sys_audio_release(sa);
+            return WHISPR_ERR_INTERNAL;
+        }
+        sa->resampler_ready = true;
+    }
+
+    AudioDeviceIOProcID proc = NULL;
+    OSStatus st = AudioDeviceCreateIOProcID(sa->agg_id, sys_tap_ioproc, sa, &proc);
+    if (st != noErr || proc == NULL) {
+        char status[32];
+        sys_audio_status_str(st, status, sizeof(status));
+        sys_audio_detail(sa, "AudioDeviceCreateIOProcID 失败：CoreAudio 错误 %s", status);
+        sys_audio_release(sa);
+        return WHISPR_ERR_AUDIO_DEVICE;
+    }
+    sa->proc_id = proc;
+
+    st = AudioDeviceStart(sa->agg_id, sa->proc_id);
+    if (st != noErr) {
+        char status[32];
+        sys_audio_status_str(st, status, sizeof(status));
+        sys_audio_detail(sa, "AudioDeviceStart 失败：CoreAudio 错误 %s", status);
+        sys_audio_release(sa);
+        return WHISPR_ERR_AUDIO_DEVICE;
+    }
+    sa->device_started = true;
+
+    atomic_store_explicit(&sa->running, true, memory_order_release);
+    return WHISPR_OK;
+}
+
+void whispr_sys_audio_stop(whispr_sys_audio_t *sa)
+{
+    sys_audio_release(sa);
+}
+
+void whispr_sys_audio_destroy(whispr_sys_audio_t *sa)
+{
+    if (sa == NULL) {
+        return;
+    }
+    sys_audio_release(sa);
+    free(sa);
+}
+
+size_t whispr_sys_audio_read_16k(whispr_sys_audio_t *sa, float *dst, size_t max_frames)
+{
+    if (sa == NULL || dst == NULL || max_frames == 0) {
+        return 0;
+    }
+    if (!atomic_load_explicit(&sa->running, memory_order_acquire)) {
+        return 0;
+    }
+    if (max_frames > SYS_TAP_READ_FRAMES_MAX) {
+        max_frames = SYS_TAP_READ_FRAMES_MAX;
+    }
+
+    size_t written = 0;
+
+    /* 1) 先把上一次没搬完的重采样结果交付掉 */
+    if (sa->pending_frames > 0) {
+        size_t n = sa->pending_frames < max_frames ? sa->pending_frames : max_frames;
+        memcpy(dst, sa->pending, n * sizeof(float));
+        if (n < sa->pending_frames) {
+            memmove(sa->pending, sa->pending + n,
+                    (sa->pending_frames - n) * sizeof(float));
+        }
+        sa->pending_frames -= n;
+        written = n;
+        if (written == max_frames) {
+            return written;
+        }
+    }
+
+    size_t ch = (size_t)sa->channels;
+    if (ch == 0 || sa->ring == NULL || sa->raw == NULL) {
+        return written;
+    }
+
+    /* 2) 算出产出剩余帧所需的原生帧数，然后一次性读出来 */
+    size_t need_out = max_frames - written;
+    size_t native_frames = need_out * (size_t)sa->native_rate / (size_t)WHISPR_SAMPLE_RATE + 2;
+    size_t native_cap = sa->raw_samples / ch;
+    if (native_frames > native_cap) {
+        native_frames = native_cap;
+    }
+    size_t native_samples = native_frames * ch;
+
+    size_t got = whispr_ringbuf_read(sa->ring, sa->raw, native_samples);
+    size_t frames_native = got / ch;
+    if (frames_native == 0) {
+        return written;
+    }
+
+    /* 3) 下混：单声道直拷，多声道取平均（Tap 是立体声下混，取平均不会削电平） */
+    if (ch == 1) {
+        memcpy(sa->mono, sa->raw, frames_native * sizeof(float));
+    } else {
+        float inv = 1.0f / (float)ch;
+        for (size_t f = 0; f < frames_native; f++) {
+            const float *src = sa->raw + f * ch;
+            float sum = 0.0f;
+            for (size_t c = 0; c < ch; c++) {
+                sum += src[c];
+            }
+            sa->mono[f] = sum * inv;
+        }
+    }
+
+    /* 4) 状态化重采样到 16 kHz（原生已是 16 kHz 时直接拷贝） */
+    size_t produced = 0;
+    if (!sa->resampler_ready) {
+        produced = frames_native < need_out ? frames_native : need_out;
+        memcpy(dst + written, sa->mono, produced * sizeof(float));
+    } else {
+        /* ma_resampler 的 pFrameCountOut 是**入参容量 + 出参实际产量**：
+         * 初始必须写成 out 缓冲的真实容量，否则它会认为无处可写而不产出任何帧。
+         */
+        ma_uint64 in_frames  = (ma_uint64)frames_native;
+        ma_uint64 out_frames = (ma_uint64)sa->out_frames;
+        if (ma_resampler_process_pcm_frames(&sa->resampler, sa->mono, &in_frames,
+                                            sa->out, &out_frames) != MA_SUCCESS) {
+            return written;
+        }
+        produced = (size_t)out_frames;
+        size_t take = produced < need_out ? produced : need_out;
+        if (take > 0) {
+            memcpy(dst + written, sa->out, take * sizeof(float));
+        }
+        if (produced > take) {
+            size_t extra = produced - take;
+            if (extra > SYS_TAP_PENDING_MAX) {
+                extra = SYS_TAP_PENDING_MAX;   /* 理论上到不了这里 */
+            }
+            memcpy(sa->pending, sa->out + take, extra * sizeof(float));
+            sa->pending_frames = extra;
+        }
+        produced = take;
+    }
+
+    return written + produced;
+}
+
+bool whispr_sys_audio_running(const whispr_sys_audio_t *sa)
+{
+    if (sa == NULL) {
+        return false;
+    }
+    return atomic_load_explicit(&((whispr_sys_audio_t *)sa)->running, memory_order_acquire);
+}
+
+uint32_t whispr_sys_audio_native_rate(const whispr_sys_audio_t *sa)
+{
+    return sa != NULL ? sa->native_rate : 0;
+}
+
+uint32_t whispr_sys_audio_native_channels(const whispr_sys_audio_t *sa)
+{
+    return sa != NULL ? sa->channels : 0;
+}
+
+uint64_t whispr_sys_audio_overflow_samples(const whispr_sys_audio_t *sa)
+{
+    if (sa == NULL || sa->ring == NULL) {
+        return 0;
+    }
+    return whispr_ringbuf_overflow(sa->ring);
+}
+
+const char *whispr_sys_audio_detail(const whispr_sys_audio_t *sa)
+{
+    return sa != NULL ? sa->detail : "";
 }

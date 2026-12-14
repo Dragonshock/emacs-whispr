@@ -83,6 +83,13 @@
 
 ;;;; ============================== 会话状态 ==============================
 
+(defvar whispr-devices-changed-hook nil
+  "CoreAudio 设备列表变更时依次调用的函数（无参数）。
+
+由核心的 `{\"ev\":\"devices_changed\"}` 事件触发。触发时正在进行的
+音频流并没有被打断，hook 里应该只刷新 UI（例如重新调 `list_devices'），
+不要停流重开。")
+
 (defvar whispr--session nil
   "当前会话的 plist；nil 表示没有会话。
 
@@ -204,6 +211,9 @@ TRANSPORT 为 nil 时用 `whispr-ipc-transport'；不过非交互（`emacs
     ("final" (whispr--on-final event))
     ("status" (when whispr--session (whispr--handle-status event)))
     ("error" (when whispr--session (whispr--handle-error event)))
+    ;; M2-A：CoreAudio 设备列表变更。核心用非阻塞方式广播，**不打断**正在
+    ;; 进行的音频流；这里只转给可选 hook，默认什么也不做。
+    ("devices_changed" (run-hooks 'whispr-devices-changed-hook))
     ("disconnected"
      (when whispr--session
        (whispr--end-session "与 WhisperCore 的连接断开，转写已停止")))
@@ -511,6 +521,47 @@ BUFFER 非 nil 时只往它末尾追加，不改变它的主模式与已有内�
                   (or (plist-get dev :channels) 0))))
       devices ""))))
 
+(defun whispr-doctor--system-audio-line (status)
+  "把 hello / list_devices 里的 `system_audio' 对象渲染成一行摘要。
+
+STATUS 为 nil（旧版 Helper 未上报）时明确写出“未知”，不要默默省略 ——
+用户看到缺行会以为内录功能坏了。"
+  (let* ((supported (plist-get status :supported))
+         (api (plist-get status :api))
+         (permission (or (plist-get status :permission) "unknown")))
+    (cond
+     ((null status)
+      "未知（Helper 未上报 system_audio）")
+     (supported
+      (format "支持（%s，macOS %s+）/ 权限 %s"
+              (if (equal api "process_tap") "Process Tap" (or api "?"))
+              (or (plist-get status :min_macos) "14.2")
+              permission))
+     (t
+      (format "不支持（需要 macOS 14.2+，当前无 Process Tap）/ 权限 %s"
+              permission)))))
+
+(defun whispr-doctor--audio-process-section (procs)
+  "把“当前发声 App”列表渲染成只读报告片段。
+
+PROCS 来自 `list_devices` 的 `audio_processes'（Helper 只下发正在发声的进程），
+全量 CoreAudio 客户端列表用 `list_audio_processes' 命令拿。"
+  (let ((running (or procs nil)))
+    (concat
+     (format "当前发声 App（%d 个）\n" (length running))
+     (if (null running)
+         "  目前没有 App 在向输出设备送音频。\n"
+       (mapconcat
+        (lambda (p)
+          (format "  - %s (pid %s)%s\n"
+                  (or (plist-get p :name) "(未命名)")
+                  (or (plist-get p :pid) "?")
+                  (let ((bid (plist-get p :bundle_id)))
+                    (if (and (stringp bid) (not (string-empty-p bid)))
+                        (format "  %s" bid)
+                      ""))))
+        running "")))))
+
 ;;; ============================== 报告 ==============================
 
 (defun whispr-doctor--report ()
@@ -521,11 +572,13 @@ BUFFER 非 nil 时只往它末尾追加，不改变它的主模式与已有内�
          (transport (car session))
          (hello (cdr session))
          (devices nil)
+         (audio-processes nil)
          (device-error nil))
     (when (and transport (equal (plist-get hello :ev) "hello"))
       (let ((reply (whispr-ipc-call "list_devices")))
         (if (equal (plist-get reply :ev) "devices")
-            (setq devices (plist-get reply :devices))
+            (setq devices (plist-get reply :devices)
+                  audio-processes (plist-get reply :audio_processes))
           (setq device-error (or (plist-get reply :message)
                                  (plist-get reply :code))))))
 
@@ -575,12 +628,20 @@ BUFFER 非 nil 时只往它末尾追加，不改变它的主模式与已有内�
           (insert (format "  %-18s: %s\n" "麦克风权限"
                           (or (plist-get permissions :mic) "unknown")))
           (insert (format "  %-18s: %s\n" "系统音频权限"
-                          (or (plist-get permissions :system) "unknown")))))
+                          (or (plist-get permissions :system) "unknown"))))
+        ;; 内录能力（M2-A：Core Audio Process Tap，免 BlackHole）
+        (insert (format "  %-18s: %s\n" "系统内录"
+                        (whispr-doctor--system-audio-line
+                         (plist-get hello :system_audio)))))
       (insert "\n")
 
       (if device-error
           (insert (format "麦克风输入设备\n  查询失败：%s\n\n" device-error))
         (insert (whispr-doctor--device-section devices))
+        (insert "\n"))
+
+      (when transport
+        (insert (whispr-doctor--audio-process-section audio-processes))
         (insert "\n"))
 
       ;; 只在真的需要用户动手时才给提示

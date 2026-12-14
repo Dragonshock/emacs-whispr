@@ -116,6 +116,7 @@ nil 表示自动探测：优先仓库内 `build/whisper-core`（开发时的最�
 (defconst whispr-ipc--reply-events
   '(("hello" . "hello")
     ("list_devices" . "devices")
+    ("list_audio_processes" . "audio_processes")
     ("ping" . "pong")
     ("shutdown" . "bye")
     ("start" . ("status" "started"))

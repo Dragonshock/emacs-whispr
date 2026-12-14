@@ -13,6 +13,11 @@
  *   toggle           没跑就 start，在跑就 stop
  *   transcribe_file  离线解码本地 WAV/MP3/FLAC -> 同一套 VAD + SenseVoice
  *
+ * M2-A 新增（macOS 平台层能力，混音在 M2-B 接入会话）：
+ *   list_audio_processes  枚举正在使用 CoreAudio 的 App 进程（按 PID 定向内录的候选）
+ *   设备热插拔             kAudioHardwarePropertyDevices -> 广播 {"ev":"devices_changed"}
+ *   hello / list_devices   额外带 system_audio（Process Tap 支持与权限状态）
+ *
  * 线程边界：
  *   - 事件循环线程（本文件所有 handler）只做命令解析与状态机切换
  *   - 音频消费线程（audio_mic 内部）跑 ASR 并通过 whispr_ipc_post_json()
@@ -42,6 +47,42 @@
 /* 信号处理器只置位标志 + 写服务器 stop 标志（都是异步信号安全的操作） */
 static whispr_ipc_server_t *volatile g_server = NULL;
 static volatile sig_atomic_t g_signal_number = 0;
+
+/*
+ * 设备热插拔事件的目标服务器。监听回调跑在 CoreAudio 的 dispatch 队列线程上，
+ * 不能直接碰 g_server（它同时被信号处理器访问）。退出时先把它清零再注销监听，
+ * 这样哪怕有一个 block 正在执行，也只会看到一个空目标然后直接返回。
+ */
+static _Atomic(whispr_ipc_server_t *) g_device_target;
+
+static void on_devices_changed(void *ctx)
+{
+    (void)ctx;
+    whispr_ipc_server_t *srv = atomic_load_explicit(&g_device_target, memory_order_acquire);
+    if (srv == NULL) {
+        return;
+    }
+    /* 线程安全投递（互斥队列 + self-pipe 唤醒事件循环）：
+     * 不重启音频流、不阻塞 HAL 回调，只推一条事件。 */
+    static const char kEvent[] = "{\"ev\":\"devices_changed\"}";
+    (void)whispr_ipc_post_json(srv, kEvent, sizeof(kEvent) - 1);
+}
+
+/*
+ * 成对撤销热插拔监听：先置空目标（在飞回调只会读到 NULL 立刻返回），
+ * 再注销监听。whispr_mac_remove_device_listener() 内部会 dispatch_sync
+ * 排空监听队列，返回后保证没有回调还在用 g_device_target / server，
+ * 因此调用方可以安全地紧接着释放 server。
+ *
+ * 所有退出路径（启动失败 / 正常运行结束）都必须走这里，不能只在正常
+ * 退出时清理：注册监听早于 listen/attach，若失败路径直接 free(server)，
+ * 监听仍指向已释放的 server，任意热插拔都会 UAF。
+ */
+static void release_device_listener(uint64_t token)
+{
+    atomic_store_explicit(&g_device_target, NULL, memory_order_release);
+    whispr_mac_remove_device_listener(token);   /* 令牌为 0 时静默返回 */
+}
 
 static void on_fatal_signal(int signo)
 {
@@ -224,8 +265,8 @@ static void print_usage(FILE *out)
             "  --version                打印版本后退出\n"
             "  -h, --help               显示本帮助\n"
             "\n"
-            "命令: hello / list_devices / ping / shutdown / start / pause / resume / stop /\n"
-            "      toggle / transcribe_file\n"
+            "命令: hello / list_devices / list_audio_processes / ping / shutdown / start /\n"
+            "      pause / resume / stop / toggle / transcribe_file\n"
             "单行 NDJSON 上限 256 KiB；每条命令必须在同一行内。\n"
             "环境变量 WHISPR_DEBUG=1 打开 stderr 排障日志。\n",
             WHISPR_VERSION, WHISPR_DEFAULT_SOCKET);
@@ -326,6 +367,67 @@ static void add_permissions(yyjson_mut_doc *doc, yyjson_mut_val *root)
     yyjson_mut_obj_add_val(doc, root, "permissions", permissions);
 }
 
+/*
+ * 系统内录能力状态（hello / list_devices / doctor 共用）。
+ *
+ *   api        : "process_tap"（macOS 14.2+，免 BlackHole）或 "none"
+ *   permission : TCC 探测结果，仅作参考（macOS 15+ 系统音频捕获与屏幕录制
+ *                权限可能解耦，真正的判据是 start 时 CreateProcessTap 的结果）
+ */
+static void add_system_audio_status(yyjson_mut_doc *doc, yyjson_mut_val *root)
+{
+    whispr_sys_audio_caps_t caps;
+    memset(&caps, 0, sizeof(caps));
+    (void)whispr_mac_sys_audio_caps(&caps);
+
+    yyjson_mut_val *obj = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_bool(doc, obj, "supported", caps.supported);
+    yyjson_mut_obj_add_str(doc, obj, "api", caps.supported ? "process_tap" : "none");
+    yyjson_mut_obj_add_str(doc, obj, "permission", whispr_perm_status_str(caps.permission));
+    yyjson_mut_obj_add_str(doc, obj, "min_macos", "14.2");
+    /* 本进程当前的系统音频采集状态（M2-B 接入混音后会变成 active） */
+    yyjson_mut_obj_add_bool(doc, obj, "capturing", false);
+    yyjson_mut_obj_add_val(doc, root, "system_audio", obj);
+}
+
+/*
+ * 把发声 App 进程列表写成 JSON 数组（key 由调用方决定）。
+ * only_running 为真时只保留当前真的在往输出设备送音频的进程。
+ * 枚举失败时不报错，只是给一个空数组 —— 不能因为设备查询而把整条
+ * hello / list_devices 回复弄成 error。
+ */
+static void add_audio_processes(yyjson_mut_doc *doc, yyjson_mut_val *root,
+                                bool only_running, const char *key)
+{
+    yyjson_mut_val *array = yyjson_mut_arr(doc);
+
+    int total = whispr_mac_list_audio_processes(NULL, 0);
+    if (total > 0) {
+        whispr_audio_process_t *procs =
+            (whispr_audio_process_t *)calloc((size_t)total, sizeof(*procs));
+        if (procs != NULL) {
+            int written = whispr_mac_list_audio_processes(procs, (size_t)total);
+            for (int i = 0; i < written; i++) {
+                if (only_running && !procs[i].is_running_output) {
+                    continue;
+                }
+                yyjson_mut_val *item = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_int(doc, item, "pid", (int64_t)procs[i].pid);
+                /* strcpy 变体是必须的：yyjson 的 add_str 只存指针不复制，
+                 * 而 procs 在序列化之前就被 free 了（UAF）。 */
+                yyjson_mut_obj_add_strcpy(doc, item, "name", procs[i].name);
+                yyjson_mut_obj_add_strcpy(doc, item, "bundle_id", procs[i].bundle_id);
+                yyjson_mut_obj_add_bool(doc, item, "is_running_output",
+                                       procs[i].is_running_output);
+                yyjson_mut_arr_append(array, item);
+            }
+            free(procs);
+        }
+    }
+
+    yyjson_mut_obj_add_val(doc, root, key, array);
+}
+
 static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
 {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -349,6 +451,7 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
     yyjson_mut_obj_add_bool(doc, root, "model_loaded", s->asr != NULL);
 
     add_permissions(doc, root);
+    add_system_audio_status(doc, root);
 
     if (whispr_ipc_send_doc(client, doc) != WHISPR_OK) {
         /* 连接已坏，调用方会在事件循环里回收 */
@@ -420,10 +523,81 @@ static void reply_devices(whispr_ipc_client_t *client)
         yyjson_mut_obj_add_null(doc, root, "default_uid");
     }
 
+    /* 协议约定：list_devices 一并返回“当前发声 App 列表”与系统内录能力，
+     * 这样 Emacs 一次请求就能同时刷新设备栏与内录候选列表。 */
+    add_system_audio_status(doc, root);
+    add_audio_processes(doc, root, true, "audio_processes");
+
     (void)whispr_ipc_send_doc(client, doc);
 
     yyjson_mut_doc_free(doc);
     free(devices);
+}
+
+/*
+ * list_audio_processes：枚举全部连着 CoreAudio 的 App 进程。
+ * 供 Emacs 让用户挑选“只录这个 App”的目标（结果里的 pid 直接可以写
+ * 进 start 请求的 system_audio_pid）。
+ */
+static void reply_audio_processes(whispr_ipc_client_t *client)
+{
+    int total = whispr_mac_list_audio_processes(NULL, 0);
+    if (total < 0) {
+        whispr_error_t err = (whispr_error_t)(-total);
+        whispr_ipc_send_error(client, whispr_error_str(err),
+                              err == WHISPR_ERR_AUDIO_DEVICE
+                                  ? "需要 macOS 14.2+ 才能枚举 CoreAudio 进程对象"
+                                  : "无法枚举 CoreAudio 进程对象");
+        return;
+    }
+
+    size_t capacity = (size_t)total;
+    whispr_audio_process_t *procs = NULL;
+    if (capacity > 0) {
+        procs = (whispr_audio_process_t *)calloc(capacity, sizeof(*procs));
+        if (procs == NULL) {
+            whispr_ipc_send_error(client, whispr_error_str(WHISPR_ERR_OOM), "内存不足");
+            return;
+        }
+    }
+
+    int written = whispr_mac_list_audio_processes(procs, capacity);
+    if (written < 0) {
+        free(procs);
+        whispr_ipc_send_error(client, whispr_error_str((whispr_error_t)(-written)),
+                              "无法枚举 CoreAudio 进程对象");
+        return;
+    }
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (doc == NULL) {
+        free(procs);
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "ev", "audio_processes");
+    yyjson_mut_obj_add_int(doc, root, "count", (int64_t)written);
+
+    yyjson_mut_val *array = yyjson_mut_arr(doc);
+    for (int i = 0; i < written; i++) {
+        const whispr_audio_process_t *p = &procs[i];
+        yyjson_mut_val *item = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_int(doc, item, "pid", (int64_t)p->pid);
+        /* 同上：值必须复制进 doc，不能依赖 p 的生命周期 */
+        yyjson_mut_obj_add_strcpy(doc, item, "name", p->name);
+        yyjson_mut_obj_add_strcpy(doc, item, "bundle_id", p->bundle_id);
+        yyjson_mut_obj_add_bool(doc, item, "is_running_output", p->is_running_output);
+        yyjson_mut_arr_append(array, item);
+    }
+    yyjson_mut_obj_add_val(doc, root, "processes", array);
+
+    add_system_audio_status(doc, root);
+
+    (void)whispr_ipc_send_doc(client, doc);
+
+    yyjson_mut_doc_free(doc);
+    free(procs);
 }
 
 /* ============================== 命令：start / pause / resume / stop ============================== */
@@ -773,6 +947,11 @@ static whispr_ipc_reply_t dispatch_request(whispr_ipc_server_t *srv,
         return WHISPR_IPC_REPLY_OK;
     }
 
+    if (strcmp(req->cmd, "list_audio_processes") == 0) {
+        reply_audio_processes(client);
+        return WHISPR_IPC_REPLY_OK;
+    }
+
     if (strcmp(req->cmd, "ping") == 0) {
         yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
         if (doc == NULL) {
@@ -884,8 +1063,8 @@ static whispr_ipc_reply_t dispatch_request(whispr_ipc_server_t *srv,
     }
 
     whispr_ipc_send_error(client, "unknown_command",
-                          "未知命令；支持 hello / list_devices / ping / shutdown / start / "
-                          "pause / resume / stop / toggle / transcribe_file");
+                          "未知命令；支持 hello / list_devices / list_audio_processes / ping / "
+                          "shutdown / start / pause / resume / stop / toggle / transcribe_file");
     return WHISPR_IPC_REPLY_OK;
 }
 
@@ -941,14 +1120,24 @@ int main(int argc, char **argv)
     g_session.srv = server;
     g_server = server;
 
+    /* 设备热插拔监听：变更时向所有客户端广播 {"ev":"devices_changed"}，
+     * 不打断正在运行的音频流（mic / tap 都用自己的设备句柄，不依赖列表）。
+     * 注册失败只告警：没监听照样能录，只是 Emacs 侧不会自动刷新设备栏。 */
+    uint64_t device_listener_token = 0;
+    atomic_store_explicit(&g_device_target, server, memory_order_release);
+    if (whispr_mac_add_device_listener(on_devices_changed, NULL, &device_listener_token)
+        != WHISPR_OK) {
+        atomic_store_explicit(&g_device_target, NULL, memory_order_release);
+        fprintf(stderr,
+                "whisper-core: 设备热插拔监听注册失败（不影响录音，但 Emacs 不会自动刷新设备）\n");
+    }
+
     whispr_error_t rc;
     if (cli.mode == WHISPR_RUN_STDIO) {
         rc = whispr_ipc_server_attach_stdio(server);
         if (rc != WHISPR_OK) {
             fprintf(stderr, "whisper-core: 无法接入 stdin/stdout：%s\n", whispr_error_str(rc));
-            g_server = NULL;
-            whispr_ipc_server_free(server);
-            return 1;
+            goto fail_start;
         }
     } else {
         rc = whispr_ipc_server_listen(server, cli.socket_path);
@@ -960,14 +1149,16 @@ int main(int argc, char **argv)
                 fprintf(stderr, "whisper-core: 无法监听 %s：%s\n",
                         cli.socket_path, whispr_error_str(rc));
             }
-            g_server = NULL;
-            whispr_ipc_server_free(server);
-            return 1;
+            goto fail_start;
         }
     }
 
     int exit_code = whispr_ipc_server_run(server, cli.idle_timeout_sec,
                                           handle_request, &g_session);
+
+    /* 退出前先断开热插拔监听（置空目标 + 注销 + 排空在飞回调），
+     * 之后才允许释放 server。 */
+    release_device_listener(device_listener_token);
 
     /* 退出前把音频链路收干净：join 消费线程、停设备、释放模型 */
     session_stop(&g_session);
@@ -976,4 +1167,14 @@ int main(int argc, char **argv)
     g_server = NULL;
     whispr_ipc_server_free(server);   /* 内部会删掉自己创建的 socket 文件 */
     return exit_code;
+
+fail_start:
+    /* 启动失败（含 WHISPR_ERR_BUSY 第二实例）：与正常退出路径同样成对
+     * 撤销监听 —— free(server) 内部可能耗时上百毫秒逐个 drain 客户端，
+     * 期间监听若仍指向 server 就是跨线程 UAF。 */
+    release_device_listener(device_listener_token);
+    g_session.srv = NULL;
+    g_server = NULL;
+    whispr_ipc_server_free(server);
+    return 1;
 }

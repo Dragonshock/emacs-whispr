@@ -8,6 +8,7 @@
 ;;   3. UTF-8 拆包：一个汉字的 3 个字节被拆到两次 write
 ;;   4. 超长残行：没有换行的巨行必须被丢弃，不能无界增长
 ;;   5. `--stdio` 端到端：hello 握手 + list_devices 拿到真实 CoreAudio 设备
+;;   6. M2-A：list_audio_processes 的进程枚举与 system_audio 能力块
 ;;
 ;; 运行：
 ;;   emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-ipc.el \
@@ -168,7 +169,13 @@
                           "denied" "restricted")))
         (should (member (plist-get permissions :system)
                         '("unknown" "not_determined" "authorized"
-                          "denied" "restricted")))))))
+                          "denied" "restricted"))))
+      ;; M2-A：hello 里必须带系统内录能力（Process Tap / 权限状态）
+      (let ((caps (plist-get reply :system_audio)))
+        (should (listp caps))
+        (should (member (plist-get caps :supported) '(t nil)))
+        (should (member (plist-get caps :api) '("process_tap" "none")))
+        (should (member (plist-get caps :min_macos) '("14.2")))))))
 
 (ert-deftest whispr-ipc-test-stdio-list-devices ()
   "端到端设备枚举：返回真实 CoreAudio 输入设备（UID/名称/通道/采样率）。"
@@ -194,6 +201,32 @@
         (let ((default (seq-find (lambda (dev) (plist-get dev :is_default)) devices)))
           (should (equal (plist-get reply :default_uid)
                          (and default (plist-get default :uid)))))))))
+
+(ert-deftest whispr-ipc-test-stdio-list-audio-processes ()
+  "端到端：list_audio_processes 返回 CoreAudio 进程对象（M2-A）。
+
+macOS 14.2 以下不支持该能力时 Helper 会回 error，这里按可控失败处理。"
+  (whispr-ipc-test--with-stdio
+    (let ((reply (whispr-ipc-call "list_audio_processes")))
+      (cond
+       ((equal (plist-get reply :ev) "error")
+        ;; 旧系统 / 无 Process 类：必须是结构化错误，不能崩也不能静默
+        (should (stringp (plist-get reply :message))))
+       (t
+        (should (equal (plist-get reply :ev) "audio_processes"))
+        (should (integerp (plist-get reply :count)))
+        (should (listp (plist-get reply :processes)))
+        (dolist (proc (plist-get reply :processes))
+          (should (integerp (plist-get proc :pid)))
+          (should (> (plist-get proc :pid) 0))
+          (should (stringp (plist-get proc :name)))
+          (should (not (string-empty-p (plist-get proc :name))))
+          (should (member (plist-get proc :is_running_output) '(t nil))))
+        ;; system_audio 能力块随每次回复一起下发（M2-A 的 doctor 依赖它）
+        (let ((caps (plist-get reply :system_audio)))
+          (should (listp caps))
+          (should (member (plist-get caps :supported) '(t nil)))
+          (should (member (plist-get caps :api) '("process_tap" "none")))))))))
 
 (ert-deftest whispr-ipc-test-stdio-sticky-requests ()
   "一次写入两条命令（粘包），两条回复都必须回来。"

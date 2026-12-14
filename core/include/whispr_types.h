@@ -107,6 +107,24 @@ typedef struct {
 const char *whispr_device_kind_str(whispr_device_kind_t k);
 const char *whispr_transport_str(whispr_transport_t t);
 
+/* ========================== 发声的 App 进程 ========================== */
+
+/*
+ * 一个连着 CoreAudio 的 App 进程（kAudioHardwarePropertyProcessObjectList，
+ * macOS 14.2+）。
+ *
+ * pid 用于按 App 定向内录（CATapDescription 的进程白名单 / 排除名单），
+ * bundle_id 用于跨重启稳定识别同一个 App（pid 每次启动都会变）。
+ * is_running_output 表示当前是否真的在往输出设备送音频 —— 只有它为 true
+ * 的进程才值得给用户列成「正在发声」。
+ */
+typedef struct {
+    int32_t pid;                            /* 进程号，恒 > 0 */
+    char    name[WHISPR_NAME_MAX];           /* 可读名称（App 名 / 可执行文件名） */
+    char    bundle_id[WHISPR_UID_MAX];       /* bundle id；非 bundle 进程为空串 */
+    bool    is_running_output;               /* 当前是否有活跃输出流 */
+} whispr_audio_process_t;
+
 /* ============================== 词 / 段结构 ============================== */
 
 typedef enum {
