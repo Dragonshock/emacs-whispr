@@ -154,6 +154,19 @@ void whispr_stream_reset(whispr_stream_t *s);
 /* 当前句已缓存的样点数（调试/断言用） */
 size_t whispr_stream_pending_samples(const whispr_stream_t *s);
 
+/*
+ * 当前句“已冻结”前缀的字节数（Local Agreement 的 committed 部分；
+ * 非滑窗引擎恒为 0）。调试/断言用。
+ *
+ * 这是 partial 文本里唯一保证不改写的部分 —— 稳定性契约只有两条：
+ *   1) 该值只增不减；
+ *   2) 之后每个 partial 的正文都以此刻的 text[0..返回值) 开头。
+ * 返回值之后的尾部是**未定稿**的，下一轮整窗解码可以合法改写它
+ * （实测 large-v3-turbo-q8_0 会把 "The travel" 改成 "The tribal"），
+ * 因此不能拿整段 partial 文本去做前缀断言。
+ */
+size_t whispr_stream_stable_len(const whispr_stream_t *s);
+
 /* 最近一次 final 的结束时间（毫秒）；没有则 0 */
 int64_t whispr_stream_last_end_ms(const whispr_stream_t *s);
 

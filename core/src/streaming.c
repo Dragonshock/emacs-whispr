@@ -673,6 +673,16 @@ struct whispr_la {
     int64_t stable_end_ms;
 };
 
+/* 放在 struct whispr_la 之后：需要读 la->stable_len（结构体在此处才完整） */
+size_t whispr_stream_stable_len(const whispr_stream_t *s)
+{
+    if (s == NULL || s->la == NULL) {
+        return 0;
+    }
+    /* 与 pending_samples 一样是诊断读数：不加锁，允许轻微陈旧 */
+    return s->la->stable_len;
+}
+
 static bool la_is_space(unsigned char c)
 {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';

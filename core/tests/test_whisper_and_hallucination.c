@@ -578,10 +578,16 @@ typedef struct {
     int    finals;
     size_t last_len;
     char   last_text[WHISPR_ASR_TEXT_MAX];
-    bool   prefix_stable;   /* 每次 partial 是否都以首次提交的前缀开头 */
-    char   first_prefix[64];
+    /* 稳定性：只看“已冻结”前缀（Local Agreement committed 部分）。
+     * 未冻结的尾部按设计允许被下一轮整窗解码改写（实测 large-v3-turbo-q8_0
+     * 会把首轮的 "The travel" 改成 "The tribal"），不能拿整段 partial 文本
+     * 做前缀断言 —— 那样只会在旧 CI 的 ggml-tiny 上碰巧成立。 */
+    bool   prefix_stable;
+    size_t frozen_len;                  /* 上一轮观察到的已冻结前缀字节数 */
+    char   frozen[WHISPR_ASR_TEXT_MAX]; /* 上一轮已冻结前缀的快照 */
     bool   seq_ok;
     uint64_t prev_seq;
+    const whispr_stream_t *stream;      /* 读已冻结前缀长度用 */
 } capture_t;
 
 static void capture_event(void *ctx, const whispr_stream_event_t *ev)
@@ -594,16 +600,21 @@ static void capture_event(void *ctx, const whispr_stream_event_t *ev)
 
     if (ev->kind == WHISPR_STREAM_PARTIAL) {
         c->partials++;
-        if (c->first_prefix[0] == '\0' && ev->text_len > 0) {
-            size_t n = ev->text_len < 8 ? ev->text_len : 8;
-            memcpy(c->first_prefix, ev->text, n);
-            c->first_prefix[n] = '\0';
-        } else if (c->first_prefix[0] != '\0') {
-            size_t n = strlen(c->first_prefix);
-            if (ev->text_len < n || strncmp(ev->text, c->first_prefix, n) != 0) {
-                c->prefix_stable = false;
-            }
+
+        /* 契约：已冻结前缀只增不减，且本次正文以它开头。 */
+        size_t frozen = c->stream != NULL ? whispr_stream_stable_len(c->stream) : 0;
+        if (frozen < c->frozen_len || ev->text_len < frozen
+            || (c->frozen_len > 0 && strncmp(ev->text, c->frozen, c->frozen_len) != 0)) {
+            c->prefix_stable = false;
         }
+        if (frozen >= sizeof(c->frozen)) {
+            frozen = sizeof(c->frozen) - 1;
+        }
+        if (frozen > 0) {
+            memcpy(c->frozen, ev->text, frozen);
+            c->frozen[frozen] = '\0';
+        }
+        c->frozen_len = frozen;
     } else {
         c->finals++;
         snprintf(c->last_text, sizeof(c->last_text), "%s",
@@ -671,6 +682,7 @@ static void test_whisper_streaming_pipeline(void)
     memset(&cap, 0, sizeof(cap));
     cap.seq_ok       = true;
     cap.prefix_stable = true;
+    cap.stream       = stream;
     whispr_stream_set_event_fn(stream, capture_event, &cap);
 
     size_t n = 0;
@@ -691,8 +703,9 @@ static void test_whisper_streaming_pipeline(void)
         CHECK_EQ_INT(cap.finals, 1);
         CHECK(cap.last_len >= 4);
         CHECK(cap.seq_ok);
-        /* 稳定前缀单调：后续 partial 不能把已冻结的开头改掉 */
+        /* 稳定前缀单调：已冻结的部分只增不减，尾部允许改写 */
         CHECK(cap.prefix_stable);
+        CHECK(cap.frozen_len > 0);      /* 至少冻结过一个词，否则等于没测 */
         free(pcm);
     }
 
