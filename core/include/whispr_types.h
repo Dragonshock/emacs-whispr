@@ -1,0 +1,216 @@
+/*
+ * whispr_types.h -- emacs-whispr 核心层共享常量与基础数据结构
+ *
+ * 该头文件是 C 核心（音频采集 / VAD / ASR / 滑窗调度 / IPC）与 ObjC 平台层
+ * 之间唯一的公共契约。保持纯 C11、无外部依赖、可被 ObjC / C++ 包含。
+ *
+ *   - 固定采样率 16 kHz 单声道：所有引擎（SenseVoice / whisper.cpp / Silero）
+ *     都吃这个格式。任何硬件原生采样率（44.1/48 kHz）必须在消费线程里
+ *     用状态化重采样器转换后再进入本层。
+ *   - NDJSON 协议版本号随协议不兼容变更递增。
+ */
+#ifndef WHISPR_TYPES_H
+#define WHISPR_TYPES_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ============================== 版本与常量 ============================== */
+
+/* 默认值仅作兜底：优先用 CMake 传来的 -D（见 target_compile_definitions），
+ * 升级时只改 CMakeLists.txt 的 project(VERSION) 一处即可，不会与头文件冲突。 */
+#ifndef WHISPR_VERSION
+#define WHISPR_VERSION           "0.1.0"
+#endif
+#ifndef WHISPR_PROTO_VERSION
+#define WHISPR_PROTO_VERSION     1     /* NDJSON 协议版本，握手时校验 */
+#endif
+#ifndef WHISPR_SAMPLE_RATE
+#define WHISPR_SAMPLE_RATE       16000 /* 引擎统一输入采样率 (Hz) */
+#endif
+#define WHISPR_CHANNELS          1     /* 一律单声道 float32 */
+#define WHISPR_SAMPLE_BYTES      ((int)sizeof(float))
+
+#define WHISPR_DEFAULT_SOCKET    "~/.whispr/core.sock" /* 相对 $HOME，运行时展开 */
+#define WHISPR_DEFAULT_MODELS_DIR "~/.whispr/models"
+#define WHISPR_BUNDLE_ID         "com.emacs-whispr.whispercore"
+
+/* 单次采集块：20 ms @16 kHz = 320 帧（VAD 与 ASR 都按块推进） */
+#define WHISPR_FRAME_MS          20
+#define WHISPR_FRAME_SAMPLES     ((WHISPR_SAMPLE_RATE * WHISPR_FRAME_MS) / 1000)
+
+/* 容量上限（结构体内部定长缓冲，避免热路径分配） */
+#define WHISPR_UID_MAX           256
+#define WHISPR_NAME_MAX          256
+#define WHISPR_PATH_MAX          1024
+#define WHISPR_TEXT_MAX          1024  /* 单句/单段文本 */
+#define WHISPR_WORD_MAX          128
+#define WHISPR_HOTWORDS_MAX      256
+#define WHISPR_ERRMSG_MAX        512
+
+/* ============================== 权限状态 ============================== */
+
+/* 与 macOS TCC / AVAuthorizationStatus 语义对齐，但保持平台无关 */
+typedef enum {
+    WHISPR_PERM_UNKNOWN = 0,        /* 尚未查询 */
+    WHISPR_PERM_NOT_DETERMINED,     /* 尚未弹过权限框 */
+    WHISPR_PERM_AUTHORIZED,         /* 已授权 */
+    WHISPR_PERM_DENIED,             /* 用户拒绝（需去系统设置手动开启） */
+    WHISPR_PERM_RESTRICTED,         /* 家长控制 / MDM 等策略限制 */
+} whispr_perm_status_t;
+
+const char *whispr_perm_status_str(whispr_perm_status_t s);
+
+/* ============================== 音频设备 ============================== */
+
+typedef enum {
+    WHISPR_DEV_UNKNOWN = 0,
+    WHISPR_DEV_INPUT,       /* 物理麦克风 */
+    WHISPR_DEV_OUTPUT,      /* 扬声器 / 耳机 */
+    WHISPR_DEV_SYSTEM_TAP,  /* Core Audio Process Tap 虚拟源 */
+} whispr_device_kind_t;
+
+typedef enum {
+    WHISPR_TRANSPORT_UNKNOWN = 0,
+    WHISPR_TRANSPORT_BUILT_IN,
+    WHISPR_TRANSPORT_USB,
+    WHISPR_TRANSPORT_BLUETOOTH,
+    WHISPR_TRANSPORT_AGGREGATE,
+    WHISPR_TRANSPORT_VIRTUAL,
+} whispr_transport_t;
+
+/*
+ * 设备描述。uid 是 CoreAudio 的 kAudioDevicePropertyDeviceUID ——
+ * 热插拔后整数索引会重排，只有 UID 稳定，必须以此标识与持久化设备选择。
+ */
+typedef struct {
+    char               uid[WHISPR_UID_MAX];      /* CoreAudio 设备 UID（持久标识） */
+    char               name[WHISPR_NAME_MAX];    /* 人类可读名称 */
+    whispr_device_kind_t kind;
+    whispr_transport_t   transport;
+    uint32_t           sample_rate;              /* 原生采样率，0 表示未知 */
+    uint32_t           channels;                 /* 原生通道数 */
+    bool               is_default;               /* 是否为系统默认设备 */
+    bool               is_alive;                 /* 当前是否仍连接 */
+} whispr_device_t;
+
+/* ============================== 词 / 段结构 ============================== */
+
+typedef enum {
+    WHISPR_SPEAKER_UNKNOWN = 0,
+    WHISPR_SPEAKER_ME,        /* 本机麦克风（[我]） */
+    WHISPR_SPEAKER_SYSTEM,    /* 系统音频（[对方]） */
+} whispr_speaker_t;
+
+/* 词级时间戳，用于 Emacs 端按词定位原声回放 */
+typedef struct {
+    char     text[64];      /* UTF-8，不含前导空格 */
+    int64_t  start_ms;      /* 相对会话起点的毫秒偏移 */
+    int64_t  end_ms;
+    float    confidence;    /* 0.0 ~ 1.0，引擎不支持时填 1.0f */
+} whispr_word_t;
+
+/*
+ * 一个转写段（通常对应一句话）。partial 事件里 is_final=false，
+ * final 事件里 is_final=true —— 段定稿后其文本与说话人标签冻结，
+ * 不再随续写改写，避免 Emacs buffer 中已提交文字闪烁。
+ */
+typedef struct {
+    uint64_t          seq;                       /* 单调递增事件序号 */
+    uint64_t          id;                        /* 段 id（final 后稳定） */
+    int64_t           start_ms;
+    int64_t           end_ms;
+    whispr_speaker_t  speaker;
+    bool              is_final;
+    char              text[WHISPR_TEXT_MAX];     /* UTF-8 正文，已带标点/规范化 */
+    whispr_word_t     words[WHISPR_WORD_MAX];
+    size_t            word_count;
+} whispr_segment_t;
+
+/* ============================== 配置结构 ============================== */
+
+typedef enum {
+    WHISPR_ENGINE_SENSEVOICE = 0,   /* 默认：sherpa-onnx SenseVoice-Small INT8 */
+    WHISPR_ENGINE_WHISPER,          /* 可选：whisper.cpp large-v3-turbo */
+} whispr_engine_t;
+
+typedef enum {
+    WHISPR_LANG_AUTO = 0,           /* 自动检测（中英混说） */
+    WHISPR_LANG_ZH,
+    WHISPR_LANG_EN,
+} whispr_lang_t;
+
+typedef enum {
+    WHISPR_RUN_STDIO = 0,           /* --stdio：终端直跑的自动化测试模式 */
+    WHISPR_RUN_SOCKET,              /* 默认：Unix Domain Socket 守护进程 */
+} whispr_run_mode_t;
+
+/* VAD / 滑窗参数（首版默认值，M1 起可实测微调） */
+typedef struct {
+    float   vad_threshold;          /* 语音概率阈值，Silero 默认 0.5 */
+    int     vad_min_silence_ms;     /* 判定一句结束所需静音时长 */
+    int     vad_min_speech_ms;      /* 忽略过短噪声 */
+    int     vad_max_speech_ms;      /* 强制断句上限，防长句无限增长 */
+    int     window_ms;              /* 滑窗长度（SenseVoice 建议 1.25 s 级） */
+    bool    keep_tail_words;        /* Local Agreement：尾部保留若干词防截断 */
+} whispr_vad_config_t;
+
+typedef struct {
+    whispr_engine_t  engine;
+    whispr_lang_t    lang;
+    whispr_run_mode_t run_mode;
+
+    char  socket_path[WHISPR_PATH_MAX];      /* Unix Domain Socket 路径 */
+    char  models_dir[WHISPR_PATH_MAX];       /* 模型根目录 */
+    char  vad_model_path[WHISPR_PATH_MAX];   /* silero_vad.onnx */
+    char  asr_model_path[WHISPR_PATH_MAX];   /* SenseVoice model.int8.onnx */
+    char  asr_tokens_path[WHISPR_PATH_MAX];  /* SenseVoice tokens.txt */
+
+    char  mic_uid[WHISPR_UID_MAX];           /* 指定麦克风；空 = 系统默认 */
+    bool  system_audio;                      /* 是否开系统内录 */
+    int   system_audio_pid;                  /* >0 时定向捕获单个 App */
+
+    char  hotwords[WHISPR_HOTWORDS_MAX][64]; /* 热词 / 术语表 */
+    size_t hotword_count;
+
+    char  save_audio_path[WHISPR_PATH_MAX];  /* 非空则同步写 16 kHz WAV */
+    int   level_hz;                          /* 音量电平推送频率上限（默认 10） */
+    int   idle_exit_seconds;                 /* 空闲自动退出秒数，0 = 不退出 */
+
+    whispr_vad_config_t vad;
+} whispr_config_t;
+
+/* ============================== 错误码 ============================== */
+
+typedef enum {
+    WHISPR_OK = 0,
+    WHISPR_ERR_INVALID_ARG,
+    WHISPR_ERR_NOT_FOUND,
+    WHISPR_ERR_PERM_MIC,
+    WHISPR_ERR_PERM_SYSTEM,
+    WHISPR_ERR_AUDIO_DEVICE,
+    WHISPR_ERR_AUDIO_OPEN,
+    WHISPR_ERR_MODEL_LOAD,
+    WHISPR_ERR_ENGINE,
+    WHISPR_ERR_IPC,
+    WHISPR_ERR_PROTOCOL,
+    WHISPR_ERR_BUSY,
+    WHISPR_ERR_OOM,
+    WHISPR_ERR_INTERNAL,
+} whispr_error_t;
+
+const char *whispr_error_str(whispr_error_t e);
+
+/* 把配置结构体填成一套可直接开跑的默认值（16 kHz / sensevoice / 默认模型路径） */
+void whispr_config_defaults(whispr_config_t *cfg);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* WHISPR_TYPES_H */

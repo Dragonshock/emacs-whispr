@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  WhisperCore.app Info.plist 模板
+  由 scripts/install-helper.sh 用 sed 渲染 @...@ 占位符后安装到
+    ~/Library/Application Support/emacs-whispr/WhisperCore.app/Contents/Info.plist
+
+  关键点：
+   * CFBundleIdentifier 固定为 com.emacs-whispr.whispercore —— 不要改动，
+     macOS TCC（麦克风授权）以 bundle id + 签名作为身份，改了就要求重新授权。
+   * LSUIElement = true —— 后台 Helper，不显示 Dock 图标、不进 Cmd-Tab。
+   * NSMicrophoneUsageDescription / NSAudioCaptureUsageDescription 必须有中文说明，
+     否则系统在请求权限时直接终止进程。
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+
+	<key>CFBundleExecutable</key>
+	<string>whisper-core</string>
+
+	<key>CFBundleIdentifier</key>
+	<string>com.emacs-whispr.whispercore</string>
+
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+
+	<key>CFBundleName</key>
+	<string>WhisperCore</string>
+
+	<key>CFBundleDisplayName</key>
+	<string>WhisperCore</string>
+
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+
+	<key>CFBundleSignature</key>
+	<string>????</string>
+
+	<key>CFBundleShortVersionString</key>
+	<string>@WHISPR_VERSION@</string>
+
+	<key>CFBundleVersion</key>
+	<string>@WHISPR_BUILD@</string>
+
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+
+	<!-- 后台 Helper：不在 Dock / 启动台显示图标 -->
+	<key>LSUIElement</key>
+	<true/>
+
+	<key>LSBackgroundOnly</key>
+	<false/>
+
+	<!-- 避免用户重复双击拉起第二个实例，抢占 ~/.whispr/core.sock -->
+	<key>LSMultipleInstancesProhibited</key>
+	<true/>
+
+	<key>NSHighResolutionCapable</key>
+	<true/>
+
+	<key>NSSupportsAutomaticTermination</key>
+	<false/>
+
+	<key>NSSupportsSuddenTermination</key>
+	<false/>
+
+	<!-- ===== TCC 隐私权限说明（必须为中文，系统弹窗原样展示） ===== -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>WhisperCore 需要访问麦克风，以便把你对着麦克风说的内容实时转写成文字并发送到 Emacs。音频仅在本机处理，不会上传到任何服务器。</string>
+
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>WhisperCore 需要捕获系统音频，以便在会议模式下同时转写会议中其他参与者（例如腾讯会议、Zoom 或浏览器视频）的声音。音频仅在本机处理，不会上传到任何服务器。</string>
+
+	<key>NSHumanReadableCopyright</key>
+	<string>emacs-whispr — 本地实时语音转写 Helper</string>
+</dict>
+</plist>

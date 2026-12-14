@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  WhisperCore.app entitlements（ad-hoc 签名的后台 Helper 用）
+
+  * 麦克风 / 系统音频采集权限说明：TCC 授权由 Info.plist 的
+    NSMicrophoneUsageDescription 与 NSAudioCaptureUsageDescription 承载。
+  * 启用 Hardened Runtime 时，com.apple.security.device.audio-input 是
+    实际访问音频输入所必需的 entitlement。
+  * 本项目把 sherpa-onnx / onnxruntime 等第三方动态库以 ad-hoc 方式
+    一并签名并放进 Contents/Frameworks/，因此需要关闭库校验
+    （disable-library-validation），否则 dyld 会拒绝加载不同 Team ID 的库。
+  * 不使用 App Sandbox：Helper 需要在固定路径读写 ~/.whispr/ 下的
+    socket、模型、录音文件，沙盒会带来不必要的路径限制。
+  * allow-dyld-environment-variables 保持 false：.app 内部的依赖已全部
+    改成 @rpath / @loader_path 相对查找，不需要（也不应该）允许外部
+    DYLD_INSERT_LIBRARIES 之类的注入。
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+
+	<key>com.apple.security.device.microphone</key>
+	<true/>
+
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
+
+	<key>com.apple.security.cs.allow-dyld-environment-variables</key>
+	<false/>
+
+	<key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+	<false/>
+
+	<key>com.apple.security.app-sandbox</key>
+	<false/>
+</dict>
+</plist>

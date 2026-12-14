@@ -1,0 +1,91 @@
+/*
+ * whispr_types.c -- whispr_types.h 中声明的小工具实现
+ *
+ * 保持纯 C，不依赖任何第三方库，方便单测与 ObjC 平台层共用。
+ */
+#include <stdio.h>
+#include <string.h>
+
+#include "whispr_types.h"
+
+const char *whispr_perm_status_str(whispr_perm_status_t s)
+{
+    switch (s) {
+    case WHISPR_PERM_UNKNOWN:        return "unknown";
+    case WHISPR_PERM_NOT_DETERMINED: return "not_determined";
+    case WHISPR_PERM_AUTHORIZED:     return "authorized";
+    case WHISPR_PERM_DENIED:         return "denied";
+    case WHISPR_PERM_RESTRICTED:     return "restricted";
+    }
+    return "unknown";
+}
+
+const char *whispr_error_str(whispr_error_t e)
+{
+    switch (e) {
+    case WHISPR_OK:                 return "ok";
+    case WHISPR_ERR_INVALID_ARG:    return "invalid_argument";
+    case WHISPR_ERR_NOT_FOUND:      return "not_found";
+    case WHISPR_ERR_PERM_MIC:       return "permission_microphone";
+    case WHISPR_ERR_PERM_SYSTEM:    return "permission_system_audio";
+    case WHISPR_ERR_AUDIO_DEVICE:   return "audio_device";
+    case WHISPR_ERR_AUDIO_OPEN:     return "audio_open";
+    case WHISPR_ERR_MODEL_LOAD:     return "model_load";
+    case WHISPR_ERR_ENGINE:         return "engine";
+    case WHISPR_ERR_IPC:            return "ipc";
+    case WHISPR_ERR_PROTOCOL:       return "protocol";
+    case WHISPR_ERR_BUSY:           return "busy";
+    case WHISPR_ERR_OOM:            return "out_of_memory";
+    case WHISPR_ERR_INTERNAL:       return "internal";
+    }
+    return "internal";
+}
+
+static void copy_str(char *dst, size_t cap, const char *src)
+{
+    if (cap == 0) {
+        return;
+    }
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= cap) {
+        n = cap - 1;
+    }
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+void whispr_config_defaults(whispr_config_t *cfg)
+{
+    if (cfg == NULL) {
+        return;
+    }
+    memset(cfg, 0, sizeof(*cfg));
+
+    cfg->engine   = WHISPR_ENGINE_SENSEVOICE;
+    cfg->lang     = WHISPR_LANG_AUTO;
+    cfg->run_mode = WHISPR_RUN_SOCKET;
+
+    copy_str(cfg->socket_path,     sizeof(cfg->socket_path),     WHISPR_DEFAULT_SOCKET);
+    copy_str(cfg->models_dir,      sizeof(cfg->models_dir),      WHISPR_DEFAULT_MODELS_DIR);
+    copy_str(cfg->vad_model_path,  sizeof(cfg->vad_model_path),  "~/.whispr/models/silero_vad.onnx");
+    copy_str(cfg->asr_model_path,  sizeof(cfg->asr_model_path),  "~/.whispr/models/sense-voice/model.int8.onnx");
+    copy_str(cfg->asr_tokens_path, sizeof(cfg->asr_tokens_path), "~/.whispr/models/sense-voice/tokens.txt");
+
+    cfg->mic_uid[0]        = '\0';  /* 空 = 系统默认输入设备 */
+    cfg->system_audio      = false;
+    cfg->system_audio_pid  = 0;
+    cfg->save_audio_path[0] = '\0';
+    cfg->level_hz          = 10;
+    cfg->idle_exit_seconds = 60;
+
+    cfg->vad.vad_threshold     = 0.5f;
+    cfg->vad.vad_min_silence_ms = 500;
+    cfg->vad.vad_min_speech_ms  = 250;
+    cfg->vad.vad_max_speech_ms  = 15000;
+    cfg->vad.window_ms          = 1250;
+    cfg->vad.keep_tail_words    = true;
+}

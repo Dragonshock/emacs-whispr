@@ -1,0 +1,31 @@
+# Build artifacts
+build/
+build-*/
+cmake-build-*/
+CMakeUserPresets.json
+compile_commands.json
+.cache/
+
+# Third-party dependencies (fetched by scripts/fetch-deps.sh, never committed)
+third_party/
+
+# Object / debug symbols
+*.o
+*.obj
+*.a
+*.dylib
+*.dSYM/
+*.dSYM.zip
+
+# macOS
+.DS_Store
+._*
+
+# Emacs
+*.elc
+auto-save-list/
+*~
+
+# Audio scratch files (keep repo light; models live in ~/.whispr)
+*.wav
+*.pcm
