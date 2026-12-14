@@ -1,0 +1,259 @@
+# emacs-whispr
+
+在 macOS（Apple Silicon）的 GNU Emacs 里**实时**把说话变成文字：麦克风 + 电脑系统音频
+双路采集，停顿自动定稿，中英混说，原声可回听，会议自动归档到本地 SQLite 并可用 AI
+生成中文会议纪要。核心是纯 C/C++/ObjC（零 Python），界面与业务逻辑全部在 Emacs Lisp。
+
+```
+M-x whispr-meeting  →  一边开会一边出现 [00:12:34] [我] ……  →  C-c C-g 生成 AI 纪要
+                    →  C-c C-e 导出 org/md/txt/srt  →  重启 Emacs 后 M-x whispr-search 找回
+```
+
+---
+
+## 一、功能一览
+
+| 模块 | 能力 |
+| --- | --- |
+| 实时听写 | `M-x whispr-dictate` 在当前缓冲区光标处开口说话，文字无缝插进正文 |
+| 会议转写 | `M-x whispr-meeting` 独立 org 缓冲区，`[我]` / `[对方]` 区分，双电平条 |
+| 原声回放 | 会议段落上 `RET` / `C-c C-o` 从该句秒数回听原声（ffplay 精准跳转） |
+| 双引擎 | SenseVoice（默认，中英混说）与 whisper.cpp（大模型高精度，Metal GPU） |
+| 离线转写 | `M-x whispr-transcribe-file` 把 WAV/MP3/FLAC 转成带时间戳的文字 |
+| 历史库 | Emacs 31 内置 `sqlite3`，WAL + FTS5，`M-x whispr-history` / `M-x whispr-search` |
+| AI 纪要 | Elisp 原生异步 SSE 流式（Ollama / OpenAI / Anthropic），实时写入缓冲区 |
+| 导出 | org / md / txt / srt 字幕，`M-x whispr-export` |
+
+---
+
+## 二、环境要求
+
+- macOS 14.2+（系统音频内录用 Core Audio Process Tap，不需要 BlackHole）
+- Apple Silicon（arm64）
+- Xcode Command Line Tools（`clang`、`codesign`、`otool`）
+- CMake ≥ 3.20 + Ninja（`brew install cmake ninja`）
+- **GNU Emacs 31.1**，且编译时启用了内置 `sqlite3`
+  （用 `M-x whispr-doctor` 或 `(sqlite-available-p)` 确认；macOS 官方构建默认开启）
+- `curl`（macOS 自带，用于 AI 纪要的流式请求）
+- 可选：`ffmpeg`（提供 `ffplay`，用于从任意秒数精准回听原声；没有时退回 `afplay`）
+
+---
+
+## 三、构建与安装
+
+### 1. 拉取第三方依赖（固定版本 + SHA-256 校验）
+
+```bash
+cd code-root/emacs-whispr
+bash scripts/fetch-deps.sh        # 下载到 third_party/，不装进系统
+```
+
+包含 miniaudio、yyjson、sherpa-onnx C API、whisper.cpp 源码。
+
+### 2. 下载模型
+
+```bash
+bash scripts/fetch-models.sh                 # Silero VAD + SenseVoice-Small INT8
+bash scripts/fetch-models.sh --whisper       # 额外下载 whisper large-v3-turbo（约 834 MB）
+bash scripts/fetch-models.sh --whisper-tiny  # 轻量 whisper（约 75 MB，CI / 试水用）
+```
+
+默认落在 `~/.whispr/models/`，可用 `--models-dir` 或 `WHISPR_MODELS_DIR` 改路径；
+国内网络可先 `export HF_ENDPOINT=https://hf-mirror.com`。
+
+### 3. 编译
+
+```bash
+cmake -B build -G Ninja
+cmake --build build
+```
+
+产物是 `build/whisper-core`。whisper.cpp 以静态库编入并内嵌 Metal 着色器，
+所以最终 `.app` 不依赖构建目录，脱离源码树也能用 GPU。
+
+### 4. 组装并签名 `WhisperCore.app`
+
+```bash
+bash scripts/install-helper.sh
+```
+
+安装到固定路径 `~/Library/Application Support/emacs-whispr/WhisperCore.app`
+（路径必须稳定：macOS 的麦克风授权绑定 bundle id + 签名，换路径等于换身份，
+会重新弹授权框）。脚本会修正 `install_name_tool`、ad-hoc 签名并原子替换。
+
+### 5. 首次授权
+
+第一次真正录音时，macOS 会弹出麦克风授权框，请勾选 **WhisperCore**。
+之后在 `系统设置 > 隐私与安全性 > 麦克风` 里随时检查。系统音频内录同理。
+
+---
+
+## 四、Emacs 配置
+
+```elisp
+;; ~/.emacs.d/init.el
+(add-to-list 'load-path "~/path/to/emacs-whispr/code-root/emacs-whispr/lisp")
+(require 'whispr)
+
+;; 常用自定义项（都有合理默认值，按需调整）
+(setq whispr-engine "sensevoice")      ; 或 "whisper"（更准，更慢）
+(setq whispr-language "auto")          ; "zh" / "en" / "auto"
+(setq whispr-hotwords '("张三" "Kubernetes" "Emacs")) ; 术语表，提升专名识别
+
+;; 会议默认同时录对方（电脑系统音频），并按句写 WAV 供回听
+(setq whispr-meeting-system-audio t)
+(setq whispr-meeting-save-audio t)
+
+;; 历史库与导出目录
+(setq whispr-db-path (expand-file-name "~/.whispr/whispr.db"))
+(setq whispr-export-directory (expand-file-name "~/.whispr/exports"))
+
+;; AI 纪要：默认本机 Ollama（OpenAI 兼容）
+(setq whispr-llm-base-url "http://127.0.0.1:11434/v1")
+(setq whispr-llm-api-format 'openai-chat)
+(setq whispr-llm-model "qwen2.5:7b")
+
+;; 全局快捷键（可选）
+(global-set-key (kbd "C-c d") #'whispr-dictate)
+(global-set-key (kbd "C-c m") #'whispr-meeting)
+(global-set-key (kbd "C-c h") #'whispr-history)
+(global-set-key (kbd "C-c s") #'whispr-search)
+```
+
+换成 OpenAI / Anthropic 只需三行：
+
+```elisp
+;; OpenAI
+(setq whispr-llm-base-url "https://api.openai.com/v1"
+      whispr-llm-api-format 'openai-chat
+      whispr-llm-model "gpt-4o-mini"
+      whispr-llm-api-key "sk-...")        ; 也可以给函数，或 'auth-source
+
+;; Anthropic
+(setq whispr-llm-base-url "https://api.anthropic.com/v1"
+      whispr-llm-api-format 'anthropic-messages
+      whispr-llm-model "claude-sonnet-4-5"
+      whispr-llm-api-key 'auth-source)   ; 用 auth-source 查找，不把 key 写进配置
+```
+
+`whispr-llm-api-key` 支持：`nil`（本地 Ollama 不需要）、明文字符串、返回字符串的函数、
+或符号 `auth-source`。
+
+---
+
+## 五、全部命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `M-x whispr-dictate` | 在当前缓冲区光标处开始/结束听写 |
+| `M-x whispr-meeting` | 新建 `*Whispr: MM-DD HH:MM*` 并开始会议转写 |
+| `M-x whispr-stop` | 结束当前转写；会议会先把缓冲区归档进 SQLite |
+| `M-x whispr-pause-or-resume` | 暂停/继续（暂停前先定稿当前句） |
+| `M-x whispr-toggle-mute` | 热静音/恢复麦克风（对方声音与时钟继续） |
+| `M-x whispr-toggle-system-audio-mute` | 热静音/恢复电脑系统音频 |
+| `M-x whispr-transcribe-file` | 离线转写本地音频文件，逐句带时间戳写入缓冲区 |
+| `M-x whispr-summary-generate` | 流式生成 AI 纪要（会议纪要 / 要点速览 / 口语润色） |
+| `M-x whispr-summary-abort` | 中断正在进行的流式生成（保留已生成部分） |
+| `M-x whispr-export` | 导出当前会议或历史会话为 org / md / txt / srt |
+| `M-x whispr-history` | 列出历史会议 |
+| `M-x whispr-search` | 全库全文检索，`RET` 跳回命中那一句 |
+| `M-x whispr-doctor` | 环境诊断：Emacs 能力、Helper、TCC 权限、设备、AI 配置 |
+
+### 会议缓冲区（`whispr-meeting-mode`）快捷键
+
+| 按键 | 作用 |
+| --- | --- |
+| `C-c C-s` | 停止转写 |
+| `C-c C-p` | 暂停 / 继续 |
+| `C-c C-m` | 麦克风静音 / 恢复 |
+| `C-c C-y` | 电脑系统音频静音 / 恢复 |
+| `C-c C-g` | 生成 AI 会议纪要（交互选类型） |
+| `C-c C-k` | 中断流式生成 |
+| `C-c C-e` | 导出 |
+| `C-c C-h` | 打开历史库 |
+| `RET` / `C-c C-o` | 回放光标所在句的原声（再按一次停止） |
+
+### 历史列表 / 搜索结果
+
+| 按键 | 历史列表 | 搜索结果 |
+| --- | --- | --- |
+| `RET` / `o` | 打开还原成会议缓冲区 | 跳到命中的那一句 |
+| `e` | 导出当前行会话 | — |
+| `d` | 删除当前行会话（需确认） | — |
+| `s` | 全文检索 | — |
+| `g` | 刷新 | 重新检索 |
+| `q` | 关闭 | 关闭 |
+
+打开历史会话后，缓冲区仍是 `whispr-meeting-mode`，每句都保留了时间戳与
+`whispr-audio` 属性——按 `RET` 一样能从那一秒回听原声。
+
+---
+
+## 六、典型工作流
+
+1. `M-x whispr-meeting` 开始会议；`mode-line` 出现 `[REC 🎤▅▃▂▁ 🔊▂▁▁▁]` 电平条。
+2. 说话时先出现灰字（临时结果），停顿后定稿成
+   `- [00:12:34] [我] 我们今天讨论重构方案。`。
+3. `C-c C-s` 停止：当前句收尾，整场会议（元信息 + 全部段落）自动归档进 SQLite。
+4. `C-c C-g` 选「会议纪要」：内容实时流式写进 `* AI 会议纪要`，完成后自动入库。
+5. `C-c C-e` 选格式、选路径完成导出（默认目录 `~/.whispr/exports`）。
+6. 重启 Emacs 后 `M-x whispr-search` 输入关键词，`RET` 回到那一句，`RET` 回听原声。
+
+数据都在你的用户目录：`~/.whispr/`（模型、原声、数据库、导出），不写系统目录。
+
+---
+
+## 七、自测
+
+```bash
+cd code-root/emacs-whispr
+
+# Elisp：NDJSON / 渲染 / 历史库 / SSE / 导出
+emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-ipc.el \
+      -f ert-run-tests-batch-and-exit
+emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-buffer.el \
+      -f ert-run-tests-batch-and-exit
+emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-storage-summary.el \
+      -f ert-run-tests-batch-and-exit
+
+# 字节编译门禁（零警告）
+emacs --batch -L lisp --eval '(setq byte-compile-error-on-warn t)' \
+      -f batch-byte-compile lisp/*.el
+rm -f lisp/*.elc
+
+# C 内核离线单测
+ctest --test-dir build --output-on-failure
+```
+
+---
+
+## 八、目录结构
+
+```
+code-root/emacs-whispr/
+├── CMakeLists.txt
+├── scripts/            fetch-deps.sh / fetch-models.sh / install-helper.sh
+├── core/               纯 C/C++/ObjC 核心（音频、VAD、ASR、IPC、混音）
+├── lisp/
+│   ├── whispr.el           入口与命令
+│   ├── whispr-ipc.el       Helper 拉起与 NDJSON
+│   ├── whispr-buffer.el    实时渲染与电平条
+│   ├── whispr-meeting.el   会议缓冲区、原声回放、多格式导出渲染
+│   ├── whispr-storage.el   SQLite + FTS5 历史库
+│   ├── whispr-summary.el   Async SSE 流式 AI 纪要
+│   └── tests/              ERT 回归
+└── third_party/        脚本拉取的固定版本依赖（不入 git）
+```
+
+---
+
+## 九、常见问题
+
+- **`M-x whispr-doctor` 里 `sqlite3` 显示不可用**：Emacs 编译时没有 `--with-sqlite3`，
+  换成带 sqlite 的构建（macOS 官方 Emacs 29+ 默认带）。
+- **麦克风没电平**：先确认 TCC 已授权给 WhisperCore（不是 Emacs），再查设备 UID
+  （`M-x whispr-doctor` 会列出全部输入设备）。
+- **AI 纪要报连接失败**：`whispr-llm-base-url` 是否可达？本地 Ollama 需先
+  `ollama serve` 并 `ollama pull qwen2.5:7b`。
+- **回听原声提示需要 ffplay**：`brew install ffmpeg`；没有 ffplay 时 `afplay`
+  只能从开头播，且会明确提示。

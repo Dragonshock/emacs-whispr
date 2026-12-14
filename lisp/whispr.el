@@ -11,11 +11,16 @@
 ;;   M-x whispr-toggle-mute      热静音/恢复麦克风（对方声音与主时钟继续）
 ;;   M-x whispr-toggle-system-audio-mute  热静音/恢复电脑系统音频
 ;;   M-x whispr-transcribe-file  离线转写本地 WAV/MP3/FLAC
+;;   M-x whispr-history          列出历史会议（存储层在 `whispr-storage'）
+;;   M-x whispr-search           历史全文检索（SQLite FTS5）
+;;   M-x whispr-summary-generate  流式生成 AI 会议纪要（`whispr-summary'）
+;;   M-x whispr-export           导出 org / md / txt / srt
 ;;   M-x whispr-doctor           实机诊断（Emacs 能力 / Helper / TCC / 设备）
 ;;
 ;; 事件全部来自 `whispr-ipc-events-functions'：level 驱动 mode-line 电平条，
 ;; partial 走灰字 overlay，final 落进正文并带上时间戳属性。本文件只管会话
-;; 状态与命令；缓冲区排版在 `whispr-buffer'，会议模式在 `whispr-meeting'。
+;; 状态与命令；缓冲区排版在 `whispr-buffer'，会议模式在 `whispr-meeting'，
+;; 历史库在 `whispr-storage'，AI 纪要在 `whispr-summary'。
 
 ;;; Code:
 
@@ -23,6 +28,8 @@
 (require 'whispr-ipc)
 (require 'whispr-buffer)
 (require 'whispr-meeting)
+(require 'whispr-storage)
+(require 'whispr-summary)
 
 ;;;; ============================== 用户可调项 ==============================
 
@@ -98,6 +105,11 @@ Process Tap 采集，不需要 BlackHole；失败时会在 minibuffer 提示并�
 (defcustom whispr-dictation-save-audio nil
   "听写模式是否也保存原声。默认不保存：随手记录不该悄悄落盘。"
   :type 'boolean
+  :group 'whispr)
+
+(defcustom whispr-export-directory (expand-file-name "~/.whispr/exports")
+  "`whispr-export' 的默认输出目录（交互导出时用它做默认路径）。"
+  :type 'directory
   :group 'whispr)
 
 (defconst whispr--fatal-error-codes
@@ -272,15 +284,22 @@ MODE 为 `meeting' 且 `whispr-meeting-system-audio' 非 nil 时请求系统
 (defun whispr--end-session (&optional note)
   "收尾当前会话：清掉未定稿的文字、拆掉 overlay 与电平条。
 
-NOTE 非空时在 minibuffer 里说一句。可以重复调用。"
-  (let ((buffer (whispr--session-buffer)))
+会议会话在收尾前会把缓冲区（正文 + AI 纪要）整体归档进 SQLite，
+重启 Emacs 也能全文找回。归档失败不影响退出转写，只在 minibuffer 提示。
+NOTE 非空时在 minibuffer 里额外说一句。可以重复调用。"
+  (let ((buffer (whispr--session-buffer))
+        (mode (whispr--sget :mode)))
     (when buffer
       (whispr-buffer-clear-partial buffer)
-      (whispr-buffer-teardown buffer)))
-  (whispr-buffer-reset-level)
-  (setq whispr--session nil)
-  (when (and note (not (string-empty-p note)))
-    (message "%s" note)))
+      (whispr-buffer-teardown buffer))
+    (when (and (eq mode 'meeting) buffer (buffer-live-p buffer))
+      (condition-case err
+          (whispr-storage-sync-buffer buffer)
+        (error (message "whispr：历史归档失败：%s" (error-message-string err)))))
+    (whispr-buffer-reset-level)
+    (setq whispr--session nil)
+    (when (and note (not (string-empty-p note)))
+      (message "%s" note))))
 
 ;;;; ============================== 启动与命令 ==============================
 
@@ -369,7 +388,8 @@ resume 实现：静音麦克风时对方的声音与主时钟都要继续。"
 `~/.whispr/audio/YYYYMMDD_HHMMSS.wav'。定稿文字按
 `- [HH:MM:SS] [我/对方] 文本' 落进正文区。快捷键：C-c C-p 暂停/继续、
 C-c C-m 麦克风静音、C-c C-y 电脑系统音频静音、C-c C-s 停止、
-RET / C-c C-o 回放该句原声。"
+RET / C-c C-o 回放该句原声、C-c C-g 生成 AI 纪要、C-c C-e 导出、
+C-c C-h 打开历史库。"
   (interactive)
   (when (whispr--session-active-p)
     (user-error "whispr：已有转写在进行中，先 M-x whispr-stop"))
@@ -516,6 +536,91 @@ BUFFER 非 nil 时只往它末尾追加，不改变它的主模式与已有内�
     (message "whispr：%s 转写完成（%d 段）"
              (file-name-nondirectory file) finals)
     buffer))
+
+;;;; ============================== 导出 ==============================
+
+(defun whispr--safe-filename (name)
+  "把会议标题 NAME 变成安全的文件名主体（不含扩展名）。
+
+保留中英文数字，其余字符（斜杠、冒号、空格、标点）压成连字符。"
+  (let* ((clean (replace-regexp-in-string "[^-[:alnum:]_一-龥]+" "-" (or name "")))
+         (trimmed (string-trim clean "[- ]+" "[- ]+")))
+    (if (string-empty-p trimmed)
+        "meeting"
+      (substring trimmed 0 (min 60 (length trimmed))))))
+
+(defun whispr--read-export-format ()
+  "交互选择导出格式，返回符号。"
+  (intern (completing-read "导出格式: "
+                           (mapcar #'symbol-name whispr-meeting-export-formats)
+                           nil t nil nil "org")))
+
+(defun whispr--read-session-id ()
+  "从历史库里选一场会话，返回会话 id。"
+  (let* ((sessions (whispr-storage-list-sessions))
+         (choices (mapcar (lambda (session)
+                            (cons (format "%s（%s，%d 段）"
+                                          (or (plist-get session :title) "未命名")
+                                          (whispr-storage--display-time
+                                           (plist-get session :created-at))
+                                          (or (plist-get session :segment-count) 0))
+                                  (plist-get session :id)))
+                          sessions)))
+    (unless choices
+      (user-error "whispr：历史库里还没有会议（先 M-x whispr-meeting 录一场）"))
+    (cdr (assoc (completing-read "导出哪个会话: " choices nil t) choices))))
+
+(defun whispr--export-session (&optional session)
+  "确定要导出的会话 plist。
+
+优先级：显式传入的 SESSION > 当前会议缓冲区 > 当前缓冲区的历史会话 >
+交互选择历史库中的一场。"
+  (or session
+      (cond
+       ((derived-mode-p 'whispr-meeting-mode)
+        (whispr-meeting-buffer-session))
+       ((and (boundp 'whispr-storage--session-id)
+             whispr-storage--session-id)
+        (whispr-storage-get-session whispr-storage--session-id))
+       (t (whispr-storage-get-session (whispr--read-session-id))))))
+
+(defun whispr--export-read-file (session format)
+  "交互选择导出路径，默认落在 `whispr-export-directory'。"
+  (let* ((dir (expand-file-name whispr-export-directory))
+         (name (format "%s-%s.%s"
+                       (whispr--safe-filename (plist-get session :title))
+                       (format-time-string "%Y%m%d_%H%M%S")
+                       (symbol-name format))))
+    (make-directory dir t)
+    (read-file-name "导出到: " (file-name-as-directory dir) name)))
+
+;; 非交互用法：(whispr-export 'srt "/tmp/meeting.srt")，第一个参数也可以是
+;; "md" 这种字符串，第二个参数是输出路径。
+;;;###autoload
+(defun whispr-export (format &optional output session)
+  "导出会议为 FORMAT（`org' / `md' / `txt' / `srt'），返回写出的文件路径。
+
+FORMAT 为 nil 时交互选择；OUTPUT 为 nil 时交互选择路径（默认目录
+`whispr-export-directory'）。SESSION 是规范会话 plist，nil 时取当前
+会议缓冲区或提示你从历史库里选一场。
+
+会议缓冲区里绑 C-c C-e；历史列表里按 e 导出当前行。"
+  (interactive (list nil nil nil))
+  (let* ((format (or (whispr-meeting-normalize-format format)
+                     (whispr--read-export-format)))
+         (format (or (whispr-meeting-normalize-format format)
+                     (user-error "whispr：不支持的导出格式 %S（可选 org / md / txt / srt）"
+                                 format)))
+         (session (whispr--export-session session))
+         (file (expand-file-name (or output
+                                    (whispr--export-read-file session format))))
+         (text (whispr-meeting-render session format)))
+    (make-directory (file-name-directory file) t)
+    (let ((coding-system-for-write 'utf-8-unix))
+      (with-temp-file file
+        (insert text)))
+    (message "whispr：已导出 %s" file)
+    file))
 
 ;;;; ============================== 全局事件接线 ==============================
 
@@ -750,6 +855,21 @@ PROCS 来自 `list_devices` 的 `audio_processes'（Helper 只下发正在发声
       (when transport
         (insert (whispr-doctor--audio-process-section audio-processes))
         (insert "\n"))
+
+      ;; M4：历史库与 AI 纪要的配置一眼可见
+      (insert "历史库与 AI 纪要\n")
+      (insert (format "  %-18s: %s\n" "数据库" (expand-file-name whispr-db-path)))
+      (insert (format "  %-18s: %s\n" "内置 sqlite3"
+                      (if (whispr-storage-available-p) "可用" "不可用")))
+      (insert (format "  %-18s: %s\n" "LLM 接口" whispr-llm-base-url))
+      (insert (format "  %-18s: %s（%s）\n" "模型"
+                      (or whispr-llm-model
+                          (whispr-summary--default-model whispr-llm-api-format))
+                      whispr-llm-api-format))
+      (insert (format "  %-18s: %s\n" "curl"
+                      (or (executable-find whispr-llm-curl-program)
+                          "缺失（AI 纪要不可用）")))
+      (insert "\n")
 
       ;; 只在真的需要用户动手时才给提示
       (let ((permissions (and transport (plist-get hello :permissions))))

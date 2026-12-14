@@ -26,6 +26,7 @@
 ;;; Code:
 
 (require 'org)
+(require 'cl-lib)
 (require 'subr-x)
 (require 'whispr-buffer)
 
@@ -77,6 +78,18 @@
 (defconst whispr-meeting--transcript-heading "* 转写正文")
 (defconst whispr-meeting--summary-heading "* AI 会议纪要")
 
+(defconst whispr-meeting-summary-labels
+  '((meeting . "会议纪要")
+    (brief . "要点速览")
+    (polish . "口语润色"))
+  "AI 纪要的三种类型到中文小标题的映射。
+
+顺序即导出顺序；`whispr-summary' 生成、`whispr-storage' 还原与导出渲染
+共用这一份定义，避免三处各写一套中文名。")
+
+(defconst whispr-meeting-export-formats '(org md txt srt)
+  "`whispr-export' 支持的导出格式。")
+
 (defvar whispr-meeting-mode-map
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map org-mode-map)
@@ -85,17 +98,26 @@
     (define-key map (kbd "C-c C-m") 'whispr-toggle-mute)
     (define-key map (kbd "C-c C-y") 'whispr-toggle-system-audio-mute)
     (define-key map (kbd "C-c C-o") 'whispr-meeting-play-at-point)
+    (define-key map (kbd "C-c C-g") 'whispr-summary-generate)
+    (define-key map (kbd "C-c C-k") 'whispr-summary-abort)
+    (define-key map (kbd "C-c C-e") 'whispr-export)
+    (define-key map (kbd "C-c C-h") 'whispr-history)
     (define-key map (kbd "RET") 'whispr-meeting-return)
     map)
   "`whispr-meeting-mode' 的按键映射。
 
 C-c C-p 暂停/继续、C-c C-s 停止、C-c C-m 麦克风静音、C-c C-y 电脑系统
-音频静音、RET / C-c C-o 回放光标所在句的原声（再按一次停止）。")
+音频静音、C-c C-g 生成 AI 会议纪要、C-c C-k 中断流式生成、C-c C-e 导出、
+C-c C-h 打开历史库、RET / C-c C-o 回放光标所在句的原声（再按一次停止）。")
 
 (declare-function whispr-pause-or-resume "whispr" ())
 (declare-function whispr-stop "whispr" ())
 (declare-function whispr-toggle-mute "whispr" ())
 (declare-function whispr-toggle-system-audio-mute "whispr" ())
+(declare-function whispr-summary-generate "whispr-summary" (&optional kind))
+(declare-function whispr-summary-abort "whispr-summary" ())
+(declare-function whispr-export "whispr" (&optional format output session))
+(declare-function whispr-history "whispr-storage" ())
 
 ;;;###autoload
 (define-derived-mode whispr-meeting-mode org-mode "Whispr-MTG"
@@ -295,6 +317,329 @@ AUDIO 的优先级：文字上的 `whispr-audio' 属性 > buffer 级
   (if (whispr-meeting-segment-at (line-beginning-position))
       (whispr-meeting-play-at-point)
     (org-return)))
+
+;;;; ------------------------------ 从缓冲区读回结构 ------------------------------
+
+(defun whispr-meeting--header-value (name &optional buffer)
+  "读出 BUFFER 头部的 `#+NAME:' 值；不存在或为空时返回 nil。
+
+只在第一个顶层标题之前查找，避免正文里恰好出现的 `#+TITLE:' 文字
+被当成元信息。"
+  (with-current-buffer (or buffer (current-buffer))
+    (save-excursion
+      (goto-char (point-min))
+      (let ((case-fold-search t)
+            (limit (if (re-search-forward "^\\* " nil t)
+                       (line-beginning-position)
+                     (point-max))))
+        (goto-char (point-min))
+        (when (re-search-forward
+               (concat "^" (regexp-quote (concat "#+" name ":"))
+                       "[ \t]*\\(.*?\\)[ \t]*$")
+               limit t)
+          (let ((value (string-trim (match-string-no-properties 1))))
+            (unless (string-empty-p value) value)))))))
+
+(defun whispr-meeting--section (heading)
+  "返回当前缓冲区里 HEADING 标题下方的正文区间 (BEG . END)；没有该标题返回 nil。
+
+END 停在下一个顶层标题（`* ' 开头）之前；`** ' 子标题不算顶层。"
+  (save-excursion
+    (goto-char (point-min))
+    (when (re-search-forward (concat "^" (regexp-quote heading) "[ \t]*$") nil t)
+      (let ((beg (min (point-max) (1+ (line-end-position)))))
+        (goto-char beg)
+        (cons beg (if (re-search-forward "^\\* " nil t)
+                      (line-beginning-position)
+                    (point-max)))))))
+
+(defconst whispr-meeting--segment-regexp
+  "^- \\[\\([0-9]+\\):\\([0-9]+\\):\\([0-9]+\\)\\]\\(?: \\[\\([^]]+\\)\\]\\)? \\(.*\\)$"
+  "从 `- [HH:MM:SS] [我] 文本' 行里取出时分秒、说话人与正文。")
+
+(defun whispr-meeting--speaker-from-label (label)
+  "把显示标签（我 / 对方）翻回核心的 speaker 值；未知标签原样返回。
+
+导出、入库、还原三者要能来回走，所以不能只存中文标签。"
+  (cond
+   ((or (null label) (string-empty-p label)) nil)
+   ((string= label "我") "me")
+   ((string= label "对方") "system")
+   (t label)))
+
+(defun whispr-meeting--parse-segments (beg end)
+  "解析 [BEG, END) 里的转写行，返回段落 plist 列表。
+
+时间优先用文字上的 `whispr-start' / `whispr-end' 属性（精确到小数秒），
+没有属性时才从 `HH:MM:SS' 标签反推（历史数据 / 手工编辑过的行）。"
+  (let ((segments nil)
+        (seq 0))
+    (save-excursion
+      (goto-char beg)
+      (let ((case-fold-search nil))
+        (while (and (< (point) end) (not (eobp)))
+          (let ((line-beg (point)))
+            (when (looking-at whispr-meeting--segment-regexp)
+              (setq seq (1+ seq))
+              (let* ((h (string-to-number (match-string 1)))
+                     (m (string-to-number (match-string 2)))
+                     (s (string-to-number (match-string 3)))
+                     (label (match-string 4))
+                     (prop-start (get-text-property line-beg 'whispr-start))
+                     (prop-end (get-text-property line-beg 'whispr-end))
+                     (prop-speaker (get-text-property line-beg 'whispr-speaker))
+                     (text (string-trim
+                            (replace-regexp-in-string
+                             "[ \t\n\r]+" " "
+                             (substring-no-properties (match-string 5))))))
+                (unless (string-empty-p text)
+                  (push (list :seq-id seq
+                              :start (if (numberp prop-start)
+                                         (float prop-start)
+                                       (float (+ (* h 3600) (* m 60) s)))
+                              :end (and (numberp prop-end) (float prop-end))
+                              :speaker (or (and (stringp prop-speaker) prop-speaker)
+                                           (whispr-meeting--speaker-from-label label))
+                              :text text)
+                        segments)))))
+          (forward-line 1))))
+    (nreverse segments)))
+
+(defun whispr-meeting--summary-kind (label)
+  "把 `** 会议纪要' 这类小标题翻成类型符号；不认识的标题返回 nil。"
+  (car (rassoc label whispr-meeting-summary-labels)))
+
+(defun whispr-meeting--parse-summaries (beg end)
+  "解析 [BEG, END) 里的 AI 纪要小标题，返回有序的 ((KIND . TEXT) ...)。
+
+没有小标题时整段算 `meeting'（兼容用户手写的纪要）。"
+  (let ((result nil)
+        (kind 'meeting)
+        (lines nil))
+    (cl-flet ((flush ()
+                     (let ((text (string-trim
+                                  (mapconcat #'identity (nreverse lines) "\n"))))
+                       (unless (string-empty-p text)
+                         (setq result (append result (list (cons kind text))))))
+                     (setq lines nil)))
+      (save-excursion
+        (goto-char beg)
+        (while (and (< (point) end) (not (eobp)))
+          (let* ((line (buffer-substring-no-properties (line-beginning-position)
+                                                       (line-end-position)))
+                 (label (when (string-match "^\\*\\*[ \t]+\\(.+\\)[ \t]*$" line)
+                          (string-trim (match-string 1 line))))
+                 (found (and label (whispr-meeting--summary-kind label))))
+            (if found
+                (progn (flush) (setq kind found))
+              (push line lines)))
+          (forward-line 1))
+        (flush)))
+    ;; 按固定顺序（会议纪要 / 要点速览 / 口语润色）排好，导出时不必再排。
+    (delq nil (mapcar (lambda (kind)
+                        (when-let* ((pair (assoc kind result)))
+                          (cons kind (cdr pair))))
+                      (mapcar #'car whispr-meeting-summary-labels)))))
+
+(defun whispr-meeting-buffer-session (&optional buffer)
+  "把 BUFFER（默认当前）解析成 `whispr-storage' 的规范会话 plist。
+
+返回：
+
+  (:title :engine :language :audio-path :created-at :duration
+   :segments ((:seq-id :start :end :speaker :text) ...)
+   :summaries ((KIND . TEXT) ...))
+
+实时会议缓冲区、从 SQLite 还原的缓冲区、离线转写缓冲区都适用。"
+  (with-current-buffer (or buffer (current-buffer))
+    (save-excursion
+      (let* ((title (or (whispr-meeting--header-value "TITLE") (buffer-name)))
+             (engine (whispr-meeting--header-value "ENGINE"))
+             (audio (whispr-meeting--header-value "AUDIO"))
+             (created (whispr-meeting--header-value "DATE"))
+             (body (whispr-meeting--section whispr-meeting--transcript-heading))
+             (summary (whispr-meeting--section whispr-meeting--summary-heading))
+             (segments (if body
+                           (whispr-meeting--parse-segments (car body) (cdr body))
+                         nil))
+             (summaries (if summary
+                            (whispr-meeting--parse-summaries (car summary) (cdr summary))
+                          nil))
+             (last-seg (car (last segments))))
+        (list :title title
+              :engine engine
+              :language (whispr-meeting--header-value "LANGUAGE")
+              :audio-path audio
+              :created-at created
+              :duration (float (or (and last-seg (plist-get last-seg :end))
+                                   (and last-seg (plist-get last-seg :start))
+                                   0.0))
+              :segments segments
+              :summaries summaries)))))
+
+(defun whispr-meeting-session-summaries (session)
+  "取出 SESSION 里非空的纪要，保持 `whispr-meeting-summary-labels' 的顺序。"
+  (delq nil
+        (mapcar (lambda (kind)
+                  (let ((text (cdr (assoc kind (plist-get session :summaries)))))
+                    (when (and (stringp text) (not (string-empty-p (string-trim text))))
+                      (cons kind (string-trim text)))))
+                (mapcar #'car whispr-meeting-summary-labels))))
+
+;;;; ------------------------------ 多格式导出 ------------------------------
+
+(defun whispr-meeting--summary-label (kind)
+  "纪要类型 KIND 的中文小标题。"
+  (or (cdr (assq kind whispr-meeting-summary-labels))
+      (format "%s" kind)))
+
+(defun whispr-meeting-normalize-format (format)
+  "把 FORMAT（符号或字符串）规范成 `whispr-meeting-export-formats' 之一。
+
+不支持的格式返回 nil，由调用方报错 —— 不静默降级成 org。"
+  (let* ((name (cond ((symbolp format) (symbol-name format))
+                     ((stringp format) (string-trim format))
+                     (t "")))
+         (sym (and (not (string-empty-p name)) (intern (downcase name)))))
+    (and (memq sym whispr-meeting-export-formats) sym)))
+
+(defun whispr-meeting-format-timestamp-ms (seconds)
+  "把秒数 SECONDS 格式化成 SRT 时间戳 `HH:MM:SS,mmm'。"
+  (let* ((total (max 0 (round (* 1000.0 (float (or seconds 0))))))
+         (ms (% total 1000))
+         (secs (/ total 1000)))
+    (format "%02d:%02d:%02d,%03d"
+            (/ secs 3600)
+            (/ (% secs 3600) 60)
+            (% secs 60)
+            ms)))
+
+(defun whispr-meeting--segment-text (segment)
+  "段落正文（去掉多余换行，导出成单行）。"
+  (let ((text (or (plist-get segment :text) "")))
+    (string-trim (replace-regexp-in-string "[ \t\n\r]+" " " text))))
+
+(defun whispr-meeting--segment-label (segment)
+  "段落的说话人显示标签（我 / 对方）；没有则 nil。"
+  (whispr-buffer-speaker-label (plist-get segment :speaker)))
+
+(defun whispr-meeting--segment-time (segment)
+  "段落的 `HH:MM:SS' 时间标签。"
+  (whispr-buffer-format-timestamp (plist-get segment :start)))
+
+(defun whispr-meeting--segment-end (segment)
+  "段落结束秒数，保证严格大于开始秒数（SRT 要求）。"
+  (let ((start (float (or (plist-get segment :start) 0)))
+        (end (plist-get segment :end)))
+    (if (and (numberp end) (> end start))
+        (float end)
+      (+ start 2.0))))
+
+(defun whispr-meeting--render-org-segment (segment)
+  "单段转写的 org 行：`- [HH:MM:SS] [我] 文本'。"
+  (let ((label (whispr-meeting--segment-label segment)))
+    (format "- [%s]%s %s\n"
+            (whispr-meeting--segment-time segment)
+            (if label (format " [%s]" label) "")
+            (whispr-meeting--segment-text segment))))
+
+(defun whispr-meeting--render-summaries (session &optional style)
+  "渲染 SESSION 的 AI 纪要；STYLE 为 `org' / `md' / 其他（纯文本）。"
+  (mapconcat (lambda (pair)
+               (let ((label (whispr-meeting--summary-label (car pair)))
+                     (text (cdr pair)))
+                 (pcase style
+                   ('org (format "\n** %s\n\n%s\n" label text))
+                   ('md (format "### %s\n\n%s\n\n" label text))
+                   (_ (format "\n【%s】\n%s\n" label text)))))
+             (whispr-meeting-session-summaries session)
+             ""))
+
+(defun whispr-meeting--render-org (session)
+  "Org 导出：标题 / 元信息 + 转写正文 + AI 纪要，与会议缓冲区同构。"
+  (concat
+   (format "#+TITLE: %s\n" (or (plist-get session :title) ""))
+   (format "#+DATE: %s\n" (or (plist-get session :created-at) ""))
+   (format "#+ENGINE: %s\n" (or (plist-get session :engine) ""))
+   (format "#+AUDIO: %s\n" (or (plist-get session :audio-path) ""))
+   "\n"
+   whispr-meeting--transcript-heading "\n"
+   (mapconcat #'whispr-meeting--render-org-segment
+              (plist-get session :segments) "")
+   whispr-meeting--summary-heading "\n"
+   (whispr-meeting--render-summaries session 'org)))
+
+(defun whispr-meeting--render-md (session)
+  "Markdown 导出。"
+  (let* ((segments (plist-get session :segments))
+         (body (mapconcat (lambda (segment)
+                            (let ((label (whispr-meeting--segment-label segment)))
+                              (format "- **[%s]%s**：%s\n"
+                                      (whispr-meeting--segment-time segment)
+                                      (if label (format " %s" label) "")
+                                      (whispr-meeting--segment-text segment))))
+                          segments ""))
+         (summaries (whispr-meeting--render-summaries session 'md)))
+    (concat
+     (format "# %s\n\n" (or (plist-get session :title) ""))
+     (format "- 日期：%s\n" (or (plist-get session :created-at) ""))
+     (format "- 引擎：%s\n" (or (plist-get session :engine) ""))
+     (format "- 原声：%s\n\n" (or (plist-get session :audio-path) ""))
+     "## 转写正文\n\n"
+     (if (string-empty-p body) "" (concat body "\n"))
+     "## AI 会议纪要\n"
+     (if (string-empty-p summaries) "" (concat "\n" summaries)))))
+
+(defun whispr-meeting--render-txt (session)
+  "纯文本导出。"
+  (let* ((segments (plist-get session :segments))
+         (body (mapconcat (lambda (segment)
+                            (let ((label (whispr-meeting--segment-label segment)))
+                              (format "[%s]%s%s\n"
+                                      (whispr-meeting--segment-time segment)
+                                      (if label (format " %s：" label) " ")
+                                      (whispr-meeting--segment-text segment))))
+                          segments ""))
+         (summaries (whispr-meeting--render-summaries session 'txt)))
+    (concat
+     (format "%s\n" (or (plist-get session :title) ""))
+     (format "%s\n\n" (or (plist-get session :created-at) ""))
+     "== 转写正文 ==\n"
+     body
+     (if (string-empty-p body) "" "\n")
+     "== AI 会议纪要 ==\n"
+     (if (string-empty-p summaries) "" (concat summaries "\n")))))
+
+(defun whispr-meeting--render-srt (session)
+  "SRT 字幕导出：序号 + `HH:MM:SS,mmm --> HH:MM:SS,mmm' + 文本。"
+  (let ((segments (plist-get session :segments))
+        (index 0)
+        (blocks nil))
+    (dolist (segment segments)
+      (setq index (1+ index))
+      (let* ((label (whispr-meeting--segment-label segment))
+             (text (whispr-meeting--segment-text segment))
+             (line (if label (format "%s：%s" label text) text)))
+        (push (format "%d\n%s --> %s\n%s\n\n"
+                      index
+                      (whispr-meeting-format-timestamp-ms (plist-get segment :start))
+                      (whispr-meeting-format-timestamp-ms (whispr-meeting--segment-end segment))
+                      line)
+              blocks)))
+    (mapconcat #'identity (nreverse blocks) "")))
+
+(defun whispr-meeting-render (session format)
+  "把规范会话 SESSION 渲染成 FORMAT（`org' / `md' / `txt' / `srt'）字符串。
+
+输出统一以单个换行结尾；没有内容时返回空串。"
+  (let ((text (pcase (whispr-meeting-normalize-format format)
+                ('org (whispr-meeting--render-org session))
+                ('md (whispr-meeting--render-md session))
+                ('txt (whispr-meeting--render-txt session))
+                ('srt (whispr-meeting--render-srt session))
+                (_ (user-error "whispr：不支持的导出格式 %S（可选 org / md / txt / srt）"
+                               format)))))
+    (if (string-empty-p text) text (concat (string-trim-right text) "\n"))))
 
 (provide 'whispr-meeting)
 ;;; whispr-meeting.el ends here
