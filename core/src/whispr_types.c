@@ -20,6 +20,30 @@ const char *whispr_perm_status_str(whispr_perm_status_t s)
     return "unknown";
 }
 
+const char *whispr_device_kind_str(whispr_device_kind_t k)
+{
+    switch (k) {
+    case WHISPR_DEV_UNKNOWN:     return "unknown";
+    case WHISPR_DEV_INPUT:       return "input";
+    case WHISPR_DEV_OUTPUT:      return "output";
+    case WHISPR_DEV_SYSTEM_TAP:  return "system_tap";
+    }
+    return "unknown";
+}
+
+const char *whispr_transport_str(whispr_transport_t t)
+{
+    switch (t) {
+    case WHISPR_TRANSPORT_UNKNOWN:   return "unknown";
+    case WHISPR_TRANSPORT_BUILT_IN:  return "built-in";
+    case WHISPR_TRANSPORT_USB:       return "usb";
+    case WHISPR_TRANSPORT_BLUETOOTH: return "bluetooth";
+    case WHISPR_TRANSPORT_AGGREGATE: return "aggregate";
+    case WHISPR_TRANSPORT_VIRTUAL:   return "virtual";
+    }
+    return "unknown";
+}
+
 const char *whispr_error_str(whispr_error_t e)
 {
     switch (e) {

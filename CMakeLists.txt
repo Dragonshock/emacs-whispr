@@ -178,6 +178,7 @@ set(WHISPR_SYSTEM_FRAMEWORKS
     "-framework AVFoundation"
     "-framework Foundation"
     "-framework CoreFoundation"
+    "-framework CoreGraphics"        # CGPreflightScreenCaptureAccess（系统音频 TCC 探测）
     "-framework Accelerate"
     "-framework CoreMedia"
     "-framework ScreenCaptureKit")

@@ -97,7 +97,15 @@ typedef struct {
     uint32_t           channels;                 /* 原生通道数 */
     bool               is_default;               /* 是否为系统默认设备 */
     bool               is_alive;                 /* 当前是否仍连接 */
+    /* 是否为虚拟设备（BlackHole / Soundflower / 聚合设备等）。判定只依据
+     * kAudioDevicePropertyTransportType（virtual / aggregate / auto-aggregate），
+     * 不靠设备名或 UID 字符串猜测 —— 虚拟驱动可以起任意名字。 */
+    bool               is_virtual;
 } whispr_device_t;
+
+/* 枚举 -> 协议字符串（IPC 的 JSON 字段与 doctor 输出共用） */
+const char *whispr_device_kind_str(whispr_device_kind_t k);
+const char *whispr_transport_str(whispr_transport_t t);
 
 /* ============================== 词 / 段结构 ============================== */
 
