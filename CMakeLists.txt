@@ -8,6 +8,7 @@
 #     third_party/yyjson/{yyjson.h,yyjson.c}
 #     third_party/sherpa-onnx/include/sherpa-onnx/c-api/c-api.h
 #     third_party/sherpa-onnx/lib/*.dylib
+#     third_party/whisper.cpp/            （源码，可选：没有就退回单引擎）
 #
 #   常用命令：
 #     bash scripts/fetch-deps.sh
@@ -75,6 +76,7 @@ set(WHISPR_SHERPA_DIR      ${WHISPR_THIRD_PARTY}/sherpa-onnx)
 set(WHISPR_SHERPA_INCLUDE  ${WHISPR_SHERPA_DIR}/include)
 set(WHISPR_SHERPA_LIBDIR   ${WHISPR_SHERPA_DIR}/lib)
 set(WHISPR_SHERPA_CAPI     ${WHISPR_SHERPA_LIBDIR}/libsherpa-onnx-c-api.dylib)
+set(WHISPR_WHISPER_DIR     ${WHISPR_THIRD_PARTY}/whisper.cpp)
 
 set(_missing "")
 foreach(_f ${WHISPR_MINIAUDIO_HEADER}
@@ -89,6 +91,16 @@ endforeach()
 file(GLOB _onnxrt ${WHISPR_SHERPA_LIBDIR}/libonnxruntime*.dylib)
 if(NOT _onnxrt)
     list(APPEND _missing ${WHISPR_SHERPA_LIBDIR}/libonnxruntime*.dylib)
+endif()
+
+# --------------------------------------------------------------- whisper.cpp 探测
+# whisper.cpp 是可选依赖（M3）：没拉下来时整个项目退回单引擎（SenseVoice），
+# 而不是构建失败。真正把它编进来在下面的 add_subdirectory 里，
+# 这里只先定好“有 / 没有”，因为源文件列表要据此过滤。
+set(WHISPR_HAS_WHISPER_CPP 0)
+if(EXISTS ${WHISPR_WHISPER_DIR}/CMakeLists.txt
+   AND EXISTS ${WHISPR_WHISPER_DIR}/include/whisper.h)
+    set(WHISPR_HAS_WHISPER_CPP 1)
 endif()
 
 if(_missing)
@@ -132,6 +144,11 @@ file(GLOB WHISPR_CORE_SOURCES CONFIGURE_DEPENDS
 
 set(WHISPR_ENTRY_SOURCE ${WHISPR_ROOT}/core/src/main.c)
 list(REMOVE_ITEM WHISPR_CORE_SOURCES ${WHISPR_ENTRY_SOURCE})
+# engine_whisper.cpp 直接 include whisper.h：没有 third_party/whisper.cpp 时
+# 必须从源文件里拿掉，否则单引擎构建会直接编译失败。
+if(NOT WHISPR_HAS_WHISPER_CPP)
+    list(REMOVE_ITEM WHISPR_CORE_SOURCES ${WHISPR_ROOT}/core/src/engine_whisper.cpp)
+endif()
 
 add_library(whispr_core STATIC
     ${WHISPR_CORE_SOURCES}
@@ -181,7 +198,84 @@ set(WHISPR_SYSTEM_FRAMEWORKS
     "-framework CoreGraphics"        # CGPreflightScreenCaptureAccess（系统音频 TCC 探测）
     "-framework Accelerate"
     "-framework CoreMedia"
-    "-framework ScreenCaptureKit")
+    "-framework ScreenCaptureKit"
+    "-framework Metal"               # whisper.cpp ggml-metal 后端
+    "-framework MetalKit")
+
+# --------------------------------------------------------------- whisper.cpp（M3）
+# 以 add_subdirectory 静态集成，编成 libwhisper.a + libggml*.a 直接进二进制：
+# 交付物只有 WhisperCore.app 自己（不新增 dylib），也没有构建目录残留。
+#
+# 关键点：GGML_METAL_EMBED_LIBRARY=ON 把 Metal 着色器源码以 .incbin 方式嵌进
+# 静态库的 __DATA,__ggml_metallib 段，运行时由 Metal 自行编译 —— 因此
+# WhisperCore.app 脱离构建目录（third_party/ 都不在）依然能用 GPU。
+# 反例是不加这个开关：ggml 会去 CMAKE_RUNTIME_OUTPUT_DIRECTORY 里找
+# *.metallib / kernels/*.h，离开 build/ 就退化成 CPU。
+if(WHISPR_HAS_WHISPER_CPP)
+    message(STATUS "whisper.cpp : ${WHISPR_WHISPER_DIR}（Metal GPU 已启用）")
+
+    # 这些是 whisper.cpp / ggml 的缓存选项，必须在 add_subdirectory 之前设好
+    set(BUILD_SHARED_LIBS        OFF CACHE BOOL "" FORCE)
+    set(WHISPER_BUILD_IS_DEV     OFF CACHE BOOL "" FORCE)   # tag 发布版，版本号不带 -dev
+    set(WHISPER_BUILD_TESTS      OFF CACHE BOOL "" FORCE)
+    set(WHISPER_BUILD_EXAMPLES   OFF CACHE BOOL "" FORCE)
+    set(WHISPER_BUILD_SERVER     OFF CACHE BOOL "" FORCE)
+    set(WHISPER_ALL_WARNINGS     OFF CACHE BOOL "" FORCE)   # 第三方警告噪音不参与我们的门禁
+    set(WHISPER_FATAL_WARNINGS   OFF CACHE BOOL "" FORCE)
+    set(WHISPER_COREML           OFF CACHE BOOL "" FORCE)   # CoreML 需要额外的 .mlmodelc，M3 不用
+    set(GGML_METAL               ON  CACHE BOOL "" FORCE)
+    set(GGML_METAL_EMBED_LIBRARY ON  CACHE BOOL "" FORCE)   # 着色器内嵌，保证 .app 里能跑 GPU
+    set(GGML_METAL_NDEBUG        ON  CACHE BOOL "" FORCE)
+
+    add_subdirectory(${WHISPR_WHISPER_DIR}
+                     ${CMAKE_BINARY_DIR}/third_party/whisper.cpp
+                     EXCLUDE_FROM_ALL)
+
+    # 静态库 + 头文件 + WHISPR_HAS_WHISPER_CPP 宏一起 PUBLIC 出去：
+    # 主程序与 core/tests 下的单测自动拿到同一套 ABI/开关。
+    target_include_directories(whispr_core PUBLIC ${WHISPR_WHISPER_DIR}/include)
+    target_link_libraries(whispr_core PUBLIC whisper)
+
+    # 本项目全局开了 ARC（audio_sys_mac.m 依赖它），但 ggml 的 .m 文件是
+    # 手写 retain/release 的 MRC 代码 —— 必须在第三方目标上关回去。
+    #
+    # 这里列举的是 whisper.cpp v1.9.6 会建出来的全部库目标（含各个 ggml
+    # 后端）；新版本多出目标时漏掉只会退化成“多几条警告”，不影响功能。
+    set(_whispr_whisper_targets
+        whisper parakeet
+        ggml ggml-base ggml-cpu ggml-metal ggml-blas)
+    foreach(_t ${_whispr_whisper_targets})
+        if(TARGET ${_t})
+            target_compile_options(${_t} PRIVATE
+                $<$<COMPILE_LANGUAGE:OBJC>:-fno-objc-arc>)
+        endif()
+    endforeach()
+
+    # ASan/UBSan 只覆盖本项目代码：ggml 的量化/矩阵代码大量依赖显式对齐与
+    # 位运算，全局插桩既不会带来实际收益，也会把第三方代码里已知的
+    # UB 当成我们的构建失败。链接期仍然有 ASan 运行时（跨库 malloc 照样能抓）。
+    if(WHISPR_ENABLE_ASAN)
+        foreach(_t ${_whispr_whisper_targets})
+            if(TARGET ${_t})
+                target_compile_options(${_t} PRIVATE
+                    -fno-sanitize=address,undefined)
+            endif()
+        endforeach()
+    endif()
+    if(WHISPR_WERROR)
+        foreach(_t ${_whispr_whisper_targets})
+            if(TARGET ${_t})
+                target_compile_options(${_t} PRIVATE -Wno-error)
+            endif()
+        endforeach()
+    endif()
+else()
+    message(STATUS "whisper.cpp : 未找到（Whisper 引擎不可用，仅 SenseVoice）")
+endif()
+
+# 无论有没有 whisper.cpp，下游都能用同一个宏判断引擎是否编进来了
+target_compile_definitions(whispr_core PUBLIC
+    WHISPR_HAS_WHISPER_CPP=${WHISPR_HAS_WHISPER_CPP})
 
 target_link_libraries(whisper-core PRIVATE
     whispr_core
@@ -236,4 +330,9 @@ message(STATUS "  ASan/UBSan   : ${WHISPR_ENABLE_ASAN}")
 message(STATUS "  入口源文件   : ${WHISPR_ENTRY_SOURCE}")
 message(STATUS "  核心库源文件 : ${WHISPR_CORE_SOURCES}")
 message(STATUS "  sherpa-onnx  : ${WHISPR_SHERPA_CAPI}")
+if(WHISPR_HAS_WHISPER_CPP)
+    message(STATUS "  whisper.cpp  : ${WHISPR_WHISPER_DIR}（WHISPR_HAS_WHISPER_CPP=1, Metal=ON, embed=ON）")
+else()
+    message(STATUS "  whisper.cpp  : 不可用（WHISPR_HAS_WHISPER_CPP=0）")
+endif()
 message(STATUS "")

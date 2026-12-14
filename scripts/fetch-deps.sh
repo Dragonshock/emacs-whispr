@@ -9,10 +9,14 @@
 #   miniaudio      0.11.26  单头文件（音频采集 + 状态化重采样）
 #   yyjson         0.13.0   单头 + 单源（NDJSON 协议编解码）
 #   sherpa-onnx    v1.13.8  macOS arm64 shared no-tts 预编译动态库
+#   whisper.cpp    v1.9.6   源码（M3 的第二个 ASR 引擎，静态编入，Metal GPU）
 #
 # 说明：sherpa-onnx 官方 osx-arm64 shared 发布包只包含 lib/*.dylib，
 # 不包含头文件；因此 C API 头（sherpa-onnx/c-api/c-api.h）按同一 v1.13.8
 # tag 从源码仓库拉取并校验 SHA-256，放在 third_party/sherpa-onnx/include/ 下。
+#
+# whisper.cpp 是纯源码依赖：CMake 以 add_subdirectory 静态集成（见 CMakeLists.txt），
+# 所以这里只需要把 tag tarball 解到 third_party/whisper.cpp/，不做任何系统安装。
 
 set -euo pipefail
 
@@ -53,6 +57,13 @@ SHERPA_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/v${SHERPA_VE
 SHERPA_SHA="f3e0cbd86cc3f38dad30c97921b40e9a8bcc6f2c943777eb76ad77176993e417"
 SHERPA_CAPI_H_URL="https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v${SHERPA_VERSION}/sherpa-onnx/c-api/c-api.h"
 SHERPA_CAPI_H_SHA="2a1b95084be8fd1deb3228fcad2fd3f7f0258b64582f7402281ec174c7b7f4ce"
+
+WHISPER_VERSION="1.9.6"
+WHISPER_ASSET="whisper.cpp-v${WHISPER_VERSION}.tar.gz"
+WHISPER_URL="https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v${WHISPER_VERSION}.tar.gz"
+WHISPER_SHA="7ab15dc88022d2425ad94dcffd8abbf1b6d7018089b4e48d6b40780738e0b445"
+# 解压后的顶层目录名（GitHub 的 archive tarball 用 <repo>-<tag-without-v>）
+WHISPER_TOPDIR="whisper.cpp-${WHISPER_VERSION}"
 
 # ---------------------------------------------------------------- 工具函数
 C_RESET=$'\033[0m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'; C_BLUE=$'\033[34m'; C_RED=$'\033[31m'
@@ -158,6 +169,71 @@ fetch_sherpa() {
            "${SHERPA_CAPI_H_SHA}" "sherpa-onnx ${SHERPA_VERSION} (c-api.h)"
 }
 
+# ---------------------------------------------------------------- whisper.cpp
+# 幂等判定不只看目录存在：解到一半的残留也必须能自愈。判据是
+#   1) CMakeLists.txt 与 include/whisper.h 都在；
+#   2) 版本标记文件与本次期望的 tag 一致。
+# 版本标记由本脚本在解压成功后写入，手工 `git clone` 过来的目录也能靠
+# CMakeLists.txt 里的版本号识别（见 whisper_version_of）。
+whisper_version_of() {
+  local f="${TP_DIR}/whisper.cpp/CMakeLists.txt"
+  [[ -f "${f}" ]] || return 1
+  local major minor patch
+  major="$(sed -n 's/^set(WHISPER_VERSION_MAJOR \([0-9]*\)).*/\1/p' "${f}" | head -1)"
+  minor="$(sed -n 's/^set(WHISPER_VERSION_MINOR \([0-9]*\)).*/\1/p' "${f}" | head -1)"
+  patch="$(sed -n 's/^set(WHISPER_VERSION_PATCH \([0-9]*\)).*/\1/p' "${f}" | head -1)"
+  [[ -n "${major}" && -n "${minor}" && -n "${patch}" ]] || return 1
+  printf '%s.%s.%s\n' "${major}" "${minor}" "${patch}"
+}
+
+whisper_complete() {
+  local d="${TP_DIR}/whisper.cpp"
+  [[ -f "${d}/CMakeLists.txt" && -f "${d}/include/whisper.h" ]] || return 1
+  [[ -f "${d}/src/whisper.cpp" ]] || return 1
+  [[ -f "${d}/ggml/include/ggml.h" ]] || return 1
+  local have
+  have="$(whisper_version_of)" || return 1
+  [[ "${have}" == "${WHISPER_VERSION}" ]] || return 1
+  return 0
+}
+
+fetch_whisper_cpp() {
+  local dest="${TP_DIR}/whisper.cpp"
+
+  if whisper_complete && [[ "${FORCE}" -eq 0 ]]; then
+    skip "whisper.cpp v${WHISPER_VERSION} (third_party/whisper.cpp 已就绪)"
+    return 0
+  fi
+
+  mkdir -p "${CACHE_DIR}"
+  local tarball="${CACHE_DIR}/${WHISPER_ASSET}"
+  download "${WHISPER_URL}" "${tarball}" "${WHISPER_SHA}" "whisper.cpp v${WHISPER_VERSION} 源码包"
+
+  log "解压 ${WHISPER_ASSET} -> third_party/whisper.cpp/"
+  local stage
+  stage="$(mktemp -d "${TMPDIR:-/tmp}/whispr-whisper.XXXXXX")"
+  trap 'rm -rf "${stage}"' RETURN
+  tar -xzf "${tarball}" -C "${stage}"
+
+  local src_dir=""
+  if [[ -d "${stage}/${WHISPER_TOPDIR}" ]]; then
+    src_dir="${stage}/${WHISPER_TOPDIR}"
+  else
+    # 上游改了 tag 命名规则时的兜底：取唯一的顶层目录
+    src_dir="$(find "${stage}" -mindepth 1 -maxdepth 1 -type d | head -1)"
+  fi
+  [[ -n "${src_dir}" && -f "${src_dir}/CMakeLists.txt" ]] \
+    || die "解压后未找到 whisper.cpp 源码目录（顶层: $(ls -1 "${stage}")）"
+
+  # 先删后拷：避免旧版本残留文件参与构建（add_subdirectory 会全量接管该目录）
+  rm -rf "${dest}"
+  mv "${src_dir}" "${dest}"
+  printf 'v%s\n' "${WHISPER_VERSION}" > "${dest}/.whispr-version"
+  rm -rf "${stage}"
+  trap - RETURN
+  ok "whisper.cpp v${WHISPER_VERSION}（$(du -sh "${dest}" | awk '{print $1}')）"
+}
+
 # ---------------------------------------------------------------- 校验汇总
 verify_all() {
   local fail=0
@@ -172,6 +248,12 @@ verify_all() {
   compgen -G "${TP_DIR}/sherpa-onnx/lib/libonnxruntime*.dylib" >/dev/null \
     && ok "sherpa-onnx/lib/libonnxruntime*.dylib" \
     || { printf '%s  MISSING %s %s\n' "${C_RED}" "${C_RESET}" "libonnxruntime*.dylib"; fail=1; }
+  if whisper_complete; then
+    ok "whisper.cpp/include/whisper.h (v$(whisper_version_of))"
+  else
+    # 缺失不致命：CMakeLists.txt 会在没有 whisper.cpp 时跳过 Whisper 引擎（WHISPR_HAS_WHISPER_CPP=0）
+    printf '%s  warn %s %s\n' "${C_YELLOW}" "${C_RESET}" "whisper.cpp 不完整（Whisper 引擎将不可用）"
+  fi
 
   [[ "${fail}" -eq 0 ]] || die "依赖不完整，见上方 MISSING 标记"
 }
@@ -183,6 +265,7 @@ main() {
   fetch_miniaudio
   fetch_yyjson
   fetch_sherpa
+  fetch_whisper_cpp
   verify_all
   log "全部依赖就绪 ${C_GREEN}✓${C_RESET}"
   log "下一步: cmake -B build -G Ninja && cmake --build build"

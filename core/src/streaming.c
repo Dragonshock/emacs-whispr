@@ -35,6 +35,11 @@ struct whispr_stream {
     whispr_asr_engine_t *asr;
     whispr_vad_iface_t   vad;
 
+    bool     sliding_window;      /* 引擎是“整窗解码”型（whisper） */
+    size_t   window_step_samples;/* 滑窗步长（1.25 s） */
+    uint64_t last_decode_cum;     /* 上次整窗解码时的 cum */
+    whispr_la_t *la;            /* Local Agreement 状态（仅滑动窗模式） */
+
     int    sample_rate;
     size_t pre_roll_samples;
     size_t min_speech_samples;
@@ -105,6 +110,24 @@ whispr_stream_t *whispr_stream_create(whispr_asr_engine_t *asr,
     s->vad         = *vad;
     s->sample_rate = WHISPR_SAMPLE_RATE;
 
+    /* 引擎自己声明流式策略：whisper = 滑窗 + Local Agreement，sensevoice = VAD 切句 */
+    s->sliding_window     = (asr->sliding_window);
+    s->last_decode_cum    = 0;
+    s->window_step_samples = ms_to_samples(1250, s->sample_rate);
+
+    if (s->sliding_window) {
+        whispr_la_config_t lcfg;
+        memset(&lcfg, 0, sizeof(lcfg));
+        lcfg.holdback_ms        = 400;   /* 距窗口尾部 0.4 s 内不提交 */
+        lcfg.cjk_holdback_units = 2;     /* 中文再退回 2 个单元防腰斩 */
+        s->la = whispr_la_create(&lcfg);
+        if (s->la == NULL) {
+            pthread_mutex_destroy(&s->lock);
+            free(s);
+            return NULL;
+        }
+    }
+
     if (pthread_mutex_init(&s->lock, NULL) != 0) {
         free(s);
         return NULL;
@@ -114,6 +137,18 @@ whispr_stream_t *whispr_stream_create(whispr_asr_engine_t *asr,
     int min_silence_ms = cfg->vad_min_silence_ms > 0 ? cfg->vad_min_silence_ms : 500;
     int min_speech_ms  = cfg->vad_min_speech_ms  > 0 ? cfg->vad_min_speech_ms  : 250;
     int max_speech_ms  = cfg->vad_max_speech_ms  > 0 ? cfg->vad_max_speech_ms  : 15000;
+
+    /*
+     * whisper 的单次整窗解码成本随窗口长度线性增长（large-v3-turbo-q8_0 在
+     * M2 Pro 上约 0.1~0.2 倍实时），而滑窗是每 1.25 s 解一次。若窗口一直增长
+     * 到 15 s，单次解码就会追不上音频到达速度，partial 反而卡顿。这里把
+     * 滑窗引擎的强制断句上限收到 8 s：既让单次解码稳定低于 1.25 s，
+     * 又只影响“一句不停说 8 s 以上”的极端情况（断句不影响音频完整性，
+     * final 送的是整段样点）。
+     */
+    if (s->sliding_window && max_speech_ms > WHISPR_STREAM_WHISPER_MAX_SPEECH_MS) {
+        max_speech_ms = WHISPR_STREAM_WHISPER_MAX_SPEECH_MS;
+    }
 
     s->pre_roll_samples        = ms_to_samples(WHISPR_STREAM_PRE_ROLL_MS, s->sample_rate);
     s->min_speech_samples      = ms_to_samples(min_speech_ms, s->sample_rate);
@@ -148,6 +183,7 @@ void whispr_stream_destroy(whispr_stream_t *s)
     if (s == NULL) {
         return;
     }
+    whispr_la_destroy(&s->la);
     free(s->utt);
     if (s->lock_inited) {
         pthread_mutex_destroy(&s->lock);
@@ -179,6 +215,25 @@ void whispr_stream_set_tuning(whispr_stream_t *s, const whispr_stream_tuning_t *
     if (tuning->pre_roll_ms > 0) {
         s->pre_roll_samples = ms_to_samples(tuning->pre_roll_ms, s->sample_rate);
     }
+    if (tuning->window_step_ms > 0) {
+        s->window_step_samples = ms_to_samples(tuning->window_step_ms, s->sample_rate);
+    }
+    if (s->la != NULL) {
+        /* 单测/调参用：重建一份 Local Agreement 配置（此前已提交的前缀丢掉） */
+        whispr_la_config_t lcfg;
+        memset(&lcfg, 0, sizeof(lcfg));
+        lcfg.holdback_ms = tuning->la_holdback_ms > 0 ? tuning->la_holdback_ms : 400;
+        lcfg.cjk_holdback_units = tuning->la_cjk_holdback_units >= 0
+                                      ? tuning->la_cjk_holdback_units
+                                      : 2;
+        whispr_la_destroy(&s->la);
+        s->la = whispr_la_create(&lcfg);
+    }
+}
+
+bool whispr_stream_uses_sliding_window(const whispr_stream_t *s)
+{
+    return s != NULL && s->sliding_window;
 }
 
 size_t whispr_stream_pending_samples(const whispr_stream_t *s)
@@ -239,15 +294,60 @@ static void stream_reset_utterance(whispr_stream_t *s)
     s->utt_start        = s->cum;
     s->last_partial_cum = 0;
     s->have_partial     = false;
+    s->last_decode_cum  = 0;
+    whispr_la_reset(s->la);
 }
 
 /* ============================== 事件 ============================== */
+
+/*
+ * 发一条事件。时间戳只用累计样点推导，静音垫不会污染 start/end。
+ */
+static void stream_emit(whispr_stream_t *s, whispr_stream_kind_t kind,
+                        const char *text, size_t len,
+                        uint64_t start_abs, uint64_t end_abs)
+{
+    if (text == NULL || len == 0) {
+        return;
+    }
+    int64_t start_ms = (int64_t)((start_abs * 1000ull) / (uint64_t)s->sample_rate);
+    int64_t end_ms   = (int64_t)((end_abs * 1000ull) / (uint64_t)s->sample_rate);
+    if (end_ms < start_ms) {
+        end_ms = start_ms;
+    }
+
+    STREAM_DEBUG("%s start=%llu -> [%lld ms, %lld ms] len=%zu text=%s",
+                 kind == WHISPR_STREAM_FINAL ? "FINAL" : "partial",
+                 (unsigned long long)start_abs,
+                 (long long)start_ms, (long long)end_ms, len, text);
+
+    whispr_stream_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind     = kind;
+    ev.seq      = ++s->seq;
+    ev.id       = s->next_id;
+    ev.start_ms = start_ms;
+    ev.end_ms   = end_ms;
+    ev.text     = text;
+    ev.text_len = len;
+
+    if (kind == WHISPR_STREAM_FINAL) {
+        s->last_end_ms = end_ms;
+        s->next_id++;
+    }
+    if (s->on_event != NULL) {
+        s->on_event(s->cb_ctx, &ev);
+    }
+}
 
 /*
  * 跑一次 ASR。
  *   voiced_samples 真正属于这句话的样点数（决定 end_ms）
  *   audio_samples  实际送进模型的样点数（= 静音垫 + voiced + 句尾余量）
  * 时间戳只用 voiced_samples 推导，静音垫不会污染 start/end。
+ *
+ * 引擎返回的文本一定会再过一遍 whispr_suppress_hallucinations：
+ * 静音片尾幻觉、异常复读、重复标点都在这里被清掉；清完为空就当没说话。
  */
 static whispr_error_t stream_run_asr(whispr_stream_t *s,
                                      size_t voiced_samples, size_t audio_samples,
@@ -259,47 +359,105 @@ static whispr_error_t stream_run_asr(whispr_stream_t *s,
     whispr_error_t rc = s->asr->transcribe(s->asr, s->utt, audio_samples,
                                            s->sample_rate, &res);
 
-    int64_t start_ms = (int64_t)((start_abs * 1000ull) / (uint64_t)s->sample_rate);
-    int64_t end_ms   = (int64_t)(((start_abs + voiced_samples) * 1000ull)
-                                 / (uint64_t)s->sample_rate);
-
-    STREAM_DEBUG("%s start=%llu voiced=%zu audio=%zu -> [%lld ms, %lld ms] rc=%d text=%s",
+    STREAM_DEBUG("%s start=%llu voiced=%zu audio=%zu rc=%d raw=%s",
                  kind == WHISPR_STREAM_FINAL ? "FINAL" : "partial",
                  (unsigned long long)start_abs, voiced_samples, audio_samples,
-                 (long long)start_ms, (long long)end_ms, (int)rc,
-                 res.text != NULL ? res.text : "(null)");
+                 (int)rc, res.text != NULL ? res.text : "(null)");
 
+    bool emitted = false;
     if (rc == WHISPR_OK && res.text != NULL && res.len > 0) {
-        whispr_stream_event_t ev;
-        memset(&ev, 0, sizeof(ev));
-        ev.kind     = kind;
-        ev.seq      = ++s->seq;
-        ev.id       = s->next_id;
-        ev.start_ms = start_ms;
-        ev.end_ms   = end_ms;
-        ev.text     = res.text;
-        ev.text_len = res.len;
+        char clean[WHISPR_ASR_TEXT_MAX];
+        size_t cl = whispr_suppress_hallucinations(res.text, clean, sizeof(clean));
+        if (cl > 0) {
+            stream_emit(s, kind, clean, cl, start_abs, start_abs + voiced_samples);
+            emitted = true;
+        }
+    }
 
-        if (kind == WHISPR_STREAM_FINAL) {
-            s->last_end_ms = end_ms;
-            s->next_id++;
-        }
-        if (s->on_event != NULL) {
-            s->on_event(s->cb_ctx, &ev);
-        }
-        rc = WHISPR_OK;
-    } else if (kind == WHISPR_STREAM_FINAL) {
-        /* 这一句没识别出内容（纯噪声/呼吸声）：id 依然要推进 */
+    if (kind == WHISPR_STREAM_FINAL && !emitted) {
+        /* 这一句没识别出内容（纯噪声/幻觉被清空）：id 依然要推进 */
         s->next_id++;
-    } else if (rc != WHISPR_OK) {
-        /* partial 失败不打断采集，只丢这一次预览 */
-        rc = WHISPR_OK;
     }
 
     if (s->asr->free_result != NULL) {
         s->asr->free_result(s->asr, &res);
     }
-    return rc;
+    return rc == WHISPR_OK ? WHISPR_OK : (kind == WHISPR_STREAM_FINAL ? rc : WHISPR_OK);
+}
+
+/*
+ * whisper 滑窗路径（M3）：对“当前句到目前为止”整窗解码一次，
+ * 交给 Local Agreement 冻结稳定前缀，然后把 [稳定前缀][未稳定尾部]
+ * 作为 partial 推给上层。
+ *
+ * 引擎给了段级时间戳（res.seg_start_ms / seg_end_ms，相对送入音频的起点）时，
+ * 用它把“窗口里的语音跨度”告诉 Local Agreement，让“距窗口尾部 0.4 s”这条
+ * 时间阀基于真实语音边界而不是整窗长度；没有时间戳时退回线性外推。
+ */
+static whispr_error_t stream_run_window_decode(whispr_stream_t *s)
+{
+    size_t audio_samples = s->head_pad_samples + s->utt_len;
+    s->last_decode_cum   = s->cum;
+    s->have_partial      = true;
+
+    whispr_asr_result_t res;
+    whispr_asr_result_init(&res);
+    whispr_error_t rc = s->asr->transcribe(s->asr, s->utt, audio_samples,
+                                           s->sample_rate, &res);
+    if (rc != WHISPR_OK || res.text == NULL || res.len == 0) {
+        /* partial 失败不打断采集，只丢这一次预览 */
+        if (s->asr->free_result != NULL) {
+            s->asr->free_result(s->asr, &res);
+        }
+        return WHISPR_OK;
+    }
+
+    char cleaned[WHISPR_ASR_TEXT_MAX];
+    size_t cl = whispr_asr_clean_text(res.text, cleaned, sizeof(cleaned));
+
+    int64_t audio_end_ms = (int64_t)((audio_samples * 1000ull)
+                                     / (uint64_t)s->sample_rate);
+    int64_t window_end_ms = audio_end_ms;
+    int64_t span_ms = 0;
+    if (res.seg_end_ms >= 0 && res.seg_start_ms >= 0 && res.seg_end_ms > res.seg_start_ms) {
+        window_end_ms = res.seg_end_ms + s->head_pad_samples * 1000 / s->sample_rate;
+        span_ms       = res.seg_end_ms - res.seg_start_ms;
+    }
+
+    STREAM_DEBUG("window decode: audio=%zu end=%lldms seg=[%lld,%lld] words=%zu text=%s",
+                 audio_samples, (long long)window_end_ms,
+                 (long long)res.seg_start_ms, (long long)res.seg_end_ms,
+                 res.word_count, cleaned);
+
+    if (cl > 0 && s->la != NULL) {
+        whispr_la_decode_t dec;
+        memset(&dec, 0, sizeof(dec));
+        dec.text          = cleaned;
+        dec.window_end_ms = window_end_ms;
+        dec.span_ms       = span_ms;
+
+        whispr_la_result_t la_out;
+        if (whispr_la_feed(s->la, &dec, &la_out) == WHISPR_OK) {
+            char composed[WHISPR_ASR_TEXT_MAX];
+            size_t cn = whispr_la_compose(s->la, composed, sizeof(composed));
+            if (cn > 0) {
+                char final_text[WHISPR_ASR_TEXT_MAX];
+                size_t fn = whispr_suppress_hallucinations(composed, final_text,
+                                                           sizeof(final_text));
+                if (fn > 0) {
+                    uint64_t end_abs = s->last_voice_cum > s->utt_start
+                                           ? s->last_voice_cum : s->cum;
+                    stream_emit(s, WHISPR_STREAM_PARTIAL, final_text, fn,
+                                s->utt_start, end_abs);
+                }
+            }
+        }
+    }
+
+    if (s->asr->free_result != NULL) {
+        s->asr->free_result(s->asr, &res);
+    }
+    return WHISPR_OK;
 }
 
 /*
@@ -350,6 +508,21 @@ static whispr_error_t stream_maybe_emit(whispr_stream_t *s)
     }
     if (s->max_speech_samples > 0 && (s->cum - s->utt_start) >= s->max_speech_samples) {
         return stream_finalize(s, s->cum);
+    }
+
+    /* ---- 滑窗引擎（whisper）：1.25 s 步长整窗解码 + Local Agreement ---- */
+    if (s->sliding_window) {
+        bool due;
+        if (!s->have_partial) {
+            /* 第一轮至少等满一个步长：whisper 对 <1 s 的窗口只能瞎猜 */
+            due = s->utt_len >= s->window_step_samples;
+        } else {
+            due = (s->cum - s->last_decode_cum) >= s->window_step_samples;
+        }
+        if (!due) {
+            return WHISPR_OK;
+        }
+        return stream_run_window_decode(s);
     }
 
     if ((s->cum - s->utt_start) >= s->min_partial_samples) {
@@ -464,4 +637,888 @@ void whispr_stream_reset(whispr_stream_t *s)
         s->vad.clear(s->vad.ctx);
     }
     pthread_mutex_unlock(&s->lock);
+}
+
+/* ======================================================================== */
+/* Local Agreement（M3，whisper 滑窗稳定确认）                                */
+/* ======================================================================== */
+
+/* 单元描述。text 最长 WHISPR_ASR_TEXT_MAX(4096) 字节，uint16 偏移够用。 */
+typedef struct {
+    uint16_t off;           /* 相对本轮文本开头的字节偏移 */
+    uint16_t len;
+    uint8_t  is_latin;      /* 1 = 拉丁词，0 = 非拉丁字符（中文/日文/全角标点） */
+    uint8_t  is_ideo;       /* 1 = CJK 表意文字（中文防腰斩只看它） */
+    uint8_t  space_before;  /* 该单元前面原本有空白（拼回文本时要补空格） */
+} la_unit_t;
+
+/* 一轮解码最多多少个单元。4096 字节文本最坏情况按 3 字节一个汉字算约 1365，
+ * 拉丁词更少；1600 是安全上限。 */
+#define LA_MAX_UNITS 1600
+
+struct whispr_la {
+    int64_t holdback_ms;         /* 距窗口尾部不足该值不提交 */
+    int     cjk_holdback_units;  /* 中文尾部退回单元数 */
+    int     last;                /* 最近一轮解码所在的缓冲区下标；-1 = 还没有 */
+    int     scratch;             /* 本轮写入的缓冲区下标 */
+
+    la_unit_t *units[2];
+    char      *text[2];
+    size_t     count[2];
+    size_t     cap[2];
+
+    char    stable[WHISPR_ASR_TEXT_MAX];   /* 已提交的稳定前缀（只增不减） */
+    size_t  stable_len;
+    size_t  committed_units;               /* 稳定前缀覆盖了本轮前多少个单元 */
+    int64_t stable_end_ms;
+};
+
+static bool la_is_space(unsigned char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static bool la_is_ascii_punct(unsigned char c)
+{
+    if (c >= 0x80) {
+        return false;
+    }
+    if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+        return false;
+    }
+    return c != '_';
+}
+
+static size_t la_utf8_len(const char *s)
+{
+    unsigned char c = (unsigned char)s[0];
+    if (c < 0x80) {
+        return 1;
+    }
+    if ((c & 0xE0) == 0xC0) {
+        return 2;
+    }
+    if ((c & 0xF0) == 0xE0) {
+        return 3;
+    }
+    if ((c & 0xF8) == 0xF0) {
+        return 4;
+    }
+    return 1;
+}
+
+/*
+ * 是否是 CJK 表意文字（汉字）。
+ *   U+4000..U+9FFF  ：首字节 E4..E9（扩展 A + 基本区）
+ *   U+F900..U+FAFF  ：首字节 EF，次字节 A4..A7（兼容表意）
+ * 中文标点（U+3000..U+303F，首字节 E3）不算表意文字：稳定前缀停在一个
+ * 逗号/句号后面是安全的，不需要再退回两个字。
+ */
+static bool la_is_ideograph(const char *s)
+{
+    unsigned char c0 = (unsigned char)s[0];
+    if (c0 == 0xEF) {
+        unsigned char c1 = (unsigned char)s[1];
+        return c1 >= 0xA4 && c1 <= 0xA8;
+    }
+    return c0 >= 0xE4 && c0 <= 0xE9;
+}
+
+/*
+ * 切分单元：
+ *   - 空白跳过（记到下一个单元的 space_before 上）
+ *   - ASCII 标点不算单元，但会并入前一个单元（保留 “hello,” 里的逗号）
+ *   - ASCII 字母/数字连续段 = 一个拉丁词
+ *   - 非 ASCII（UTF-8 多字节）每个字符 = 一个单元
+ */
+static size_t la_tokenize(const char *text, size_t n, la_unit_t *units, size_t cap)
+{
+    size_t count = 0;
+    bool space_before = false;
+    size_t i = 0;
+
+    while (i < n) {
+        unsigned char c = (unsigned char)text[i];
+
+        if (la_is_space(c)) {
+            space_before = true;
+            i++;
+            continue;
+        }
+
+        if (la_is_ascii_punct(c)) {
+            /* 标点并入前一个单元（保留原文），没有前一个单元就丢弃 */
+            if (count > 0) {
+                la_unit_t *prev = &units[count - 1];
+                if ((size_t)prev->off + prev->len == i) {
+                    prev->len = (uint16_t)(prev->len + 1);
+                }
+            }
+            i++;
+            continue;
+        }
+
+        la_unit_t unit;
+        memset(&unit, 0, sizeof(unit));
+        unit.off          = (uint16_t)i;
+        unit.space_before = space_before ? 1 : 0;
+        space_before      = false;
+
+        if (c < 0x80) {
+            size_t j = i;
+            while (j < n) {
+                unsigned char d = (unsigned char)text[j];
+                if (d >= 0x80 || la_is_space(d) || la_is_ascii_punct(d)) {
+                    break;
+                }
+                j++;
+            }
+            unit.len      = (uint16_t)(j - i);
+            unit.is_latin = 1;
+            i = j;
+        } else {
+            size_t len = la_utf8_len(text + i);
+            if (i + len > n) {
+                len = n - i;
+            }
+            unit.len     = (uint16_t)len;
+            unit.is_latin = 0;
+            unit.is_ideo  = la_is_ideograph(text + i) ? 1 : 0;
+            i += len;
+        }
+
+        if (count < cap) {
+            units[count++] = unit;
+        } else {
+            break;      /* 超出上限：后续文本不进稳定前缀，宁可少提交也不越界 */
+        }
+    }
+    return count;
+}
+
+/* 单元文本相等（ASCII 大小写不敏感；不比较空白） */
+static bool la_unit_equal(const char *ta, const la_unit_t *a,
+                          const char *tb, const la_unit_t *b)
+{
+    size_t la = a->len, lb = b->len;
+    /* 去掉尾部的 ASCII 标点参与比较，"hello," 与 "hello" 视为同一个词 */
+    while (la > 0 && la_is_ascii_punct((unsigned char)ta[a->off + la - 1])) {
+        la--;
+    }
+    while (lb > 0 && la_is_ascii_punct((unsigned char)tb[b->off + lb - 1])) {
+        lb--;
+    }
+    if (la != lb) {
+        return false;
+    }
+    for (size_t i = 0; i < la; i++) {
+        unsigned char x = (unsigned char)ta[a->off + i];
+        unsigned char y = (unsigned char)tb[b->off + i];
+        if (x >= 'A' && x <= 'Z') {
+            x = (unsigned char)(x - 'A' + 'a');
+        }
+        if (y >= 'A' && y <= 'Z') {
+            y = (unsigned char)(y - 'A' + 'a');
+        }
+        if (x != y) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool la_reserve(whispr_la_t *la, int slot, size_t text_len)
+{
+    size_t want_units = text_len / 2 + 16;
+    if (want_units > LA_MAX_UNITS) {
+        want_units = LA_MAX_UNITS;
+    }
+    if (want_units > la->cap[slot]) {
+        la_unit_t *grown = (la_unit_t *)realloc(la->units[slot], want_units * sizeof(*grown));
+        if (grown == NULL) {
+            return false;
+        }
+        la->units[slot] = grown;
+        la->cap[slot]   = want_units;
+    }
+    /* text 缓冲按 WHISPR_ASR_TEXT_MAX 一次性分配，避免每轮 realloc */
+    if (la->text[slot] == NULL) {
+        la->text[slot] = (char *)malloc(WHISPR_ASR_TEXT_MAX);
+        if (la->text[slot] == NULL) {
+            return false;
+        }
+    }
+    return true;
+}
+
+whispr_la_t *whispr_la_create(const whispr_la_config_t *cfg)
+{
+    whispr_la_t *la = (whispr_la_t *)calloc(1, sizeof(*la));
+    if (la == NULL) {
+        return NULL;
+    }
+    la->holdback_ms        = (cfg != NULL && cfg->holdback_ms > 0) ? cfg->holdback_ms : 400;
+    la->cjk_holdback_units = (cfg != NULL && cfg->cjk_holdback_units >= 0)
+                                 ? cfg->cjk_holdback_units
+                                 : 2;
+    la->last    = -1;
+    la->scratch = 0;
+    la->stable_end_ms = -1;
+    return la;
+}
+
+void whispr_la_reset(whispr_la_t *la)
+{
+    if (la == NULL) {
+        return;
+    }
+    la->last          = -1;
+    la->scratch       = 0;
+    la->stable_len    = 0;
+    la->stable[0]     = '\0';
+    la->committed_units = 0;
+    la->stable_end_ms = -1;
+}
+
+void whispr_la_destroy(whispr_la_t **la_ptr)
+{
+    if (la_ptr == NULL || *la_ptr == NULL) {
+        return;
+    }
+    whispr_la_t *la = *la_ptr;
+    for (int i = 0; i < 2; i++) {
+        free(la->units[i]);
+        free(la->text[i]);
+    }
+    free(la);
+    *la_ptr = NULL;
+}
+
+/* 把一个单元追加到稳定前缀（拉丁词之间补空格，中文直接拼） */
+static void la_append_unit(whispr_la_t *la, const char *text, const la_unit_t *u)
+{
+    if (u->space_before && la->stable_len > 0
+        && la->stable[la->stable_len - 1] != ' '
+        && !(u->is_latin == 0)) {
+        if (la->stable_len + 1 < sizeof(la->stable)) {
+            la->stable[la->stable_len++] = ' ';
+        }
+    }
+    for (size_t i = 0; i < u->len; i++) {
+        if (la->stable_len + 1 >= sizeof(la->stable)) {
+            break;
+        }
+        la->stable[la->stable_len++] = text[u->off + i];
+    }
+    la->stable[la->stable_len] = '\0';
+}
+
+whispr_error_t whispr_la_feed(whispr_la_t *la, const whispr_la_decode_t *dec,
+                              whispr_la_result_t *out)
+{
+    if (la == NULL || dec == NULL) {
+        return WHISPR_ERR_INVALID_ARG;
+    }
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+        out->stable_end_ms = -1;
+    }
+
+    const char *text = dec->text != NULL ? dec->text : "";
+    size_t text_len = strlen(text);
+    if (text_len >= WHISPR_ASR_TEXT_MAX) {
+        text_len = WHISPR_ASR_TEXT_MAX - 1;
+    }
+
+    int slot = (la->last == 0) ? 1 : 0;
+    if (!la_reserve(la, slot, text_len)) {
+        return WHISPR_ERR_OOM;
+    }
+    memcpy(la->text[slot], text, text_len);
+    la->text[slot][text_len] = '\0';
+
+    la_unit_t *units = la->units[slot];
+    size_t n = la_tokenize(la->text[slot], text_len, units, la->cap[slot]);
+    la->count[slot] = n;
+
+    /* ---- 1. 连续两轮解码的最长公共前缀 ---- */
+    size_t agree = 0;
+    if (la->last >= 0) {
+        const la_unit_t *prev = la->units[la->last];
+        const char      *prev_text = la->text[la->last];
+        size_t prev_n = la->count[la->last];
+        while (agree < n && agree < prev_n
+               && la_unit_equal(la->text[slot], &units[agree],
+                                prev_text, &prev[agree])) {
+            agree++;
+        }
+    }
+    size_t cand = agree;
+
+    /* ---- 2. 时间阀：距窗口尾部 < holdback_ms 的单元一律不算稳定 ---- */
+    int64_t ends[LA_MAX_UNITS];
+    bool have_times = false;
+    size_t total_bytes = 0;
+    for (size_t i = 0; i < n; i++) {
+        total_bytes += units[i].len;
+    }
+    if (dec->unit_end_ms != NULL && dec->unit_end_count > 0) {
+        for (size_t i = 0; i < n; i++) {
+            ends[i] = (i < dec->unit_end_count) ? dec->unit_end_ms[i] : -1;
+            if (ends[i] >= 0) {
+                have_times = true;
+            }
+        }
+    } else if (dec->span_ms > 0 && dec->window_end_ms > 0 && total_bytes > 0) {
+        /* 线性外推：把单元按字节长度铺在 [end - span, end] 上 */
+        int64_t start_ms = dec->window_end_ms - dec->span_ms;
+        size_t acc = 0;
+        for (size_t i = 0; i < n; i++) {
+            acc += units[i].len;
+            ends[i] = start_ms + (int64_t)(((double)acc / (double)total_bytes)
+                                           * (double)dec->span_ms);
+        }
+        have_times = true;
+    } else {
+        for (size_t i = 0; i < n; i++) {
+            ends[i] = -1;
+        }
+    }
+
+    if (have_times) {
+        int64_t limit = dec->window_end_ms - la->holdback_ms;
+        while (cand > 0 && ends[cand - 1] >= 0 && ends[cand - 1] > limit) {
+            cand--;
+        }
+    }
+
+    /* ---- 3. 中文安全退回：稳定前缀不落在“半个词”上 ---- */
+    if (cand > la->committed_units && cand > 0 && cand <= n && units[cand - 1].is_ideo) {
+        int back = la->cjk_holdback_units;
+        while (back > 0 && cand > la->committed_units) {
+            cand--;
+            back--;
+        }
+    }
+
+    /* ---- 4. 提交（单调增长，绝不改短已提交前缀） ---- */
+    bool grew = false;
+    if (cand > la->committed_units && cand <= n) {
+        for (size_t i = la->committed_units; i < cand; i++) {
+            la_append_unit(la, la->text[slot], &units[i]);
+        }
+        la->committed_units = cand;
+        if (ends[cand - 1] >= 0) {
+            la->stable_end_ms = ends[cand - 1];
+        }
+        grew = true;
+    }
+    if (la->committed_units > n) {
+        /* 本轮解码比已提交前缀还短（模型改口/窗口收缩）：保留已提交前缀，
+         * 但把单元下标记住，下轮不会重复提交。 */
+        la->committed_units = n;
+    }
+
+    la->last = slot;
+
+    if (out != NULL) {
+        out->stable         = la->stable;
+        out->stable_len     = la->stable_len;
+        out->stable_end_ms  = la->stable_end_ms;
+        out->committed_units = la->committed_units;
+        out->grew           = grew;
+    }
+    return WHISPR_OK;
+}
+
+size_t whispr_la_compose(const whispr_la_t *la, char *out, size_t cap)
+{
+    if (la == NULL || out == NULL || cap == 0) {
+        return 0;
+    }
+    size_t o = 0;
+    for (size_t i = 0; i < la->stable_len && o + 1 < cap; i++) {
+        out[o++] = la->stable[i];
+    }
+
+    if (la->last >= 0) {
+        const la_unit_t *units = la->units[la->last];
+        const char *text = la->text[la->last];
+        size_t n = la->count[la->last];
+        for (size_t i = la->committed_units; i < n; i++) {
+            const la_unit_t *u = &units[i];
+            if (u->space_before && o > 0 && out[o - 1] != ' ' && u->is_latin
+                && !(o >= 3 && ((unsigned char)out[o - 1] >= 0x80))) {
+                if (o + 1 < cap) {
+                    out[o++] = ' ';
+                }
+            }
+            for (size_t j = 0; j < u->len && o + 1 < cap; j++) {
+                out[o++] = text[u->off + j];
+            }
+        }
+    }
+    out[o] = '\0';
+    return o;
+}
+
+/* ======================================================================== */
+/* 反幻觉 / 死循环抑制（纯 C）                                                */
+/* ======================================================================== */
+
+/* 整句就是“静音幻觉”时整体丢弃。比较前会把空白与标点去掉并小写。 */
+static const char *const kSilenceArtifacts[] = {
+    "thank you",
+    "thanks for watching",
+    "thank you for watching",
+    "thank you so much",
+    "please subscribe",
+    "subscribe to my channel",
+    "谢谢观看",
+    "谢谢收看",
+    "感谢观看",
+    "感谢收看",
+    "字幕由amara.org社区提供",
+    "amara.org社区提供",
+    "字幕组",
+    "请不吝点赞订阅转发打赏支持明镜与点点栏目",
+    NULL,
+};
+
+/* 句子里嵌着的片尾字幕 / 推广语：整段剥掉 */
+static const char *const kSubtitlePhrases[] = {
+    "请不吝点赞",
+    "订阅转发",
+    "打赏支持明镜与点点栏目",
+    "明镜与点点栏目",
+    "点点栏目",
+    "字幕由amara.org社区提供",
+    "amara.org社区提供",
+    "字幕志愿者",
+    "中文字幕志愿者",
+    "中文字幕提供",
+    "字幕组",
+    "点赞订阅",
+    "订阅我们的频道",
+    "订阅频道",
+    "subtitlesbytheamara.orgcommunity",
+    "subtitlesbyamara.org",
+    "transcribedby",
+    "www.youtube.com",
+    "pleasesubscribe",
+    "likeandsubscribe",
+    NULL,
+};
+
+static bool sup_is_space(unsigned char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static bool sup_is_ascii_punct(unsigned char c)
+{
+    return la_is_ascii_punct(c);
+}
+
+/*
+ * 紧凑化：去掉空白与 ASCII 标点，ASCII 转小写。返回长度。
+ * map[i] 记录紧凑串第 i 个字节在原串里的偏移（用于把命中区间映射回原文）。
+ *
+ * 去标点是为了让 "Thank you." 与 "thank you!" 都能命中；中文标点
+ * （。，、）不动 —— 它们在原文里往往有语义，且不需要做这种归一化。
+ */
+static size_t sup_compact(const char *t, size_t n, char *compact, size_t cap, uint16_t *map)
+{
+    size_t o = 0;
+    for (size_t i = 0; i < n && o + 1 < cap; i++) {
+        unsigned char c = (unsigned char)t[i];
+        if (sup_is_space(c) || sup_is_ascii_punct(c)) {
+            continue;
+        }
+        if (c >= 'A' && c <= 'Z') {
+            c = (unsigned char)(c - 'A' + 'a');
+        }
+        compact[o] = (char)c;
+        if (map != NULL) {
+            map[o] = (uint16_t)(i < 65535 ? i : 65535);
+        }
+        o++;
+    }
+    compact[o] = '\0';
+    return o;
+}
+
+/* 剥掉已知片尾字幕/推广语（空白不敏感：匹配在紧凑串上做） */
+static void sup_strip_phrases(char *t, size_t *n)
+{
+    char compact[WHISPR_ASR_TEXT_MAX];
+    uint16_t map[WHISPR_ASR_TEXT_MAX];
+    uint8_t drop[WHISPR_ASR_TEXT_MAX];
+
+    size_t len = *n;
+    if (len == 0) {
+        return;
+    }
+    memset(drop, 0, len);
+    size_t cn = sup_compact(t, len, compact, sizeof(compact), map);
+    if (cn == 0) {
+        return;
+    }
+
+    bool any = false;
+    for (size_t p = 0; kSubtitlePhrases[p] != NULL; p++) {
+        char needle[256];
+        size_t nn = sup_compact(kSubtitlePhrases[p], strlen(kSubtitlePhrases[p]),
+                                needle, sizeof(needle), NULL);
+        if (nn == 0) {
+            continue;
+        }
+        for (size_t i = 0; i + nn <= cn; ) {
+            if (memcmp(compact + i, needle, nn) != 0) {
+                i++;
+                continue;
+            }
+            /* 命中区间映射回原文：把 [首字节, 末字节] 整段都删掉，
+             * 包括中间被紧凑化跳过的空格与标点（否则会留下空洞）。 */
+            size_t from = map[i];
+            size_t to   = map[i + nn - 1];
+            for (size_t k = from; k <= to && k < len; k++) {
+                drop[k] = 1;
+            }
+            any = true;
+            i += nn;
+        }
+    }
+    if (!any) {
+        return;
+    }
+
+    /* 重建：跳过被删字节；紧邻被删区的空白一并吞掉，避免留下空洞 */
+    size_t o = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (drop[i]) {
+            continue;
+        }
+        t[o++] = t[i];
+    }
+    t[o] = '\0';
+    *n = o;
+}
+
+/*
+ * 找下一个单元（与 Local Agreement 同粒度：ASCII 词 / 单个非 ASCII 字符）。
+ * 返回 false 表示没有更多单元。
+ * 标点在此处只作为分隔符跳过（重复标点由 tidy 单独处理）。
+ */
+static bool sup_scan_unit(const char *t, size_t n, size_t from, size_t *start, size_t *end)
+{
+    size_t i = from;
+    while (i < n) {
+        unsigned char c = (unsigned char)t[i];
+        if (sup_is_space(c) || sup_is_ascii_punct(c)) {
+            i++;
+            continue;
+        }
+        size_t s = i, e;
+        if (c < 0x80) {
+            while (i < n) {
+                unsigned char d = (unsigned char)t[i];
+                if (d >= 0x80 || sup_is_space(d) || sup_is_ascii_punct(d)) {
+                    break;
+                }
+                i++;
+            }
+            e = i;
+        } else {
+            size_t len = la_utf8_len(t + i);
+            if (i + len > n) {
+                len = n - i;
+            }
+            e = i + len;
+            i = e;
+        }
+        *start = s;
+        *end   = e;
+        return true;
+    }
+    return false;
+}
+
+/* 两个单元文本相等（忽略空白/ASCII 标点，ASCII 大小写不敏感） */
+static bool sup_unit_equal(const char *t, size_t as, size_t ae, size_t bs, size_t be)
+{
+    size_t i = as, j = bs;
+    for (;;) {
+        while (i < ae && (sup_is_space((unsigned char)t[i])
+                          || sup_is_ascii_punct((unsigned char)t[i]))) {
+            i++;
+        }
+        while (j < be && (sup_is_space((unsigned char)t[j])
+                          || sup_is_ascii_punct((unsigned char)t[j]))) {
+            j++;
+        }
+        if (i >= ae || j >= be) {
+            return (i >= ae) == (j >= be);
+        }
+        unsigned char x = (unsigned char)t[i];
+        unsigned char y = (unsigned char)t[j];
+        if (x >= 'A' && x <= 'Z') {
+            x = (unsigned char)(x - 'A' + 'a');
+        }
+        if (y >= 'A' && y <= 'Z') {
+            y = (unsigned char)(y - 'A' + 'a');
+        }
+        if (x != y) {
+            return false;
+        }
+        i++;
+        j++;
+    }
+}
+
+/* 单轮：检测并折叠所有“单元/短语异常重复”的循环 */
+static bool sup_collapse_pass(const char *in, size_t n, char *out, size_t cap, size_t *out_len)
+{
+    enum { MAX_BLOCKS = 64 };
+    size_t o = 0;
+    size_t pos = 0;
+    bool changed = false;
+
+    while (pos < n) {
+        size_t s0 = 0, e0 = 0;
+        if (!sup_scan_unit(in, n, pos, &s0, &e0)) {
+            break;
+        }
+
+        bool collapsed = false;
+        for (int k = 1; k <= 8 && !collapsed; k++) {
+            size_t blk[MAX_BLOCKS + 1];
+            int reps = 0;
+            size_t cursor = s0;
+            /* 逐块记录起点：blk[i] = 第 i+1 块的第一个单元起点 */
+            size_t block_end = 0;
+            for (int b = 0; b < MAX_BLOCKS; b++) {
+                size_t c = cursor;
+                size_t first = 0, last = 0;
+                for (int j = 0; j < k; j++) {
+                    size_t us = 0, ue = 0;
+                    if (!sup_scan_unit(in, n, c, &us, &ue)) {
+                        last = 0;
+                        break;
+                    }
+                    if (j == 0) {
+                        first = us;
+                    }
+                    last = ue;
+                    c = ue;
+                }
+                if (last == 0) {
+                    break;      /* 这块不完整 */
+                }
+                if (b > 0 && !sup_unit_equal(in, s0, block_end, first, last)) {
+                    break;      /* 与第一块不同，循环到此为止 */
+                }
+                if (b == 0) {
+                    block_end = last;
+                }
+                blk[reps++] = first;
+                cursor = last;
+            }
+
+            int threshold = (k == 1) ? 4 : 3;
+            if (reps >= threshold && reps >= 3) {
+                /* 保留前两块，丢掉第 3 块到第 reps 块 */
+                size_t keep_until = blk[2];
+                size_t drop_until = blk[reps - 1];
+                /* 找到第 reps 块的结束位置 */
+                size_t c = drop_until;
+                for (int j = 0; j < k; j++) {
+                    size_t us = 0, ue = 0;
+                    if (!sup_scan_unit(in, n, c, &us, &ue)) {
+                        break;
+                    }
+                    c = ue;
+                }
+                drop_until = c;
+
+                for (size_t i = pos; i < keep_until && o + 1 < cap; i++) {
+                    out[o++] = in[i];
+                }
+                changed = true;
+                pos = drop_until;
+                collapsed = true;
+            }
+        }
+
+        if (!collapsed) {
+            for (size_t i = pos; i < e0 && o + 1 < cap; i++) {
+                out[o++] = in[i];
+            }
+            pos = e0;
+        }
+    }
+
+    out[o] = '\0';
+    if (out_len != NULL) {
+        *out_len = o;
+    }
+    return changed;
+}
+
+/* 折叠重复标点（“，，，”->“，”）与多余空白 */
+static size_t sup_tidy(char *t, size_t n)
+{
+    size_t o = 0;
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)t[i];
+        if (sup_is_space(c)) {
+            if (o > 0 && t[o - 1] != ' ') {
+                t[o++] = ' ';
+            }
+            i++;
+            continue;
+        }
+        if (c < 0x80) {
+            /* 相同 ASCII 标点连续出现只保留一个 */
+            if (sup_is_ascii_punct(c)) {
+                if (o > 0 && t[o - 1] == (char)c) {
+                    i++;
+                    continue;
+                }
+            }
+            t[o++] = (char)c;
+            i++;
+            continue;
+        }
+        /* 多字节：相同字符连续（如“。。。”）折叠 */
+        size_t len = la_utf8_len(t + i);
+        if (i + len > n) {
+            len = n - i;
+        }
+        if (o >= len && memcmp(t + o - len, t + i, len) == 0
+            && (c == 0xE3 || c == 0xEF)) {
+            i += len;
+            continue;
+        }
+        memcpy(t + o, t + i, len);
+        o += len;
+        i += len;
+    }
+    while (o > 0 && t[o - 1] == ' ') {
+        o--;
+    }
+    t[o] = '\0';
+    return o;
+}
+
+/* 是否还剩“真正的字”（字母/数字/CJK 汉字）——只剩标点就算空 */
+static bool sup_has_content(const char *t, size_t n)
+{
+    for (size_t i = 0; i < n; ) {
+        unsigned char c = (unsigned char)t[i];
+        if (c < 0x80) {
+            if (!sup_is_space(c) && !sup_is_ascii_punct(c)) {
+                return true;
+            }
+            i++;
+            continue;
+        }
+        size_t len = la_utf8_len(t + i);
+        if (i + len > n) {
+            break;
+        }
+        /* 中文标点（。，、等 U+3000..U+303F）与全角标点（U+FF00..U+FFEF）
+         * 都不算内容；其余非 ASCII（汉字/假名/韩文）算内容。 */
+        bool punct = (c == 0xE3)
+                     || (c == 0xEF && ((unsigned char)t[i + 1] == 0xBC
+                                       || (unsigned char)t[i + 1] == 0xBD));
+        if (!punct) {
+            return true;
+        }
+        i += len;
+    }
+    return false;
+}
+
+size_t whispr_suppress_hallucinations(const char *in, char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) {
+        return 0;
+    }
+    out[0] = '\0';
+    if (in == NULL) {
+        return 0;
+    }
+
+    size_t len = strlen(in);
+    if (len >= cap) {
+        len = cap - 1;
+    }
+    if (len >= WHISPR_ASR_TEXT_MAX) {
+        len = WHISPR_ASR_TEXT_MAX - 1;
+    }
+    memcpy(out, in, len);
+    out[len] = '\0';
+
+    /* 首尾空白先去掉，便于整句比较 */
+    size_t b = 0;
+    while (b < len && sup_is_space((unsigned char)out[b])) {
+        b++;
+    }
+    size_t e = len;
+    while (e > b && sup_is_space((unsigned char)out[e - 1])) {
+        e--;
+    }
+    if (b > 0) {
+        memmove(out, out + b, e - b);
+    }
+    len = e - b;
+    out[len] = '\0';
+    if (len == 0) {
+        return 0;
+    }
+
+    /* ---- 1. 整句静音幻觉 ---- */
+    {
+        char compact[WHISPR_ASR_TEXT_MAX];
+        size_t cn = sup_compact(out, len, compact, sizeof(compact), NULL);
+        for (size_t p = 0; kSilenceArtifacts[p] != NULL; p++) {
+            char needle[256];
+            size_t nn = sup_compact(kSilenceArtifacts[p], strlen(kSilenceArtifacts[p]),
+                                    needle, sizeof(needle), NULL);
+            if (nn > 0 && cn == nn && memcmp(compact, needle, nn) == 0) {
+                out[0] = '\0';
+                return 0;
+            }
+        }
+    }
+
+    /* ---- 2. 片尾字幕 / 推广语 ---- */
+    sup_strip_phrases(out, &len);
+    if (len == 0) {
+        out[0] = '\0';
+        return 0;
+    }
+
+    /* ---- 3. 单元/短语异常重复（迭代到不动点，最多 4 轮） ---- */
+    {
+        char buf[WHISPR_ASR_TEXT_MAX];
+        for (int pass = 0; pass < 4; pass++) {
+            size_t out_len = 0;
+            if (!sup_collapse_pass(out, len, buf, sizeof(buf), &out_len)) {
+                break;
+            }
+            memcpy(out, buf, out_len + 1);
+            len = out_len;
+        }
+    }
+
+    /* ---- 4. 收尾：重复标点 + 空白 ---- */
+    len = sup_tidy(out, len);
+    if (len == 0 || !sup_has_content(out, len)) {
+        out[0] = '\0';
+        return 0;
+    }
+    return len;
 }

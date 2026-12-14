@@ -274,8 +274,10 @@ whispr_asr_engine_t *whispr_engine_sensevoice_create(void)
         free(engine);
         return NULL;
     }
-    engine->name        = "sensevoice";
-    engine->init        = sensevoice_init;
+    engine->name            = "sensevoice";
+    engine->sliding_window  = false;   /* 低延迟逐句解码：VAD 切句 + 0.9 s partial */
+    engine->word_timestamps = false;   /* sherpa 的 SenseVoice 不给词级时间戳 */
+    engine->init            = sensevoice_init;
     engine->transcribe  = sensevoice_transcribe;
     engine->free_result = sensevoice_free_result;
     engine->destroy     = sensevoice_destroy;
@@ -291,7 +293,9 @@ void whispr_asr_result_init(whispr_asr_result_t *r)
         return;
     }
     memset(r, 0, sizeof(*r));
-    r->ok = true;
+    r->ok           = true;
+    r->seg_start_ms = -1;   /* -1 = 引擎未提供时间戳 */
+    r->seg_end_ms   = -1;
 }
 
 whispr_asr_engine_t *whispr_asr_engine_create(whispr_engine_t kind)
@@ -300,8 +304,13 @@ whispr_asr_engine_t *whispr_asr_engine_create(whispr_engine_t kind)
     case WHISPR_ENGINE_SENSEVOICE:
         return whispr_engine_sensevoice_create();
     case WHISPR_ENGINE_WHISPER:
-        /* M3 才实现；这里显式返回 NULL，让上层报"引擎不可用"而不是崩溃 */
+#if defined(WHISPR_HAS_WHISPER_CPP) && WHISPR_HAS_WHISPER_CPP
+        return whispr_engine_whisper_create();
+#else
+        /* whisper.cpp 没拉下来（third_party/whisper.cpp 缺失）：显式返回 NULL，
+         * 让上层报“引擎不可用”，而不是在链路上访问空指针。 */
         return NULL;
+#endif
     }
     return NULL;
 }

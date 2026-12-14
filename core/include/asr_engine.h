@@ -37,12 +37,42 @@ typedef struct {
     size_t len;             /* strlen(text)，0 表示空 */
     char lang[16];          /* 引擎报告的语种（"zh" / "en" / "" 未知） */
     bool ok;                /* transcribe 是否成功（false 时 text 为 NULL） */
+
+    /*
+     * 词/字级时间戳（M3）。
+     *
+     * 时间轴是“相对传入音频的第一个样点”的毫秒偏移（不是会话绝对时间）。
+     * SenseVoice 不支持词级时间戳，word_count 保持 0；whisper.cpp 在
+     * token_timestamps=true 时会填满这里的 words[]（中文按字、英文按词）。
+     * words[] 用固定数组而不是堆：结果结构体经常在栈上，热路径不该再多一次
+     * malloc/free（free_result 只需释放 text）。
+     */
+    whispr_word_t words[WHISPR_WORD_MAX];
+    size_t        word_count;
+    int64_t       seg_start_ms;   /* 首段起点；< 0 表示引擎未提供 */
+    int64_t       seg_end_ms;     /* 末段终点；< 0 表示引擎未提供 */
 } whispr_asr_result_t;
 
 typedef struct whispr_asr_engine whispr_asr_engine_t;
 
 struct whispr_asr_engine {
     const char *name;       /* "sensevoice" / "whisper" */
+
+    /*
+     * 流式策略（由引擎自己声明，上层不按名字判断）：
+     *
+     *   sliding_window = true   「整窗解码 + 滑窗 / Local Agreement」型
+     *                            （whisper.cpp：非自回归、没有增量 logits，
+     *                            只能反复解码一整个窗口再对齐；延迟靠 1.25 s
+     *                            步长 + 稳定前缀确认压下来）
+     *   sliding_window = false  低延迟逐句解码型（SenseVoice CTC，VAD 切句后
+     *                            每 ~0.9 s 对当前句跑一次 partial）
+     *
+     * streaming.c 据此选择两套完全不同的调度策略（见 streaming.c 顶部注释）。
+     */
+    bool sliding_window;
+    /* 引擎是否给出词级时间戳（transcribe 的 out->words[] / seg_*_ms）。 */
+    bool word_timestamps;
 
     /* 加载模型。可重复调用（已初始化时直接返回 OK）。 */
     whispr_error_t (*init)(whispr_asr_engine_t *self, const whispr_config_t *cfg);
@@ -56,6 +86,12 @@ struct whispr_asr_engine {
                                  const float *samples, size_t n_samples,
                                  int sample_rate, whispr_asr_result_t *out);
 
+    /*
+     * 可选：模型已加载时更新“便宜”的配置（语种 / 热词 prompt）。
+     * 这样换引擎/换热词不需要重新加载几百 MB 的模型。NULL = 不支持。
+     */
+    whispr_error_t (*configure)(whispr_asr_engine_t *self, const whispr_config_t *cfg);
+
     /* 释放 transcribe 的结果（可重复调用） */
     void (*free_result)(whispr_asr_engine_t *self, whispr_asr_result_t *result);
 
@@ -68,6 +104,14 @@ struct whispr_asr_engine {
 /* 按种类创建引擎（尚未加载模型）。不支持的引擎返回 NULL。 */
 whispr_asr_engine_t *whispr_asr_engine_create(whispr_engine_t kind);
 
+/*
+ * 具体后端的工厂（各引擎源文件自己实现）。
+ * 上层请用 whispr_asr_engine_create()；单测/诊断可以直接拿某个后端。
+ * whispr_engine_whisper_create 只在 WHISPR_HAS_WHISPER_CPP=1 时链接进来。
+ */
+whispr_asr_engine_t *whispr_engine_sensevoice_create(void);
+whispr_asr_engine_t *whispr_engine_whisper_create(void);
+
 /* 便捷封装：destroy 并置空指针 */
 void whispr_asr_engine_destroy(whispr_asr_engine_t **engine);
 
@@ -78,7 +122,7 @@ void whispr_asr_engine_destroy(whispr_asr_engine_t **engine);
  */
 size_t whispr_asr_clean_text(const char *in, char *out, size_t cap);
 
-/* 空结果（text = NULL / len = 0 / ok = true） */
+/* 空结果（text = NULL / len = 0 / ok = true / 时间戳未知 = -1） */
 void whispr_asr_result_init(whispr_asr_result_t *r);
 
 #ifdef __cplusplus

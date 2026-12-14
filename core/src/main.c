@@ -106,7 +106,17 @@ typedef struct {
     whispr_ipc_server_t *srv;
     whispr_config_t      cfg;
 
-    whispr_asr_engine_t *asr;       /* 缓存，进程级 */
+    /*
+     * 引擎缓存（M3）：按 kind 懒加载并缓存两个引擎实例。
+     * 模型加载很贵（SenseVoice 237 MB / Whisper 几百 MB），所以进程内只加载
+     * 一次；切 engine 只改 s->asr 指向，不重建另一个。
+     *   idx 0 = sensevoice, idx 1 = whisper。
+     *   asr_failed 只记录上一次加载失败（诊断/日志用）：失败不缓存成“永久失败”，
+     *   下一条命令仍会重试（用户可能刚跑完 fetch-models.sh）。
+     */
+    whispr_asr_engine_t *asr_cache[2];
+    bool                 asr_failed[2];
+    whispr_asr_engine_t *asr;       /* 当前引擎 = asr_cache[idx]，可能为 NULL */
     whispr_vad_t        *vad;       /* 每会话 */
     whispr_stream_t     *stream;    /* 每会话 */
     whispr_mic_t        *mic;       /* 每会话 */
@@ -284,27 +294,87 @@ static void on_stream_event(void *ctx, const whispr_stream_event_t *ev)
 
 /* ============================== 模型/VAD 生命周期 ============================== */
 
-/* 只加载一次；失败时释放干净，下次命令可以重试 */
+/* 引擎种类 -> 缓存下标 / 名字 */
+static int engine_index(whispr_engine_t kind)
+{
+    return kind == WHISPR_ENGINE_WHISPER ? 1 : 0;
+}
+
+/* 模型加载失败时给用户看的提示（区分“没编进来”与“没下载模型”） */
+static const char *engine_load_hint(whispr_engine_t kind)
+{
+    if (kind != WHISPR_ENGINE_WHISPER) {
+        return "模型加载失败（检查 ~/.whispr/models/，可运行 scripts/fetch-models.sh）";
+    }
+#if defined(WHISPR_HAS_WHISPER_CPP) && WHISPR_HAS_WHISPER_CPP
+    return "Whisper 模型加载失败（跑 scripts/fetch-models.sh --whisper 或 --whisper-tiny）";
+#else
+    return "本构建未包含 whisper.cpp（先跑 scripts/fetch-deps.sh 再重新构建）";
+#endif
+}
+
+/*
+ * 懒加载当前配置指定的引擎；已经有缓存时直接复用。
+ *
+ * 失败不缓存为“永久失败”：asr_failed 只用来让日志/状态区分，下次命令依然
+ * 会再试（用户可能刚跑完 fetch-models.sh），失败时绝不把一个半初始化的
+ * 引擎指针存进缓存。
+ */
 static whispr_error_t session_ensure_asr(whispr_session_t *s)
 {
-    if (s->asr != NULL) {
+    int idx = engine_index(s->cfg.engine);
+
+    if (s->asr_cache[idx] != NULL) {
+        s->asr = s->asr_cache[idx];
+        /* 热词/语言可能变了：带 configure 的引擎就就地更新（不重载模型） */
+        if (s->asr->configure != NULL) {
+            (void)s->asr->configure(s->asr, &s->cfg);
+        }
         return WHISPR_OK;
     }
 
     whispr_asr_engine_t *engine = whispr_asr_engine_create(s->cfg.engine);
     if (engine == NULL) {
-        return WHISPR_ERR_MODEL_LOAD;   /* 目前只有 sensevoice；whisper 属于 M3 */
+        s->asr_failed[idx] = true;
+        fprintf(stderr,
+                "whisper-core: 引擎 %s 不可用%s\n",
+                s->cfg.engine == WHISPR_ENGINE_WHISPER ? "whisper" : "sensevoice",
+                s->cfg.engine == WHISPR_ENGINE_WHISPER
+                    ? "（本构建未包含 whisper.cpp，先跑 scripts/fetch-deps.sh 再重新构建）"
+                    : "");
+        return WHISPR_ERR_MODEL_LOAD;
     }
 
     emit_status(s, "loading_model");
     whispr_error_t rc = engine->init(engine, &s->cfg);
     if (rc != WHISPR_OK) {
         engine->destroy(engine);
+        s->asr_failed[idx] = true;
+        fprintf(stderr, "whisper-core: 引擎 %s 模型加载失败（%s）\n",
+                s->cfg.engine == WHISPR_ENGINE_WHISPER ? "whisper" : "sensevoice",
+                whispr_error_str(rc));
         return rc;
     }
-    s->asr = engine;
+
+    s->asr_failed[idx]  = false;
+    s->asr_cache[idx]   = engine;
+    s->asr              = engine;
     emit_status(s, "model_ready");
     return WHISPR_OK;
+}
+
+/* 进程退出时释放所有已加载的模型（空闲回收 / shutdown 共用） */
+static void session_release_engines(whispr_session_t *s)
+{
+    for (int i = 0; i < 2; i++) {
+        if (s->asr_cache[i] != NULL) {
+            whispr_asr_engine_destroy(&s->asr_cache[i]);
+        }
+        s->asr_failed[i] = false;
+    }
+    s->asr = NULL;
+    s->cfg.hotwords_text[0] = '\0';
+    s->cfg.hotword_count    = 0;
 }
 
 static void session_teardown_audio(whispr_session_t *s)
@@ -340,6 +410,11 @@ static void session_teardown_audio(whispr_session_t *s)
     s->sys_muted      = false;
     s->running = false;
     s->paused  = false;
+    /* 松开 busy：否则空闲自动退出永远不会触发（曾经踩过的坑：stop 之后
+     * busy 一直为真，进程永驻）。 */
+    if (s->srv != NULL) {
+        whispr_ipc_server_set_busy(s->srv, false);
+    }
 }
 
 /* ============================== 命令行参数 ============================== */
@@ -549,12 +624,30 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
 
     yyjson_mut_val *engines = yyjson_mut_arr(doc);
     yyjson_mut_arr_add_str(doc, engines, "sensevoice");
+#if defined(WHISPR_HAS_WHISPER_CPP) && WHISPR_HAS_WHISPER_CPP
     yyjson_mut_arr_add_str(doc, engines, "whisper");
+#endif
     yyjson_mut_obj_add_val(doc, root, "engines", engines);
+
+    /* 每个引擎模型是否已加载（懒加载后可能只加载了其中一个） */
+    yyjson_mut_val *loaded = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_bool(doc, loaded, "sensevoice", s->asr_cache[0] != NULL);
+    yyjson_mut_obj_add_bool(doc, loaded, "whisper", s->asr_cache[1] != NULL);
+    yyjson_mut_obj_add_val(doc, root, "engines_loaded", loaded);
+
+    /* 上次加载失败的引擎（Emacs 的 doctor 可以据此提示跑 fetch-models.sh） */
+    yyjson_mut_val *failed = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_bool(doc, failed, "sensevoice", s->asr_failed[0]);
+    yyjson_mut_obj_add_bool(doc, failed, "whisper", s->asr_failed[1]);
+    yyjson_mut_obj_add_val(doc, root, "engines_failed", failed);
 
     yyjson_mut_obj_add_bool(doc, root, "running", s->running);
     yyjson_mut_obj_add_bool(doc, root, "paused", s->paused);
     yyjson_mut_obj_add_bool(doc, root, "model_loaded", s->asr != NULL);
+    yyjson_mut_obj_add_str(doc, root, "engine",
+                           s->asr != NULL ? s->asr->name
+                                          : (s->cfg.engine == WHISPR_ENGINE_WHISPER
+                                                 ? "whisper" : "sensevoice"));
 
     add_permissions(doc, root);
     add_system_audio_status(doc, root, s);
@@ -708,6 +801,129 @@ static void reply_audio_processes(whispr_ipc_client_t *client)
 
 /* ============================== 命令：start / pause / resume / stop ============================== */
 
+/*
+ * 解析 start / transcribe_file 的 "hotwords" 字段并同时填好两份表示：
+ *   cfg.hotwords_text  原串（逗号/顿号/换行分隔都接受），供 Whisper 拼
+ *                      initial_prompt 与后续术语后处理使用
+ *   cfg.hotwords[]     拆好的词表（去掉前后空白、去重、截断到上限）
+ *
+ * 值可以是单个字符串（"张三, Kubernetes, Emacs"）或字符串数组
+ * （["张三","Kubernetes"]）—— Emacs 侧两种写法都能用。
+ */
+static void session_set_hotwords(whispr_session_t *s, const char *text)
+{
+    s->cfg.hotwords_text[0] = '\0';
+    s->cfg.hotword_count    = 0;
+    if (text == NULL) {
+        return;
+    }
+
+    size_t o = 0;
+    for (size_t i = 0; text[i] != '\0' && o + 1 < sizeof(s->cfg.hotwords_text); i++) {
+        unsigned char c = (unsigned char)text[i];
+        /* 顿号 "、"（E3 80 81）与换行/制表都归一化成逗号分隔符 */
+        if (c == 0xE3 && (unsigned char)text[i + 1] == 0x80
+            && (unsigned char)text[i + 2] == 0x81) {
+            s->cfg.hotwords_text[o++] = ',';
+            i += 2;
+            continue;
+        }
+        if (c == '\n' || c == '\r' || c == '\t' || c == '|') {
+            c = ',';
+        }
+        s->cfg.hotwords_text[o++] = (char)c;
+    }
+    s->cfg.hotwords_text[o] = '\0';
+
+    /* 拆词：逗号 / 分号 / 空白都算分隔 */
+    size_t cursor = 0;
+    while (cursor < o && s->cfg.hotword_count < WHISPR_HOTWORDS_MAX) {
+        while (cursor < o) {
+            unsigned char c = (unsigned char)s->cfg.hotwords_text[cursor];
+            if (c == ',' || c == ';' || c == ' ' || c == '\t') {
+                cursor++;
+                continue;
+            }
+            break;
+        }
+        size_t start = cursor;
+        while (cursor < o) {
+            unsigned char c = (unsigned char)s->cfg.hotwords_text[cursor];
+            if (c == ',' || c == ';' || c == ' ' || c == '\t') {
+                break;
+            }
+            cursor++;
+        }
+        size_t len = cursor - start;
+        if (len == 0) {
+            continue;
+        }
+        if (len >= sizeof(s->cfg.hotwords[0])) {
+            len = sizeof(s->cfg.hotwords[0]) - 1;
+        }
+        char word[sizeof(s->cfg.hotwords[0])];
+        memcpy(word, s->cfg.hotwords_text + start, len);
+        word[len] = '\0';
+
+        bool dup = false;
+        for (size_t k = 0; k < s->cfg.hotword_count; k++) {
+            if (strcmp(s->cfg.hotwords[k], word) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            snprintf(s->cfg.hotwords[s->cfg.hotword_count],
+                     sizeof(s->cfg.hotwords[0]), "%s", word);
+            s->cfg.hotword_count++;
+        }
+    }
+}
+
+/* 从请求里取 hotwords（字符串或字符串数组），拼成一行可解析的文本 */
+static void session_hotwords_from_request(whispr_session_t *s,
+                                          const whispr_ipc_request_t *req)
+{
+    const yyjson_val *field = whispr_ipc_request_field(req, "hotwords");
+    if (field == NULL) {
+        return;     /* 没带就保留上次的：热词是用户偏好，不是一次性开关 */
+    }
+
+    if (yyjson_is_str(field)) {
+        session_set_hotwords(s, yyjson_get_str(field));
+        return;
+    }
+
+    if (yyjson_is_arr(field)) {
+        char joined[WHISPR_TEXT_MAX];
+        size_t o = 0;
+        joined[0] = '\0';
+        yyjson_val *item = NULL;
+        yyjson_arr_iter iter = yyjson_arr_iter_with(field);
+        while ((item = yyjson_arr_iter_next(&iter)) != NULL) {
+            if (!yyjson_is_str(item)) {
+                continue;
+            }
+            const char *w = yyjson_get_str(item);
+            if (w == NULL || w[0] == '\0') {
+                continue;
+            }
+            if (o > 0 && o + 1 < sizeof(joined)) {
+                joined[o++] = ',';
+            }
+            for (size_t i = 0; w[i] != '\0' && o + 1 < sizeof(joined); i++) {
+                joined[o++] = w[i];
+            }
+        }
+        joined[o] = '\0';
+        session_set_hotwords(s, joined);
+        return;
+    }
+
+    /* 其它类型（null/数字…）：按“显式清空”处理 */
+    session_set_hotwords(s, NULL);
+}
+
 /* 从请求里取可选字段覆盖 cfg（只影响后续的 start） */
 static void apply_start_options(whispr_session_t *s, const whispr_ipc_request_t *req)
 {
@@ -743,6 +959,9 @@ static void apply_start_options(whispr_session_t *s, const whispr_ipc_request_t 
     if (value != NULL) {
         snprintf(s->cfg.mic_uid, sizeof(s->cfg.mic_uid), "%s", value);
     }
+
+    /* 热词 / 术语表（M3）：Whisper 进 initial_prompt，SenseVoice 侧留给后处理 */
+    session_hotwords_from_request(s, req);
 
     value = whispr_ipc_request_str_field(req, "save_audio_path");
     if (value != NULL) {
@@ -863,7 +1082,7 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
 
     whispr_error_t rc = session_ensure_asr(s);
     if (rc != WHISPR_OK) {
-        *detail = "模型加载失败（检查 ~/.whispr/models/，可运行 scripts/fetch-models.sh）";
+        *detail = engine_load_hint(s->cfg.engine);
         return rc;
     }
 
@@ -981,6 +1200,9 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
         yyjson_mut_obj_add_str(doc, root, "ev", "status");
         yyjson_mut_obj_add_str(doc, root, "state", "started");
         yyjson_mut_obj_add_str(doc, root, "engine", s->asr != NULL ? s->asr->name : "");
+        yyjson_mut_obj_add_bool(doc, root, "sliding_window",
+                                s->asr != NULL && s->asr->sliding_window);
+        yyjson_mut_obj_add_int(doc, root, "hotwords", (int64_t)s->cfg.hotword_count);
         yyjson_mut_obj_add_str(doc, root, "device", whispr_mic_device_name(s->mic));
         yyjson_mut_obj_add_int(doc, root, "native_sample_rate",
                                (int64_t)whispr_mic_native_sample_rate(s->mic));
@@ -1043,8 +1265,10 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
 
     whispr_error_t rc = session_ensure_asr(s);
     if (rc != WHISPR_OK) {
-        whispr_ipc_send_error(client, whispr_error_str(rc),
-                              "模型加载失败（检查 ~/.whispr/models/，可运行 scripts/fetch-models.sh）");
+        const char *hint = (s->cfg.engine == WHISPR_ENGINE_WHISPER)
+            ? (engine_load_hint(WHISPR_ENGINE_WHISPER))
+            : "模型加载失败（检查 ~/.whispr/models/，可运行 scripts/fetch-models.sh）";
+        whispr_ipc_send_error(client, whispr_error_str(rc), hint);
         return WHISPR_IPC_REPLY_OK;
     }
 
@@ -1129,6 +1353,8 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
         yyjson_mut_obj_add_str(doc, root, "ev", "status");
         yyjson_mut_obj_add_str(doc, root, "state", "transcribe_done");
         yyjson_mut_obj_add_str(doc, root, "path", path);
+        yyjson_mut_obj_add_str(doc, root, "engine",
+                               s->asr != NULL ? s->asr->name : "");
         yyjson_mut_obj_add_int(doc, root, "samples", (int64_t)total_frames);
         yyjson_mut_obj_add_real(doc, root, "duration",
                                 (double)total_frames / (double)WHISPR_SAMPLE_RATE);
@@ -1427,7 +1653,9 @@ int main(int argc, char **argv)
 
     /* 退出前把音频链路收干净：join 消费线程、停设备、释放模型 */
     session_stop(&g_session);
-    whispr_asr_engine_destroy(&g_session.asr);
+    /* 所有懒加载的引擎都要还回去（whisper 的模型 + Metal 缓冲很大，
+     * 空闲超时退出后的进程 RSS 必须真的归零） */
+    session_release_engines(&g_session);
     g_session.srv = NULL;
     g_server = NULL;
     whispr_ipc_server_free(server);   /* 内部会删掉自己创建的 socket 文件 */

@@ -44,6 +44,17 @@
   :type '(choice (const :tag "系统默认" nil) string)
   :group 'whispr)
 
+(defcustom whispr-hotwords nil
+  "热词 / 术语表，start 时透传给核心（M3）。
+
+Whisper 引擎会把它拼成一句自然语言放进 `initial_prompt'（例如
+「以下是人名与技术术语：张三、Kubernetes、Emacs。」），对专有名词识别很有用。
+可以是字符串（逗号/顿号分隔），也可以是字符串列表。"
+  :type '(choice (const :tag "不用热词" nil)
+                 (string :tag "逗号分隔的字符串")
+                 (repeat :tag "词表" string))
+  :group 'whispr)
+
 (defcustom whispr-start-timeout 30.0
   "等待 `start' 回复（含首次加载模型）的最长秒数。"
   :type 'number
@@ -151,6 +162,8 @@ MODE 为 `meeting' 且 `whispr-meeting-system-audio' 非 nil 时请求系统
                 :system_audio (if (and (eq mode 'meeting)
                                        whispr-meeting-system-audio)
                                   t :false))
+          (when whispr-hotwords
+            (list :hotwords whispr-hotwords))
           (when (and whispr-mic-uid (not (string-empty-p whispr-mic-uid)))
             (list :mic_uid whispr-mic-uid))
           (when audio
@@ -597,6 +610,14 @@ BUFFER 非 nil 时只往它末尾追加，不改变它的主模式与已有内�
                   (or (plist-get dev :channels) 0))))
       devices ""))))
 
+(defun whispr-doctor--engine-list (plist)
+  "把 `engines_loaded' / `engines_failed' 这类布尔 plist 渲染成引擎名列表。
+
+PLIST 形如 (:sensevoice t :whisper nil)；没有任何为真的条目时返回「无」。"
+  (let ((names (delq nil (list (when (plist-get plist :sensevoice) "sensevoice")
+                              (when (plist-get plist :whisper) "whisper")))))
+    (if names (string-join names ", ") "无")))
+
 (defun whispr-doctor--system-audio-line (status)
   "把 hello / list_devices 里的 `system_audio' 对象渲染成一行摘要。
 
@@ -700,6 +721,16 @@ PROCS 来自 `list_devices` 的 `audio_processes'（Helper 只下发正在发声
                         (or (plist-get hello :proto) "?")))
         (insert (format "  %-18s: %s\n" "engines"
                         (string-join (or (plist-get hello :engines) nil) ", ")))
+        ;; 引擎模型懒加载状态（M3）：已经加载了哪些、哪些上次加载失败
+        (let ((loaded (plist-get hello :engines_loaded))
+              (failed (plist-get hello :engines_failed)))
+          (when loaded
+            (insert (format "  %-18s: %s\n" "已加载模型"
+                            (whispr-doctor--engine-list loaded))))
+          (when (or (plist-get failed :sensevoice) (plist-get failed :whisper))
+            (insert (format "  %-18s: %s（跑 scripts/fetch-models.sh）\n"
+                            "加载失败"
+                            (whispr-doctor--engine-list failed)))))
         (let ((permissions (plist-get hello :permissions)))
           (insert (format "  %-18s: %s\n" "麦克风权限"
                           (or (plist-get permissions :mic) "unknown")))

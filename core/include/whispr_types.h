@@ -196,6 +196,12 @@ typedef struct {
     char  vad_model_path[WHISPR_PATH_MAX];   /* silero_vad.onnx */
     char  asr_model_path[WHISPR_PATH_MAX];   /* SenseVoice model.int8.onnx */
     char  asr_tokens_path[WHISPR_PATH_MAX];  /* SenseVoice tokens.txt */
+    /*
+     * whisper.cpp 的 ggml 模型（M3）。默认指向高精度 large-v3-turbo-q8_0；
+     * 文件不存在时引擎会在同目录里做确定性回退（ggml-tiny.bin 等），
+     * 便于只下载了轻量模型的离线 CI。环境变量 WHISPR_WHISPER_MODEL 优先。
+     */
+    char  whisper_model_path[WHISPR_PATH_MAX];
 
     char  mic_uid[WHISPR_UID_MAX];           /* 指定麦克风；空 = 系统默认 */
     bool  system_audio;                      /* 是否开系统内录 */
@@ -203,6 +209,13 @@ typedef struct {
 
     char  hotwords[WHISPR_HOTWORDS_MAX][64]; /* 热词 / 术语表 */
     size_t hotword_count;
+    /*
+     * 热词原文（start 请求里 "hotwords" 透传过来的整串，已归一化为
+     * "词1,词2,词3" 形式）。whisper 引擎把它改成自然句后放进
+     * initial_prompt（“以下是人名与技术术语：…”），SenseVoice 侧当前只做
+     * 日志记录（CTC 没有 prompt 接口），后处理词表将统一从这里取。
+     */
+    char  hotwords_text[WHISPR_TEXT_MAX];
 
     char  save_audio_path[WHISPR_PATH_MAX];  /* 非空则同步写 16 kHz WAV */
     int   level_hz;                          /* 音量电平推送频率上限（默认 10） */

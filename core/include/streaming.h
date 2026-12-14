@@ -1,19 +1,33 @@
 /*
- * streaming.h -- 流式转写调度器（VAD 切句 + SenseVoice 推送 partial/final）
+ * streaming.h -- 流式转写调度器（两种策略 + 反幻觉后处理）
  *
  * 职责：
  *   1. 接收 16 kHz float32 单声道音频块（来自 audio_mic 的消费线程，
  *      或 transcribe_file 的解码循环）。
  *   2. 以 512 样点为窗口驱动 VAD，并自己用**累计样点数**维护句子边界，
  *      从而保证 start/end 精确到样点、不会因块边界漂移。
- *   3. 语音进行中每约 0.9 s 对"当前句到目前为止"跑一次 ASR，推 partial；
- *      VAD 判定句末 / 超时 / 收到 flush 时，把整句跑一遍 ASR 推 final。
- *   4. 清洗文本（剥 SenseVoice 特殊标签、压空白），空串不推送。
+ *   3. 按引擎声明的 `sliding_window` 选择推送策略（M3）：
+ *
+ *      ── SenseVoice（sliding_window = false）超低延迟 VAD 切句 ──
+ *        语音进行中每约 0.9 s 对“当前句到目前为止”跑一次 ASR，推 partial；
+ *        VAD 判定句末 / 超时 / 收到 flush 时把整句跑一遍 ASR 推 final。
+ *
+ *      ── whisper.cpp（sliding_window = true）1.25 s 滑窗 + Local Agreement ──
+ *        Whisper 是整体编码-解码、没有增量 logits，只能反复解码一整个窗口。
+ *        每 1.25 s 新音频就把“当前句”整窗解码一次，用 Local Agreement 把
+ *        “连续两轮解码一致”的前缀冻结成**稳定前缀**（且要求该单元距窗口尾部
+ *        > 0.4 s；中文再退回 2 个单元防腰斩双字词）。partial 永远是
+ *        [稳定前缀][未稳定尾部]，已冻结部分不会被后续解码改写；
+ *        句末仍由 VAD 判定，那时对整个句子重跑一次整窗解码并推 final。
+ *
+ *   4. 清洗文本（剥特殊标签、压空白），再跑一遍纯 C 的反幻觉/死循环过滤
+ *      （whispr_suppress_hallucinations），空串不推送。
  *
  * 不变量：
  *   - 峰值内存有界：当前句最多 max_speech_ms（默认 15 s）+ pre-roll，
  *     超过就强制断句，绝不无限增长。
- *   - 结构体创建后热路径零分配（句子缓冲按需扩容到上限一次）。
+ *   - 结构体创建后热路径零分配（句子缓冲按需扩容到上限一次；
+ *     Local Agreement 的单元表也预分配）。
  *   - 所有时间戳都由 cum（累计喂入样点数）推导，不使用 wall clock，
  *     因此离线 WAV 转写与实时采集得到的时间轴行为完全一致。
  */
@@ -75,6 +89,16 @@ typedef void (*whispr_stream_event_fn)(void *ctx, const whispr_stream_event_t *e
  */
 #define WHISPR_STREAM_PRE_ROLL_MS 800
 
+/*
+ * 滑窗引擎（whisper）的强制断句上限。
+ *
+ * whisper 每 1.25 s 要把“当前句”整窗解码一次，而解码耗时随窗口长度线性
+ * 增长。15 s 窗口在 large-v3-turbo-q8_0 上单次约 1 s 以上，会追不上音频
+ * 到达速度；8 s 窗口能把单次解码稳定压在 1 s 以下。断句不影响音频完整性
+ * （final 送的是整段样点），只是把长独白切成 8 s 一段。
+ */
+#define WHISPR_STREAM_WHISPER_MAX_SPEECH_MS 8000
+
 typedef struct whispr_stream whispr_stream_t;
 
 /* 调度参数（一般不用改；单测用它把节奏调快） */
@@ -82,6 +106,11 @@ typedef struct {
     int partial_interval_ms;    /* 两次 partial 的最小间隔，0 = 900 */
     int min_partial_ms;         /* 短于此长度的句子不做 partial，0 = 400 */
     int pre_roll_ms;            /* 句子起点前保留的音频，0 = 300 */
+
+    /* ---- 以下只对 sliding_window 引擎（whisper）生效 ---- */
+    int window_step_ms;         /* 滑窗步长，0 = 1250（1.25 s） */
+    int la_holdback_ms;         /* Local Agreement 尾部禁提交距离，0 = 400 */
+    int la_cjk_holdback_units;  /* 中文尾部额外退回的单元数，0（=未设置）表示 2 */
 } whispr_stream_tuning_t;
 
 /*
@@ -127,6 +156,98 @@ size_t whispr_stream_pending_samples(const whispr_stream_t *s);
 
 /* 最近一次 final 的结束时间（毫秒）；没有则 0 */
 int64_t whispr_stream_last_end_ms(const whispr_stream_t *s);
+
+/* 当前调度策略是否走“整窗解码 + Local Agreement”（whisper） */
+bool whispr_stream_uses_sliding_window(const whispr_stream_t *s);
+
+/* ========================================================================
+ * Local Agreement（M3）
+ *
+ * 为什么需要：Whisper 每次解码整个窗口，窗口尾部（尤其是最后一个词）
+ * 天然不稳定 —— 同一个词的两种写法会在连续两轮之间闪烁。Local Agreement
+ * 用“连续两轮解码的最长公共前缀”作为稳定依据：只有两轮都出现的单元才可能
+ * 被提交；再加上两条安全阀：
+ *
+ *   1) 时间阀：单元距窗口尾部还不到 `holdback_ms`（默认 400 ms）就不提交，
+ *      因为那部分音频还没说完，换一轮解码可能就变了。
+ *   2) 中文阀：提交后的最后一个单元是汉字时，再退回 `cjk_holdback_units`
+ *      （默认 2）个单元。中文词多为双字，只提交到“关”就提交了“关键”的一半，
+ *      下一轮模型很可能给出“键”，于是前半句被腰斩。
+ *
+ * 单元（unit）的定义：
+ *   - 中文/日文：一个 UTF-8 字符（含中文标点）算一个单元；
+ *   - 拉丁文：一个以空白分隔的词算一个单元（大小写不敏感比较）。
+ * ======================================================================== */
+
+typedef struct whispr_la whispr_la_t;
+
+typedef struct {
+    int64_t holdback_ms;        /* 距窗口尾部不足该值的单元不提交；<=0 用默认 400 */
+    int     cjk_holdback_units; /* 中文尾部退回单元数；<0 用默认 2 */
+} whispr_la_config_t;
+
+typedef struct {
+    const char *text;            /* 本轮窗口的完整解码文本（已清洗） */
+    int64_t     window_end_ms;   /* 本轮窗口的尾部时间点 */
+    /*
+     * 可选的逐单元结束时间（长度 >= 文本单元数；同一时间轴）。
+     * NULL 时用“窗口语音跨度线性外推”：把单元按字节长度均匀铺在
+     * [window_end_ms - span_ms, window_end_ms] 上。whisper 引擎给了
+     * 段级/词级时间戳时，调用方可以直接把词时间整理成这个数组。
+     */
+    const int64_t *unit_end_ms;
+    size_t         unit_end_count;
+    int64_t        span_ms;      /* 线性外推时窗口内语音跨越的毫秒数；<=0 表示无法外推 */
+} whispr_la_decode_t;
+
+typedef struct {
+    const char *stable;         /* 累计稳定前缀（LA 内部缓冲，下次 feed 前有效） */
+    size_t      stable_len;
+    int64_t     stable_end_ms;  /* 稳定前缀末单元的时间；未知 = -1 */
+    size_t      committed_units;
+    bool        grew;           /* 本轮是否新提交了单元 */
+} whispr_la_result_t;
+
+whispr_la_t *whispr_la_create(const whispr_la_config_t *cfg);
+void whispr_la_destroy(whispr_la_t **la);
+
+/* 清空一轮句子：稳定前缀、上一轮解码全部丢掉（句子边界处调用） */
+void whispr_la_reset(whispr_la_t *la);
+
+/*
+ * 喂一轮窗口解码结果，计算稳定前缀。
+ * 返回 WHISPR_OK / WHISPR_ERR_INVALID_ARG / WHISPR_ERR_OOM。
+ * 稳定性单调：已经提交过的前缀不会被后续轮次改短（最多保持不变）。
+ */
+whispr_error_t whispr_la_feed(whispr_la_t *la, const whispr_la_decode_t *dec,
+                              whispr_la_result_t *out);
+
+/*
+ * 组装 partial 文本：[已稳定的黑字前缀][本轮未稳定的灰字尾部]。
+ * 保证输出永远以最近一次的稳定前缀开头，不会因为模型改口而缩水。
+ * 返回写入字节数（不含 '\0'）。
+ */
+size_t whispr_la_compose(const whispr_la_t *la, char *out, size_t cap);
+
+/* ========================================================================
+ * 反幻觉 / 死循环抑制（纯 C，无第三方依赖，M3）
+ *
+ * Whisper 在静音、噪声、片尾处会吐出训练数据里的字幕/推广语，或者陷入
+ * 单元级复读（“的的的的的的”“yes yes yes yes”）。这个函数做四件事：
+ *
+ *   1) 整句就是一个已知静音幻觉（"Thank you." / "谢谢观看" /
+ *      "字幕由 Amara.org 社区提供" …）-> 整体丢弃，返回 0；
+ *   2) 句子里嵌着的常见片尾字幕/推广语整段剥除（含中文“请不吝点赞 订阅
+ *      转发 打赏支持明镜与点点栏目”与英文 “Subtitles by the Amara.org
+ *      community”）；
+ *   3) 单元级异常重复：同一单元连续超过 3 次、或 2~8 单元短语连续超过 3 次
+ *      -> 折成 2 次（正常叠词“对对”“哈哈哈”“yes yes”保留）；
+ *   4) 清理重复标点与多余空白，并去掉首尾空白。
+ *
+ * in / out 不可重叠（out 可与 in 是同一块内存以外的缓冲区，cap 足够即可）。
+ * 返回写入 out 的字节数（不含 '\0'）。
+ * ======================================================================== */
+size_t whispr_suppress_hallucinations(const char *in, char *out, size_t cap);
 
 #ifdef __cplusplus
 } /* extern "C" */
