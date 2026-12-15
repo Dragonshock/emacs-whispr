@@ -302,6 +302,102 @@ static whispr_error_t firered_init(whispr_asr_engine_t *self,
     return WHISPR_OK;
 }
 
+static bool fr_is_acronym(const char *w, size_t len)
+{
+    static const char *const kAcronyms[] = {
+        "ai", "api", "llm", "cpu", "gpu", "ram", "sql", "ipc", "ui", "url",
+        "http", "https", "json", "wav", "mp3", "sdk", "cli", "vad", "asr",
+        "glm", "usa", "us", "uk", "un", "nato", "eu", "ok", "id", "it",
+        NULL
+    };
+    if (len < 2 || len > 8) {
+        return false;
+    }
+    for (size_t i = 0; kAcronyms[i] != NULL; i++) {
+        if (strlen(kAcronyms[i]) == len && strncmp(w, kAcronyms[i], len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * FireRedASR-2 zh_en tokens.txt 中的英文子词全为大写，因此模型直接解码出
+ * 全大写英文（如 "WE SHOULD DO THAT."）。若整段处于全大写模式（含至少 4 个
+ * 大写字母且 0 个小写字母），在标点恢复后将其规范化为自然句首大写 + 小写，
+ * 并保留独立人称代词 "I"（含 I'm/I've/I'll/I'd）与常见缩略词。
+ */
+static void fr_normalize_allcaps_english(char *text)
+{
+    if (text == NULL || text[0] == '\0') {
+        return;
+    }
+    size_t upper = 0, lower = 0;
+    for (size_t i = 0; text[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c >= 'A' && c <= 'Z') upper++;
+        else if (c >= 'a' && c <= 'z') lower++;
+    }
+    if (upper < 4 || lower > 0) {
+        return;
+    }
+
+    for (size_t i = 0; text[i] != '\0'; i++) {
+        if (text[i] >= 'A' && text[i] <= 'Z') {
+            text[i] = (char)(text[i] - 'A' + 'a');
+        }
+    }
+
+    bool cap_next = true;
+    size_t n = strlen(text);
+    for (size_t i = 0; i < n; ) {
+        unsigned char c = (unsigned char)text[i];
+        if (c >= 'a' && c <= 'z') {
+            size_t j = i;
+            while (j < n && text[j] >= 'a' && text[j] <= 'z') {
+                j++;
+            }
+            size_t wlen = j - i;
+            bool prev_alpha = (i > 0 && ((text[i - 1] >= 'a' && text[i - 1] <= 'z')
+                                         || (text[i - 1] >= 'A' && text[i - 1] <= 'Z')
+                                         || text[i - 1] == '\''));
+            bool next_is_apostrophe_suffix = (j < n && text[j] == '\''
+                && (strncmp(text + j, "'m", 2) == 0 || strncmp(text + j, "'ve", 3) == 0
+                    || strncmp(text + j, "'ll", 3) == 0 || strncmp(text + j, "'d", 2) == 0));
+            bool next_word_boundary = (j >= n || !(text[j] >= 'a' && text[j] <= 'z'));
+
+            if (!prev_alpha && wlen == 1 && text[i] == 'i'
+                && (next_word_boundary && (text[j] != '\'' || next_is_apostrophe_suffix))) {
+                text[i] = 'I';
+            } else if (!prev_alpha && fr_is_acronym(text + i, wlen)
+                       && (j >= n || text[j] != '\'')) {
+                for (size_t k = i; k < j; k++) {
+                    text[k] = (char)(text[k] - 'a' + 'A');
+                }
+            } else if (cap_next) {
+                text[i] = (char)(text[i] - 'a' + 'A');
+            }
+            cap_next = false;
+            i = j;
+            continue;
+        }
+        if (c == '.' || c == '!' || c == '?') {
+            cap_next = true;
+        } else if (c == 0xE3 && i + 2 < n && (unsigned char)text[i + 1] == 0x80
+                   && (unsigned char)text[i + 2] == 0x82) { /* 。 */
+            cap_next = true;
+            i += 3;
+            continue;
+        } else if (c == 0xEF && i + 2 < n && (unsigned char)text[i + 1] == 0xBC
+                   && ((unsigned char)text[i + 2] == 0x9F || (unsigned char)text[i + 2] == 0x81)) { /* ？ ！ */
+            cap_next = true;
+            i += 3;
+            continue;
+        }
+        i++;
+    }
+}
+
 static whispr_error_t firered_transcribe(whispr_asr_engine_t *self,
                                          const float *samples, size_t n_samples,
                                          int sample_rate,
@@ -352,9 +448,10 @@ static whispr_error_t firered_transcribe(whispr_asr_engine_t *self,
                              sizeof(with_punct)) == WHISPR_OK
             && with_punct[0] != '\0') {
             snprintf(filtered, sizeof(filtered), "%s", with_punct);
-            len = strlen(filtered);
         }
     }
+    fr_normalize_allcaps_english(filtered);
+    len = strlen(filtered);
 
     if (len > 0) {
         char *copy = (char *)malloc(len + 1);

@@ -95,6 +95,88 @@ bool whispr_punct_loaded(const whispr_punct_t *p)
     return p != NULL && p->impl != NULL;
 }
 
+/* 判断字符串中是否包含 CJK 汉字（U+4E00..U+9FFF） */
+static bool has_cjk_hanzi(const char *s)
+{
+    if (s == NULL) {
+        return false;
+    }
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p != '\0') {
+        if (*p >= 0xE4 && *p <= 0xE9 && p[1] != '\0' && p[2] != '\0') {
+            unsigned cp = ((unsigned)(p[0] & 0x0F) << 12)
+                        | (((unsigned)p[1] & 0x3F) << 6)
+                        | ((unsigned)p[2] & 0x3F);
+            if (cp >= 0x4E00 && cp <= 0x9FFF) {
+                return true;
+            }
+            p += 3;
+        } else if (*p < 0x80) {
+            p++;
+        } else if ((*p & 0xE0) == 0xC0 && p[1] != '\0') {
+            p += 2;
+        } else if ((*p & 0xF0) == 0xE0 && p[1] != '\0' && p[2] != '\0') {
+            p += 3;
+        } else if ((*p & 0xF8) == 0xF0 && p[1] != '\0' && p[2] != '\0' && p[3] != '\0') {
+            p += 4;
+        } else {
+            p++;
+        }
+    }
+    return false;
+}
+
+/* 纯英文文本时，把 CT-Transformer 插入的全角中文标点转为英文半角标点+空格 */
+static void normalize_pure_english_punct(char *buf, size_t cap)
+{
+    if (buf == NULL || buf[0] == '\0' || has_cjk_hanzi(buf)) {
+        return;
+    }
+    char tmp[WHISPR_TEXT_MAX * 4];
+    if (cap > sizeof(tmp)) {
+        cap = sizeof(tmp);
+    }
+    size_t o = 0;
+    const unsigned char *p = (const unsigned char *)buf;
+    while (*p != '\0' && o + 3 < cap) {
+        char ascii = 0;
+        size_t adv = 0;
+        if (p[0] == 0xEF && p[1] == 0xBC && p[2] == 0x8C) {        /* ， */
+            ascii = ','; adv = 3;
+        } else if (p[0] == 0xE3 && p[1] == 0x80 && p[2] == 0x81) { /* 、 */
+            ascii = ','; adv = 3;
+        } else if (p[0] == 0xE3 && p[1] == 0x80 && p[2] == 0x82) { /* 。 */
+            ascii = '.'; adv = 3;
+        } else if (p[0] == 0xEF && p[1] == 0xBC && p[2] == 0x9F) { /* ？ */
+            ascii = '?'; adv = 3;
+        } else if (p[0] == 0xEF && p[1] == 0xBC && p[2] == 0x81) { /* ！ */
+            ascii = '!'; adv = 3;
+        } else if (p[0] == 0xEF && p[1] == 0xBC && p[2] == 0x9A) { /* ： */
+            ascii = ':'; adv = 3;
+        }
+        if (ascii != 0) {
+            while (o > 0 && tmp[o - 1] == ' ') {
+                o--;
+            }
+            tmp[o++] = ascii;
+            p += adv;
+            while (*p == ' ') {
+                p++;
+            }
+            if (*p != '\0' && o + 1 < cap) {
+                tmp[o++] = ' ';
+            }
+            continue;
+        }
+        tmp[o++] = (char)(*p++);
+    }
+    while (o > 0 && tmp[o - 1] == ' ') {
+        o--;
+    }
+    tmp[o] = '\0';
+    memcpy(buf, tmp, o + 1);
+}
+
 whispr_error_t whispr_punct_add(const whispr_punct_t *p, const char *in,
                                 char *out, size_t cap)
 {
@@ -103,6 +185,7 @@ whispr_error_t whispr_punct_add(const whispr_punct_t *p, const char *in,
     }
     if (p == NULL || p->impl == NULL || in == NULL || in[0] == '\0') {
         copy_text(out, cap, in);
+        normalize_pure_english_punct(out, cap);
         return WHISPR_OK;
     }
 
@@ -115,6 +198,7 @@ whispr_error_t whispr_punct_add(const whispr_punct_t *p, const char *in,
     if (res != NULL) {
         SherpaOfflinePunctuationFreeText(res);
     }
+    normalize_pure_english_punct(out, cap);
     return WHISPR_OK;
 }
 
