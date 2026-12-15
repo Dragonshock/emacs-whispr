@@ -17,8 +17,10 @@ M-x whispr-meeting  →  一边开会一边出现 [00:12:34] [我] ……  →  
 | --- | --- |
 | 实时听写 | `M-x whispr-dictate` 在当前缓冲区光标处开口说话，文字无缝插进正文 |
 | 会议转写 | `M-x whispr-meeting` 独立 org 缓冲区，`[我]` / `[对方]` 区分，双电平条 |
+| 多说话人 | CAM++ 声纹在线聚类（`[发言人 1]` / `[发言人 2]` …），`C-c C-r` / `M-x whispr-meeting-rename-speaker` 改名并可选注册声纹到 `~/.whispr/voiceprints/` |
 | 原声回放 | 会议段落上 `RET` / `C-c C-o` 从该句秒数回听原声（ffplay 精准跳转） |
-| 双引擎 | SenseVoice（默认，中英混说）与 whisper.cpp（大模型高精度，Metal GPU） |
+| 三引擎 | FireRedASR-2（V2 推荐：480ms 流式预览 + 中英定稿 + 标点 + 声纹聚类）、SenseVoice（默认，中英混说）、whisper.cpp（大模型高精度，Metal GPU） |
+| V2 增强 | GTCRN 神经降噪 VAD 侧链、统一热词表文件、实时微批 LLM 纠错（可选，默认关闭） |
 | 离线转写 | `M-x whispr-transcribe-file` 把 WAV/MP3/FLAC 转成带时间戳的文字 |
 | 历史库 | Emacs 31 内置 `sqlite3`，WAL + FTS5，`M-x whispr-history` / `M-x whispr-search` |
 | AI 纪要 | Elisp 原生异步 SSE 流式（Ollama / OpenAI / Anthropic），实时写入缓冲区 |
@@ -56,10 +58,31 @@ bash scripts/fetch-deps.sh        # 下载到 third_party/，不装进系统
 bash scripts/fetch-models.sh                 # Silero VAD + SenseVoice-Small INT8
 bash scripts/fetch-models.sh --whisper       # 额外下载 whisper large-v3-turbo（约 834 MB）
 bash scripts/fetch-models.sh --whisper-tiny  # 轻量 whisper（约 75 MB，CI / 试水用）
+bash scripts/fetch-models.sh --v2            # 额外下载全部 V2 模型（降噪/流式预览/FireRedASR-2/标点/声纹）
+# 也可以只下载 V2 中的某一项：
+bash scripts/fetch-models.sh --denoiser      # GTCRN 降噪
+bash scripts/fetch-models.sh --streaming     # 480ms 流式 Zipformer 中英预览
+bash scripts/fetch-models.sh --firered       # FireRedASR-2 中英高精度定稿
+bash scripts/fetch-models.sh --punct         # CT-Transformer 中英标点恢复
+bash scripts/fetch-models.sh --speaker       # 3D-Speaker CAM++ 声纹识别
 ```
 
 默认落在 `~/.whispr/models/`，可用 `--models-dir` 或 `WHISPR_MODELS_DIR` 改路径；
-国内网络可先 `export HF_ENDPOINT=https://hf-mirror.com`。
+国内网络可先 `export HF_ENDPOINT=https://hf-mirror.com`。默认模型与 V2 模型路径：
+
+| 路径 | 内容 |
+| --- | --- |
+| `~/.whispr/models/silero_vad.onnx` | Silero VAD |
+| `~/.whispr/models/sense-voice/` | SenseVoice-Small INT8 |
+| `~/.whispr/models/whisper/ggml-large-v3-turbo-q8_0.bin` / `ggml-tiny.bin` | whisper.cpp 模型（`--whisper` / `--whisper-tiny`） |
+| `~/.whispr/models/denoiser/gtcrn_simple.onnx` | GTCRN 神经降噪（`--denoiser` / `--v2`） |
+| `~/.whispr/models/streaming-zh-en/` | 480ms 流式 Zipformer 中英预览（`--streaming` / `--v2`） |
+| `~/.whispr/models/firered-asr2/` | FireRedASR-2 中英定稿（`--firered` / `--v2`） |
+| `~/.whispr/models/punct-zh-en/` | CT-Transformer 中英标点恢复（`--punct` / `--v2`） |
+| `~/.whispr/models/speaker/campplus_zh_en.onnx` | CAM++ 声纹模型（`--speaker` / `--v2`） |
+| `~/.whispr/voiceprints/*.vec` | 通过 `C-c C-r` 注册的说话人声纹（按人名保存） |
+
+`--force` 可强制重新下载；下载缓存落在 `<models-dir>/.cache/`。
 
 ### 3. 编译
 
@@ -96,10 +119,22 @@ bash scripts/install-helper.sh
   :load-path "~/.emacs.d/site-lisp/emacs-whispr/lisp"  ; 换成你 clone 下来的仓库里的 lisp/ 目录
   :custom
   ;; —— ASR 引擎：改这一个字符串就能切换 ——
-  ;; "sensevoice"（默认，快，中英混说） / "whisper"（large-v3-turbo，更准更慢，Metal GPU）
+  ;; "sensevoice"（默认，快，中英混说）
+  ;; "firered"（V2 推荐：480ms 流式预览 + FireRedASR-2 定稿 + 标点 + 多说话人聚类）
+  ;; "whisper"（large-v3-turbo，更准更慢，Metal GPU）
   (whispr-engine "sensevoice")
+  ;; `whispr-meeting-create' 未显式传 engine 时使用的会议默认引擎
+  (whispr-meeting-engine "sensevoice")
   (whispr-language "auto")                             ; "zh" / "en" / "auto"
   (whispr-hotwords '("张三" "Kubernetes" "Emacs"))     ; 术语表，提升专名识别
+  ;; 统一热词表文件（默认 ~/.whispr/hotwords.txt；忽略 # 注释与空行，
+  ;; 支持逗号/顿号/换行分隔，自动与 whispr-hotwords 合并去重）
+  (whispr-hotwords-file (expand-file-name "~/.whispr/hotwords.txt"))
+
+  ;; —— 会议实时微批 LLM 纠错（默认关闭；复用下面的 whispr-llm-* 配置）——
+  (whispr-live-refine nil)
+  (whispr-live-refine-batch-size 4)                    ; 每攒够 4 条定稿触发一批
+  (whispr-live-refine-idle-seconds 6.0)                ; 空闲 6 秒自动冲刷剩余段落
 
   ;; —— 会议：同时录对方（电脑系统音频），并写整场混音 WAV 供回听 ——
   (whispr-meeting-system-audio t)
@@ -122,9 +157,11 @@ bash scripts/install-helper.sh
   (global-set-key (kbd "C-c s") #'whispr-search))
 ```
 
-想换引擎只改 `whispr-engine` 一处（`"sensevoice"` ⇄ `"whisper"`），记得先用
-`bash scripts/fetch-models.sh --whisper` 把 whisper 模型下好；两个引擎可以在不同次
-`M-x whispr-meeting` 之间自由来回切。
+想换引擎只改 `whispr-engine` 一处（`"sensevoice"` ⇄ `"firered"` ⇄ `"whisper"`），
+记得先下好对应模型：V2 引擎用 `bash scripts/fetch-models.sh --v2`（或至少
+`--firered --punct --streaming --speaker`），whisper 用 `--whisper` / `--whisper-tiny`；
+三个引擎可以在不同次 `M-x whispr-meeting` 之间自由来回切。`whispr-meeting-engine`
+是直接调用 `whispr-meeting-create` 且未传引擎参数时的默认引擎。
 
 换成云端或自建网关，只需改 `whispr-llm-*` 那一组：
 
@@ -163,6 +200,7 @@ bash scripts/install-helper.sh
 | 转写正文（元信息 + 逐句时间戳/说话人） | 点「停止」（`C-c C-s` / `M-x whispr-stop`）收尾时整场归档 | `~/.whispr/whispr.db` 的 `sessions` 表（会话行）+ `segments` 表（每句一行） |
 | AI 会议纪要 | `C-c C-g` 流式生成结束（或 `C-c C-k` 中断，保留已生成部分）时 | 同库 `sessions` 表按模板分列：`summary_meeting`（会议纪要）/ `summary_brief`（要点速览）/ `summary_polish`（口语润色） |
 | 原始混音录音（麦克风 + 系统音频） | 会议开始即开写，默认开启（`whispr-meeting-save-audio` = t） | `~/.whispr/audio/YYYYMMDD_HHMMSS.wav`（16 kHz 单声道，路径同时记进 `sessions.audio_path`） |
+| 说话人声纹 | 在会议缓冲区按 `C-c C-r` 改名并确认保存声纹时 | `~/.whispr/voiceprints/<人名>.vec`（下次会议自动比对识别；已有关联会话时改名同步写库） |
 
 要点：
 
@@ -188,8 +226,10 @@ bash scripts/install-helper.sh
 | `M-x whispr-toggle-mute` | 热静音/恢复麦克风（对方声音与时钟继续） |
 | `M-x whispr-toggle-system-audio-mute` | 热静音/恢复电脑系统音频 |
 | `M-x whispr-transcribe-file` | 离线转写本地音频文件，逐句带时间戳写入缓冲区 |
+| `M-x whispr-meeting-rename-speaker` | 给当前会议中的说话人改名，可选同时注册声纹到 `~/.whispr/voiceprints/` |
 | `M-x whispr-summary-generate` | 流式生成 AI 纪要（会议纪要 / 要点速览 / 口语润色） |
 | `M-x whispr-summary-abort` | 中断正在进行的流式生成（保留已生成部分） |
+| `M-x whispr-refine-flush` | 立即发送当前积压的实时微批 LLM 纠错（需开启 `whispr-live-refine`） |
 | `M-x whispr-export` | 导出当前会议或历史会话为 org / md / txt / srt |
 | `M-x whispr-history` | 列出历史会议 |
 | `M-x whispr-search` | 全库全文检索，`RET` 跳回命中那一句 |
@@ -208,6 +248,7 @@ bash scripts/install-helper.sh
 | `C-c C-e` | 导出 |
 | `C-c C-h` | 打开历史库 |
 | `RET` / `C-c C-o` | 回放光标所在句的原声（再按一次停止） |
+| `C-c C-r` | 给光标处说话人改名，可选同时保存声纹到 `~/.whispr/voiceprints/` |
 
 ### 历史列表 / 搜索结果
 
@@ -251,6 +292,8 @@ emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-buffer.el \
       -f ert-run-tests-batch-and-exit
 emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-storage-summary.el \
       -f ert-run-tests-batch-and-exit
+emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-v2.el \
+      -f ert-run-tests-batch-and-exit
 
 # 字节编译门禁（零警告）
 emacs --batch -L lisp --eval '(setq byte-compile-error-on-warn t)' \
@@ -259,6 +302,11 @@ rm -f lisp/*.elc
 
 # C 内核离线单测
 ctest --test-dir build --output-on-failure
+
+# ASan + UBSan 构建与 CTest
+cmake -B build-asan -G Ninja -DWHISPR_ENABLE_ASAN=ON
+cmake --build build-asan
+ctest --test-dir build-asan --output-on-failure
 ```
 
 ---
@@ -277,7 +325,8 @@ code-root/emacs-whispr/
 │   ├── whispr-meeting.el   会议缓冲区、原声回放、多格式导出渲染
 │   ├── whispr-storage.el   SQLite + FTS5 历史库
 │   ├── whispr-summary.el   Async SSE 流式 AI 纪要
-│   └── tests/              ERT 回归
+│   ├── whispr-refine.el    实时微批 LLM 纠错（可选）
+│   └── tests/              ERT 回归（含 test-whispr-v2.el）
 └── third_party/        脚本拉取的固定版本依赖（不入 git）
 ```
 

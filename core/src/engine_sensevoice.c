@@ -73,6 +73,56 @@ size_t whispr_asr_clean_text(const char *in, char *out, size_t cap)
             i += 1;             /* 残缺标签只吃掉 '<' */
             continue;
         }
+        /* FireRedASR-2 会把句首特殊 token 原样带出（例如 "< sil >"），
+         * 归一化内部空白后丢弃已知纯 ASCII 特殊 token，避免纯静音断句落成
+         * "< sil >。" 这类正文，也不误删普通文本里的 "< b" / "<3"。 */
+        if (in[i] == '<') {
+            size_t j = i + 1;
+            char token[24];
+            size_t to = 0;
+            bool ascii_token = true;
+            while (j < i + 24 && in[j] != '\0') {
+                unsigned char c = (unsigned char)in[j];
+                if (c == '>') {
+                    break;
+                }
+                if (c == ' ' || c == '\t') {
+                    j++;
+                    continue;
+                }
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                      || (c >= '0' && c <= '9') || c == '_')) {
+                    ascii_token = false;
+                    break;
+                }
+                if (to + 1 >= sizeof(token)) {
+                    ascii_token = false;
+                    break;
+                }
+                token[to++] = (char)(c >= 'A' && c <= 'Z'
+                                         ? c - 'A' + 'a' : c);
+                j++;
+            }
+            if (ascii_token && to > 0 && in[j] == '>') {
+                token[to] = '\0';
+                static const char *const kSpecial[] = {
+                    "sil", "unk", "blank", "pad", "sos", "eos",
+                    "unk_lang", "predict_lid", "not_predict_lid",
+                    "zh", "en", "zh_en", "yue", NULL,
+                };
+                bool special = false;
+                for (size_t k = 0; kSpecial[k] != NULL; k++) {
+                    if (strcmp(token, kSpecial[k]) == 0) {
+                        special = true;
+                        break;
+                    }
+                }
+                if (special) {
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
         /* ▁ (e2 96 81) -> 空格 */
         if ((unsigned char)in[i] == 0xE2 && (unsigned char)in[i + 1] == 0x96
             && (unsigned char)in[i + 2] == 0x81) {

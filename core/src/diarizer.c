@@ -28,11 +28,19 @@
 #define DIAR_VEC_MAGIC           "WHSPVEC1"
 #define DIAR_VEC_MAGIC_LEN       8
 #define DIAR_VEC_HEADER_LEN      16
-#define DIAR_LONG_MIN_SEC        0.8
+/*
+ * 声纹阈值（3D-Speaker CAM++ / 16 kHz 中文会议实测标定）：
+ *   - 建立新簇至少需要 3.0 s 连续语音（含 ASR 静音垫后实际更宽），
+ *     避免 1 秒级应答/噪声/语气词把同一人碎成大量 spk 簇；
+ *   - 会话簇余弦阈值 0.45：CAM++ 同人跨句常见 0.45~0.85，不同人通常
+ *     < 0.35；比旧值 0.55 更不容易把同一人的长独白拆成两簇；
+ *   - 短句只归入高置信簇（>= 0.40），否则沿用上一位说话人，绝不新建簇。
+ */
+#define DIAR_LONG_MIN_SEC        3.0
 #define DIAR_SHORT_MARGIN_SEC    0.0
 #define DIAR_PRINT_THRESHOLD     0.62
-#define DIAR_CLUSTER_THRESHOLD   0.55
-#define DIAR_SHORT_THRESHOLD     0.45
+#define DIAR_CLUSTER_THRESHOLD   0.45
+#define DIAR_SHORT_THRESHOLD     0.40
 #define DIAR_NORM_EPS            1e-6
 
 typedef struct {
@@ -786,7 +794,7 @@ whispr_error_t whispr_diarizer_identify(whispr_diarizer_t *d,
     whispr_error_t erc = extract_embedding_locked(d, samples, n_samples,
                                                    sample_rate, d->emb_scratch);
     if (erc != WHISPR_OK) {
-        /* 极短片段在特征提取器尚未 ready 时并非错误：按短句规则回退 */
+        /* 短片段在特征提取器尚未 ready 时并非错误：按短句规则回退 */
         if (dur_sec < DIAR_LONG_MIN_SEC) {
             if (d->last_speaker[0] == '\0') {
                 copy_str(d->last_speaker, sizeof(d->last_speaker), fallback);
@@ -888,7 +896,7 @@ whispr_error_t whispr_diarizer_identify(whispr_diarizer_t *d,
         return WHISPR_OK;
     }
 
-    /* ---- 短句（dur_sec < 0.8s）：绝不新建簇 ---- */
+    /* ---- 短句（dur_sec < 3.0s）：绝不新建簇 ---- */
     double bcos = -1.0;
     int bi = best_cluster_locked(d, emb, &bcos);
     if (bi >= 0 && bcos >= DIAR_SHORT_THRESHOLD) {

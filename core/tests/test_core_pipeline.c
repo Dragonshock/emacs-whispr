@@ -835,6 +835,16 @@ static void test_clean_text(void)
     whispr_asr_clean_text("<|zh 乱码", out, sizeof(out));
     CHECK(strcmp(out, "|zh 乱码") == 0);
 
+    /* FireRedASR-2 静音特殊 token：含/不含空格都要剥掉，正常 "< b" 保留 */
+    whispr_asr_clean_text("< sil >", out, sizeof(out));
+    CHECK_EQ_INT(strlen(out), 0);
+    whispr_asr_clean_text("你好< sil >世界", out, sizeof(out));
+    CHECK(strcmp(out, "你好世界") == 0);
+    whispr_asr_clean_text("<sil> 测试 <UNK>", out, sizeof(out));
+    CHECK(strcmp(out, "测试") == 0);
+    whispr_asr_clean_text("x < y", out, sizeof(out));
+    CHECK(strcmp(out, "x < y") == 0);
+
     CHECK_EQ_INT(whispr_asr_clean_text("", out, sizeof(out)), 0);
     CHECK_EQ_INT(whispr_asr_clean_text(NULL, out, sizeof(out)), 0);
 
