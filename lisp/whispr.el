@@ -268,11 +268,8 @@ TRANSPORT 为 nil 时用 `whispr-ipc-transport'；不过非交互（`emacs
                'stdio
              whispr-ipc-transport)))))
 
-(defun whispr--start-params (audio &optional mode)
-  "构造 start 命令的参数；AUDIO 为 nil 时不带 `save_audio_path'。
-
-MODE 为 `meeting' 且 `whispr-meeting-system-audio' 非 nil 时请求系统
-音频内录（混音在核心 mixer 里完成）。"
+(defun whispr--hotword-params ()
+  "构造热词相关参数：合并后的 `:hotwords' 向量与可读的 `:hotwords_file'。"
   (let* ((hotwords (whispr-collect-hotwords))
          (hotwords-file (and (stringp whispr-hotwords-file)
                              (not (string-empty-p whispr-hotwords-file))
@@ -281,21 +278,28 @@ MODE 为 `meeting' 且 `whispr-meeting-system-audio' 非 nil 时请求系统
                              (file-readable-p hotwords-file)
                              (not (file-directory-p hotwords-file))
                              hotwords-file)))
-    (append (list :engine whispr-engine :lang whispr-language
-                  :system_audio (if (and (eq mode 'meeting)
-                                         whispr-meeting-system-audio)
-                                    t :false)
-                  :streaming_preview (if whispr-streaming-preview t :false))
-            (when hotwords
+    (append (when hotwords
               ;; `json-serialize' 只把 vector 序列化为 JSON 数组，
               ;; Lisp 列表会被当成 alist/plist 而报错。
               (list :hotwords (vconcat hotwords)))
             (when hotwords-file
-              (list :hotwords_file hotwords-file))
-            (when (and whispr-mic-uid (not (string-empty-p whispr-mic-uid)))
-              (list :mic_uid whispr-mic-uid))
-            (when audio
-              (list :save_audio_path audio)))))
+              (list :hotwords_file hotwords-file)))))
+
+(defun whispr--start-params (audio &optional mode)
+  "构造 start 命令的参数；AUDIO 为 nil 时不带 `save_audio_path'。
+
+MODE 为 `meeting' 且 `whispr-meeting-system-audio' 非 nil 时请求系统
+音频内录（混音在核心 mixer 里完成）。"
+  (append (list :engine whispr-engine :lang whispr-language
+                :system_audio (if (and (eq mode 'meeting)
+                                       whispr-meeting-system-audio)
+                                  t :false)
+                :streaming_preview (if whispr-streaming-preview t :false))
+          (whispr--hotword-params)
+          (when (and whispr-mic-uid (not (string-empty-p whispr-mic-uid)))
+            (list :mic_uid whispr-mic-uid))
+          (when audio
+            (list :save_audio_path audio))))
 
 (defun whispr--next-audio-path (mode)
   "按 MODE 决定这次会话的原声路径；不保存原声时返回 nil。
@@ -631,7 +635,8 @@ C-c C-h 打开历史库。"
 (defun whispr-transcribe-file (file &optional buffer)
   "离线转写音频 FILE，把每一段结果写进 BUFFER（默认新建一个）并返回 BUFFER。
 
-走的是和实时采集完全相同的 VAD + ASR 管线，只是音频来自文件而不是麦克风。
+走的是和实时采集完全相同的 VAD + ASR 管线（遵循 `whispr-engine'、
+`whispr-language' 与热词配置），只是音频来自文件而不是麦克风。
 结果按 `- [HH:MM:SS] [我/对方] 文本' 逐句写入，并带上 `whispr-start'、
 `whispr-end'、`whispr-speaker'、`whispr-seg-id'、`whispr-audio' 属性。
 
@@ -672,8 +677,13 @@ BUFFER 非 nil 时只往它末尾追加，不改变它的主模式与已有内�
                      whispr-ipc-events-functions)))
           (unless (whispr-ipc-connected-p)
             (whispr-connect))
-          (setq reply (whispr-ipc-call "transcribe_file" (list :path file)
-                                       whispr-transcribe-timeout))
+          (setq reply (whispr-ipc-call
+                       "transcribe_file"
+                       (append (list :path file
+                                     :engine whispr-engine
+                                     :lang whispr-language)
+                               (whispr--hotword-params))
+                       whispr-transcribe-timeout))
           (unless (equal (plist-get reply :ev) "status")
             (error "whispr：转写失败（%s）"
                    (or (plist-get reply :message)

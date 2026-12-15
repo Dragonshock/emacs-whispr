@@ -32,6 +32,10 @@ typedef struct {
     char  encoder_path[WHISPR_PATH_MAX];
     char  decoder_path[WHISPR_PATH_MAX];
     char  tokens_path[WHISPR_PATH_MAX];
+    /* 英文粘连修复用的系统词典（懒加载，仅出现超长 ASCII 词时才读取） */
+    char **dict_words;
+    size_t dict_count;
+    bool   dict_loaded;
 } firered_impl_t;
 
 #define FR_DEBUG(...)                                                           \
@@ -398,6 +402,392 @@ static void fr_normalize_allcaps_english(char *text)
     }
 }
 
+/* ============================== 英文粘连修复 ============================== */
+
+/*
+ * FireRedASR-2 偶发把整句英文解码成单个无空格串（例如
+ * "STRENGTHENTHEPARTNERSHIPSBETWEEN"）。这里对超长 ASCII 字母串用本机
+ * 系统词典（macOS 自带 /usr/share/dict/words，其次 web2）做最小词数动态
+ * 规划切分）；正常长单词（词典里已有）保持不动。词典仅在首次遇到超长
+ * 串时懒加载，并随引擎销毁释放，纯 ASCII 热路径不触碰文件系统。
+ */
+static int fr_cmp_str_ptr(const void *a, const void *b)
+{
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+static void fr_dict_free(firered_impl_t *impl)
+{
+    if (impl == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < impl->dict_count; i++) {
+        free(impl->dict_words[i]);
+    }
+    free(impl->dict_words);
+    impl->dict_words = NULL;
+    impl->dict_count = 0;
+    impl->dict_loaded = false;
+}
+
+static bool fr_dict_load(firered_impl_t *impl)
+{
+    if (impl == NULL) {
+        return false;
+    }
+    if (impl->dict_loaded) {
+        return impl->dict_count > 0;
+    }
+    impl->dict_loaded = true;
+
+    static const char *const kPaths[] = {
+        "/usr/share/dict/words",
+        "/usr/share/dict/web2",
+        NULL,
+    };
+    FILE *fp = NULL;
+    for (size_t i = 0; kPaths[i] != NULL; i++) {
+        fp = fopen(kPaths[i], "r");
+        if (fp != NULL) {
+            break;
+        }
+    }
+    if (fp == NULL) {
+        return false;
+    }
+
+    char **words = NULL;
+    size_t count = 0;
+    size_t cap = 0;
+    char line[256];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        size_t n = strcspn(line, "\r\n");
+        size_t start = 0;
+        while (start < n && (line[start] == ' ' || line[start] == '\t')) {
+            start++;
+        }
+        while (n > start && (line[n - 1] == ' ' || line[n - 1] == '\t')) {
+            n--;
+        }
+        size_t len = n - start;
+        if (len == 0 || len >= 128) {
+            continue;
+        }
+        bool alpha = true;
+        char word[128];
+        for (size_t j = 0; j < len; j++) {
+            unsigned char c = (unsigned char)line[start + j];
+            if (c >= 'A' && c <= 'Z') {
+                c = (unsigned char)(c - 'A' + 'a');
+            } else if (!(c >= 'a' && c <= 'z')) {
+                alpha = false;
+                break;
+            }
+            word[j] = (char)c;
+        }
+        if (!alpha) {
+            continue;
+        }
+        word[len] = '\0';
+        if (count == cap) {
+            size_t ncap = cap == 0 ? 4096 : cap * 2;
+            char **grown = (char **)realloc(words, ncap * sizeof(char *));
+            if (grown == NULL) {
+                for (size_t j = 0; j < count; j++) {
+                    free(words[j]);
+                }
+                free(words);
+                fclose(fp);
+                return false;
+            }
+            words = grown;
+            cap = ncap;
+        }
+        char *copy = (char *)malloc(len + 1);
+        if (copy == NULL) {
+            for (size_t j = 0; j < count; j++) {
+                free(words[j]);
+            }
+            free(words);
+            fclose(fp);
+            return false;
+        }
+        memcpy(copy, word, len + 1);
+        words[count++] = copy;
+    }
+    fclose(fp);
+
+    if (count == 0) {
+        free(words);
+        return false;
+    }
+    qsort(words, count, sizeof(char *), fr_cmp_str_ptr);
+    impl->dict_words = words;
+    impl->dict_count = count;
+    return true;
+}
+
+static bool fr_dict_contains(const firered_impl_t *impl,
+                             const char *w, size_t len)
+{
+    if (impl == NULL || impl->dict_count == 0 || len == 0 || len >= 128) {
+        return false;
+    }
+    char buf[128];
+    memcpy(buf, w, len);
+    buf[len] = '\0';
+    size_t lo = 0;
+    size_t hi = impl->dict_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int cmp = strcmp(buf, impl->dict_words[mid]);
+        if (cmp == 0) {
+            return true;
+        }
+        if (cmp < 0) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    return false;
+}
+
+/* 词典本身 + 常见屈折后缀（复数、过去式、进行时、副词/比较级） */
+static bool fr_english_word_known(const firered_impl_t *impl,
+                                  const char *w, size_t len)
+{
+    if (len == 0) {
+        return false;
+    }
+    if (len == 1) {
+        return w[0] == 'a' || w[0] == 'i';
+    }
+    if (fr_dict_contains(impl, w, len)) {
+        return true;
+    }
+    /* 少量不规则常用词（词典未收全时避免被拆成生僻碎片） */
+    static const char *const kIrregular[] = {
+        "paid", "said", "made", "done", "gone", "been", "was", "were",
+        "has", "had", "does", "did", "went", "took", "given", "taken",
+        "known", "shown", "seen", "found", "held", "kept", "left", "felt",
+        "told", "sold", "sent", "spent", "built", "brought", "bought",
+        "thought", "caught", "taught", "fought", "sought", "wrote",
+        "written", "spoke", "spoken", "broke", "broken", "chose", "chosen",
+        "drove", "driven", "ate", "eaten", "gave", "forgot", "forgotten",
+        "began", "begun", "ran", "swam", "sang", "sung", "came", "became",
+        "understood", "stood", "sat", "set", "put", "cut", "let", "met",
+        "read", "heard", "meant", "slept", NULL
+    };
+    if (len <= 16) {
+        for (size_t i = 0; kIrregular[i] != NULL; i++) {
+            if (strlen(kIrregular[i]) == len
+                && strncmp(kIrregular[i], w, len) == 0) {
+                return true;
+            }
+        }
+    }
+    if (len < 3 || len >= 128) {
+        return false;
+    }
+    /* 复数 / 三单 */
+    if (w[len - 1] == 's') {
+        if (fr_dict_contains(impl, w, len - 1)) {
+            return true;
+        }
+        if (len >= 5 && w[len - 2] == 'e'
+            && fr_dict_contains(impl, w, len - 2)) {
+            return true;
+        }
+        if (len >= 5 && w[len - 2] == 'e' && w[len - 3] == 'i') {
+            char cand[128];
+            memcpy(cand, w, len - 3);
+            cand[len - 3] = 'y';
+            cand[len - 2] = '\0';
+            if (fr_dict_contains(impl, cand, len - 2)) {
+                return true;
+            }
+        }
+    }
+    /* 过去式 / 过去分词（仅 -ed / -ied，不能把任意 d 结尾词当屈折） */
+    if (len >= 5 && w[len - 2] == 'e' && w[len - 1] == 'd') {
+        if (fr_dict_contains(impl, w, len - 2)) {
+            return true;
+        }
+        if (w[len - 3] == 'i') {
+            char cand[128];
+            memcpy(cand, w, len - 3);
+            cand[len - 3] = 'y';
+            cand[len - 2] = '\0';
+            if (fr_dict_contains(impl, cand, len - 2)) {
+                return true;
+            }
+        }
+    }
+    /* 进行时 */
+    if (len >= 5 && w[len - 3] == 'i' && w[len - 2] == 'n'
+        && w[len - 1] == 'g') {
+        if (fr_dict_contains(impl, w, len - 3)) {
+            return true;
+        }
+        char cand[128];
+        memcpy(cand, w, len - 3);
+        cand[len - 3] = 'e';
+        cand[len - 2] = '\0';
+        if (fr_dict_contains(impl, cand, len - 2)) {
+            return true;
+        }
+    }
+    /* -ly / -er / -est */
+    if (len >= 4 && w[len - 2] == 'l' && w[len - 1] == 'y'
+        && fr_dict_contains(impl, w, len - 2)) {
+        return true;
+    }
+    if (len >= 4 && w[len - 2] == 'e' && w[len - 1] == 'r'
+        && fr_dict_contains(impl, w, len - 2)) {
+        return true;
+    }
+    if (len >= 5 && w[len - 3] == 'e' && w[len - 2] == 's'
+        && w[len - 1] == 't'
+        && fr_dict_contains(impl, w, len - 3)) {
+        return true;
+    }
+    return false;
+}
+
+static bool fr_is_ascii_alpha(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+static void fr_split_long_english(firered_impl_t *impl, char *text)
+{
+    if (text == NULL || text[0] == '\0' || impl == NULL) {
+        return;
+    }
+    enum { LONG_WORD_LIMIT = 18, MAX_SEG_LEN = 127 };
+    bool need = false;
+    size_t run = 0;
+    for (size_t i = 0; text[i] != '\0'; i++) {
+        if (fr_is_ascii_alpha((unsigned char)text[i])) {
+            run++;
+            if ((int)run > LONG_WORD_LIMIT) {
+                need = true;
+                break;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    if (!need || !fr_dict_load(impl)) {
+        return;
+    }
+
+    char out[WHISPR_ASR_TEXT_MAX];
+    size_t o = 0;
+    for (size_t i = 0; text[i] != '\0' && o + 1 < sizeof(out); ) {
+        if (!fr_is_ascii_alpha((unsigned char)text[i])) {
+            out[o++] = text[i++];
+            continue;
+        }
+        size_t j = i;
+        while (fr_is_ascii_alpha((unsigned char)text[j])) {
+            j++;
+        }
+        size_t wl = j - i;
+        if ((int)wl <= LONG_WORD_LIMIT || wl > MAX_SEG_LEN) {
+            for (size_t k = i; k < j && o + 1 < sizeof(out); k++) {
+                out[o++] = text[k];
+            }
+            i = j;
+            continue;
+        }
+
+        char lower[128];
+        for (size_t k = 0; k < wl; k++) {
+            unsigned char c = (unsigned char)text[i + k];
+            lower[k] = (char)((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+        }
+        lower[wl] = '\0';
+
+        /* 整个串本身是合法英文单词就不拆（如超长技术/医学词） */
+        if (fr_dict_contains(impl, lower, wl)) {
+            for (size_t k = i; k < j && o + 1 < sizeof(out); k++) {
+                out[o++] = text[k];
+            }
+            i = j;
+            continue;
+        }
+
+        int best[128];
+        int prev[128];
+        for (size_t k = 0; k <= wl; k++) {
+            best[k] = 1000000;
+            prev[k] = -1;
+        }
+        best[0] = 0;
+        for (size_t end = 1; end <= wl; end++) {
+            for (size_t start = (end > 64 ? end - 64 : 0); start < end; start++) {
+                if (best[start] >= 1000000) {
+                    continue;
+                }
+                size_t len = end - start;
+                if (!fr_english_word_known(impl, lower + start, len)) {
+                    continue;
+                }
+                int cand = best[start] + 1;
+                if (cand < best[end]) {
+                    best[end] = cand;
+                    prev[end] = (int)start;
+                }
+            }
+        }
+        if (best[wl] <= 1 || prev[wl] < 0) {
+            for (size_t k = i; k < j && o + 1 < sizeof(out); k++) {
+                out[o++] = text[k];
+            }
+            i = j;
+            continue;
+        }
+
+        int cuts[129];
+        size_t nc = 0;
+        int pos = (int)wl;
+        while (pos > 0 && nc < sizeof(cuts) / sizeof(cuts[0])) {
+            cuts[nc++] = pos;
+            pos = prev[pos];
+            if (pos < 0) {
+                break;
+            }
+        }
+        if (pos != 0) {
+            for (size_t k = i; k < j && o + 1 < sizeof(out); k++) {
+                out[o++] = text[k];
+            }
+            i = j;
+            continue;
+        }
+        int start = 0;
+        for (size_t c = nc; c > 0; c--) {
+            int end = cuts[c - 1];
+            if (c != nc && o + 1 < sizeof(out)) {
+                out[o++] = ' ';
+            }
+            for (int k = start; k < end && o + 1 < sizeof(out); k++) {
+                out[o++] = text[i + (size_t)k];
+            }
+            start = end;
+        }
+        i = j;
+    }
+    if (o < sizeof(out)) {
+        out[o] = '\0';
+        memcpy(text, out, o + 1);
+    }
+}
+
 static whispr_error_t firered_transcribe(whispr_asr_engine_t *self,
                                          const float *samples, size_t n_samples,
                                          int sample_rate,
@@ -451,6 +841,7 @@ static whispr_error_t firered_transcribe(whispr_asr_engine_t *self,
         }
     }
     fr_normalize_allcaps_english(filtered);
+    fr_split_long_english(impl, filtered);
     len = strlen(filtered);
 
     if (len > 0) {
@@ -500,6 +891,7 @@ static void firered_destroy(whispr_asr_engine_t *self)
             SherpaOnnxDestroyOfflineRecognizer(impl->recognizer);
             impl->recognizer = NULL;
         }
+        fr_dict_free(impl);
         free(impl);
         self->impl = NULL;
     }

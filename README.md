@@ -1,5 +1,7 @@
 # emacs-whispr
 
+> 当前版本 **0.3.0**（V3）：FireRedASR-2 高精度定稿 + 480 ms 流式预览、停录自动断连释放内存、低 CPU 热路径与软断句。
+
 在 macOS（Apple Silicon）的 GNU Emacs 里**实时**把说话变成文字：麦克风 + 电脑系统音频
 双路采集，停顿自动定稿，中英混说，原声可回听，会议自动归档到本地 SQLite 并可用 AI
 生成中文会议纪要。核心是纯 C/C++/ObjC（零 Python），界面与业务逻辑全部在 Emacs Lisp。
@@ -19,8 +21,8 @@ M-x whispr-meeting  →  一边开会一边出现 [00:12:34] [我] ……  →  
 | 会议转写 | `M-x whispr-meeting` 独立 org 缓冲区，`[我]` / `[对方]` 区分，双电平条 |
 | 多说话人 | CAM++ 声纹在线聚类（`[发言人 1]` / `[发言人 2]` …），`C-c C-r` / `M-x whispr-meeting-rename-speaker` 改名并可选注册声纹到 `~/.whispr/voiceprints/` |
 | 原声回放 | 会议段落上 `RET` / `C-c C-o` 从该句秒数回听原声（ffplay 精准跳转） |
-| 三引擎 | FireRedASR-2（V2 推荐：480ms 流式预览 + 中英定稿 + 标点 + 声纹聚类）、SenseVoice（默认，中英混说）、whisper.cpp（大模型高精度，Metal GPU） |
-| V2 增强 | GTCRN 神经降噪 VAD 侧链、统一热词表文件、实时微批 LLM 纠错（可选，默认关闭） |
+| 三引擎 | FireRedASR-2（V3 推荐：480ms 流式预览 + 中英定稿 + 标点 + 声纹聚类）、SenseVoice（轻量兜底，`whispr-engine` 代码默认）、whisper.cpp（大模型高精度，Metal GPU） |
+| V2/V3 增强 | GTCRN 神经降噪（静音跳过推理）、统一热词表文件、实时微批 LLM 纠错（可选，默认关闭）、8 秒软断句 + 12 秒硬上限、停录 60 秒自动断连释放核心内存、`whispr-streaming-preview` 极省内存开关、`unload_models` 卸载模型 |
 | 离线转写 | `M-x whispr-transcribe-file` 把 WAV/MP3/FLAC 转成带时间戳的文字 |
 | 历史库 | Emacs 31 内置 `sqlite3`，WAL + FTS5，`M-x whispr-history` / `M-x whispr-search` |
 | AI 纪要 | Elisp 原生异步 SSE 流式（Ollama / OpenAI / Anthropic），实时写入缓冲区 |
@@ -82,7 +84,7 @@ bash scripts/fetch-models.sh --speaker       # 3D-Speaker CAM++ 声纹识别
 | `~/.whispr/models/speaker/campplus_zh_en.onnx` | CAM++ 声纹模型（`--speaker` / `--v2`） |
 | `~/.whispr/voiceprints/*.vec` | 通过 `C-c C-r` 注册的说话人声纹（按人名保存） |
 
-`--force` 可强制重新下载；下载缓存落在 `<models-dir>/.cache/`。
+`--force` 可强制重新下载；下载缓存落在 `<models-dir>/.cache/`。V3 配置使用 FireRedASR-2，跑一次 `bash scripts/fetch-models.sh --v2` 即可备齐 V2/V3 模型；V1 的 `sense-voice/` 与 `whisper/` 只在显式选择对应引擎时才需要。
 
 ### 3. 编译
 
@@ -117,24 +119,32 @@ bash scripts/install-helper.sh
 ;; ~/.emacs.d/init.el
 (use-package whispr
   :load-path "~/.emacs.d/site-lisp/emacs-whispr/lisp"  ; 换成你 clone 下来的仓库里的 lisp/ 目录
+  :commands (whispr-dictate
+             whispr-meeting
+             whispr-stop
+             whispr-pause-or-resume
+             whispr-transcribe-file
+             whispr-history
+             whispr-search
+             whispr-export
+             whispr-doctor
+             whispr-meeting-rename-speaker)
   :custom
-  ;; —— ASR 引擎：改这一个字符串就能切换 ——
-  ;; "sensevoice"（默认，快，中英混说）
-  ;; "firered"（V2 推荐：480ms 流式预览 + FireRedASR-2 定稿 + 标点 + 多说话人聚类）
-  ;; "whisper"（large-v3-turbo，更准更慢，Metal GPU）
-  (whispr-engine "sensevoice")
-  ;; `whispr-meeting-create' 未显式传 engine 时使用的会议默认引擎
-  (whispr-meeting-engine "sensevoice")
-  (whispr-language "auto")                             ; "zh" / "en" / "auto"
-  (whispr-hotwords '("张三" "Kubernetes" "Emacs"))     ; 术语表，提升专名识别
-  ;; 统一热词表文件（默认 ~/.whispr/hotwords.txt；忽略 # 注释与空行，
-  ;; 支持逗号/顿号/换行分隔，自动与 whispr-hotwords 合并去重）
-  (whispr-hotwords-file (expand-file-name "~/.whispr/hotwords.txt"))
+  ;; —— ASR 引擎：代码兜底默认 "sensevoice"，V3 推荐 "firered" ——
+  (whispr-engine "firered")            ; "sensevoice" / "firered" / "whisper"
+  (whispr-meeting-engine "firered")    ; whispr-meeting-create 未显式传 engine 时的默认
+  (whispr-language "zh")               ; "zh" / "en" / "auto"
 
-  ;; —— 会议实时微批 LLM 纠错（默认关闭；复用下面的 whispr-llm-* 配置）——
-  (whispr-live-refine nil)
-  (whispr-live-refine-batch-size 4)                    ; 每攒够 4 条定稿触发一批
-  (whispr-live-refine-idle-seconds 6.0)                ; 空闲 6 秒自动冲刷剩余段落
+  ;; —— V3 性能与资源控制 ——
+  (whispr-streaming-preview t)         ; 设为 nil 关闭 480ms 流式预览，约省 540 MB 内存
+  (whispr-idle-disconnect-seconds 60)  ; 停录 60 秒断开 socket，核心空闲 60 秒自动退出归零内存；nil 关闭
+
+  ;; —— 热词表与实时纠错 ——
+  (whispr-hotwords '("张三" "Kubernetes" "Emacs"))     ; 术语表，提升专名识别
+  (whispr-hotwords-file (expand-file-name "~/.whispr/hotwords.txt"))
+  (whispr-live-refine t)               ; 实时微批纠错（代码默认关闭）
+  (whispr-live-refine-batch-size 4)    ; 每攒够 4 条定稿触发一批
+  (whispr-live-refine-idle-seconds 6.0); 空闲 6 秒自动冲刷剩余段落
 
   ;; —— 会议：同时录对方（电脑系统音频），并写整场混音 WAV 供回听 ——
   (whispr-meeting-system-audio t)
@@ -144,13 +154,14 @@ bash scripts/install-helper.sh
   (whispr-db-path (expand-file-name "~/.whispr/whispr.db"))
   (whispr-export-directory (expand-file-name "~/.whispr/exports"))
 
-  ;; —— AI 纪要：本机 Ollama（OpenAI 兼容，不需要 key）——
-  (whispr-llm-base-url "http://127.0.0.1:11434/v1")
+  ;; —— AI 纪要：本机 Magpie 网关（OpenAI 兼容）——
+  (whispr-llm-base-url "http://127.0.0.1:3425/v1")
   (whispr-llm-api-format 'openai-chat)
-  (whispr-llm-model "qwen2.5:7b")
-  (whispr-llm-api-key nil)
+  (whispr-llm-model "group/deepseek-flash")
+  (whispr-llm-api-key "magpie")
 
   :config
+  ;; 可选全局快捷键；不绑定也能全部通过 M-x 调用
   (global-set-key (kbd "C-c d") #'whispr-dictate)
   (global-set-key (kbd "C-c m") #'whispr-meeting)
   (global-set-key (kbd "C-c h") #'whispr-history)
@@ -158,10 +169,11 @@ bash scripts/install-helper.sh
 ```
 
 想换引擎只改 `whispr-engine` 一处（`"sensevoice"` ⇄ `"firered"` ⇄ `"whisper"`），
-记得先下好对应模型：V2 引擎用 `bash scripts/fetch-models.sh --v2`（或至少
-`--firered --punct --streaming --speaker`），whisper 用 `--whisper` / `--whisper-tiny`；
-三个引擎可以在不同次 `M-x whispr-meeting` 之间自由来回切。`whispr-meeting-engine`
-是直接调用 `whispr-meeting-create` 且未传引擎参数时的默认引擎。
+记得先下好对应模型：FireRedASR-2 / V2 模型用 `bash scripts/fetch-models.sh --v2`（或至少
+`--firered --punct --streaming --speaker --denoiser`），whisper 用 `--whisper` / `--whisper-tiny`，
+SenseVoice 用无参数 `bash scripts/fetch-models.sh`；三个引擎可以在不同次 `M-x whispr-meeting`
+之间自由来回切。`whispr-meeting-engine` 是直接调用 `whispr-meeting-create` 且未传引擎参数时
+的默认引擎；`M-x whispr-meeting` 本身使用 `whispr-engine`。
 
 换成云端或自建网关，只需改 `whispr-llm-*` 那一组：
 
@@ -188,6 +200,27 @@ bash scripts/install-helper.sh
 `whispr-llm-api-key` 支持：`nil`（本地 Ollama 不需要）、明文字符串、返回字符串的函数、
 或符号 `auth-source`。仓库和文档里不要放真实 key。
 
+### V3 性能与资源控制（0.3.0）
+
+- **停录自动断连释放内存**：`whispr-idle-disconnect-seconds` 默认 `60`，会话收尾后若无离线
+  转写，60 秒自动断开 Unix socket；核心在无客户端连接持续 60 秒后优雅退出，把约 2.2 GB 的
+  已加载模型内存全部归还系统。下次执行任何命令会自动重连并按需重新加载模型；设为 `nil`
+  可关闭（仅 socket 传输生效，`stdio` 调试模式不参与）。
+- **极省内存开关**：`whispr-streaming-preview` 默认 `t`。设为 `nil` 时 `start` 传
+  `:streaming_preview false`，核心不加载 480 ms 流式 Zipformer 预览器，约省 540 MB 内存；
+  代价是没有灰字临时预览，只有定稿段落。
+- **软断句与低 CPU 热路径**：句子讲满 8 秒后把句末静音阈值从 500 ms 收紧到 200 ms 软断句，
+  不再等到 12 秒硬上限才强制截断；降噪开启静音能量门控（近静音直接透传、跳过 ONNX 推理）
+  并复用推理缓冲与左上下文；流式预览固定 `greedy_search`，不因热词表增加逐帧开销。
+  Emacs 侧电平推送默认 10 Hz（`whispr-buffer-level-rate`），mode-line 刷新由
+  `whispr-mode-line-refresh-interval`（默认 0.25 秒，至多 4 Hz）节流，只在显示内容实际变化时重绘。
+- **`unload_models` 命令**：核心 IPC 提供 `unload_models`，非采集状态下立即卸载已加载的
+  ASR / 流式预览 / 声纹 / 降噪 / VAD 模型并释放全部模型内存（回复 `status: models_unloaded`）；
+  采集中调用会返回 `busy`，需先 `stop`。Elisp 侧可用 `(whispr-ipc-call "unload_models")`
+  触发；日常无需手动调用，空闲自动断连 + 核心自动退出已覆盖等价的资源回收路径。
+- **数据库 WAL 收缩**：会话归档同步与关闭数据库连接时执行
+  `PRAGMA wal_checkpoint(TRUNCATE)`（busy 时静默忽略），避免 `whispr.db-wal` 常驻膨胀。
+
 ---
 
 ## 五、数据自动保存（正文 + 纪要 + 原声）
@@ -205,7 +238,7 @@ bash scripts/install-helper.sh
 要点：
 
 - 数据库路径由 `whispr-db-path` 控制（默认 `~/.whispr/whispr.db`），WAL 模式 + FTS5 全文索引；
-  `M-x whispr-doctor` 会显示它是否可用。
+  同步归档和关闭连接时会做 `wal_checkpoint(TRUNCATE)` 截断 WAL；`M-x whispr-doctor` 会显示它是否可用。
 - 三种纪要各占一列，同一场会议可以分别生成、互不覆盖；重新生成同一类型是整篇覆盖。
 - 原声目录由 `whispr-meeting-audio-directory` 控制（默认 `~/.whispr/audio`），
   文件名格式 `YYYYMMDD_HHMMSS.wav`；也可以用 `whispr-meeting-audio` 强制指定文件。
@@ -227,6 +260,8 @@ bash scripts/install-helper.sh
 | `M-x whispr-toggle-system-audio-mute` | 热静音/恢复电脑系统音频 |
 | `M-x whispr-transcribe-file` | 离线转写本地音频文件，逐句带时间戳写入缓冲区 |
 | `M-x whispr-meeting-rename-speaker` | 给当前会议中的说话人改名，可选同时注册声纹到 `~/.whispr/voiceprints/` |
+| `M-x whispr-meeting-play-at-point` | 回放光标所在转写段落的原声（`RET` / `C-c C-o`，再按停止） |
+| `M-x whispr-meeting-stop-playback` | 停止正在播放的原声 |
 | `M-x whispr-summary-generate` | 流式生成 AI 纪要（会议纪要 / 要点速览 / 口语润色） |
 | `M-x whispr-summary-abort` | 中断正在进行的流式生成（保留已生成部分） |
 | `M-x whispr-refine-flush` | 立即发送当前积压的实时微批 LLM 纠错（需开启 `whispr-live-refine`） |
@@ -234,6 +269,9 @@ bash scripts/install-helper.sh
 | `M-x whispr-history` | 列出历史会议 |
 | `M-x whispr-search` | 全库全文检索，`RET` 跳回命中那一句 |
 | `M-x whispr-doctor` | 环境诊断：Emacs 能力、Helper、TCC 权限、设备、AI 配置 |
+
+核心 IPC 另有 `unload_models` 命令（经 `(whispr-ipc-call "unload_models")` 调用）用于空闲时
+强制卸载已加载模型并释放全部模型内存；采集中会返回 `busy`。
 
 ### 会议缓冲区（`whispr-meeting-mode`）快捷键
 
@@ -294,6 +332,8 @@ emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-storage-summary.el \
       -f ert-run-tests-batch-and-exit
 emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-v2.el \
       -f ert-run-tests-batch-and-exit
+emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-v3.el \
+      -f ert-run-tests-batch-and-exit
 
 # 字节编译门禁（零警告）
 emacs --batch -L lisp --eval '(setq byte-compile-error-on-warn t)' \
@@ -326,7 +366,7 @@ code-root/emacs-whispr/
 │   ├── whispr-storage.el   SQLite + FTS5 历史库
 │   ├── whispr-summary.el   Async SSE 流式 AI 纪要
 │   ├── whispr-refine.el    实时微批 LLM 纠错（可选）
-│   └── tests/              ERT 回归（含 test-whispr-v2.el）
+│   └── tests/              ERT 回归（含 test-whispr-v2.el、test-whispr-v3.el）
 └── third_party/        脚本拉取的固定版本依赖（不入 git）
 ```
 
@@ -342,3 +382,6 @@ code-root/emacs-whispr/
   `ollama serve` 并 `ollama pull qwen2.5:7b`。
 - **回听原声提示需要 ffplay**：`brew install ffmpeg`；没有 ffplay 时 `afplay`
   只能从开头播，且会明确提示。
+- **内存占用偏高**：关闭 `whispr-streaming-preview`（设为 `nil`）可省约 540 MB；
+  确认 `whispr-idle-disconnect-seconds` 未被设为 `nil`，停录 60 秒后核心会自动退出归零。
+  也可在空闲时通过核心 IPC 命令 `unload_models` 手动卸载模型。

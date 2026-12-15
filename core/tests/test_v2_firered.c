@@ -551,6 +551,42 @@ static void test_end_to_end_stdio(const char *binary, const char *wav_src)
 
         unlink(slice);
     }
+
+    /* 英文真实片段回归：FireRed 偶发英文无空格粘连，标点/大小写/拆词后必须
+     * 不再出现超长连续 ASCII 字母串（阈值 18，覆盖一次整句粘连事故）。 */
+    char en_src[WHISPR_PATH_MAX];
+    if (whispr_expand_path("~/.whispr/audio/20261215_223505.wav", en_src,
+                           sizeof(en_src)) == WHISPR_OK
+        && access(en_src, R_OK) == 0) {
+        char slice[WHISPR_PATH_MAX];
+        snprintf(slice, sizeof(slice), "/tmp/whispr-v2-firered-en-%ld.wav",
+                 (long)getpid());
+        if (write_wav_slice(en_src, 60.5, 8.0, slice)) {
+            stdio_result_t res;
+            bool spawned = run_transcribe_stdio(binary, slice, &res);
+            CHECK(spawned);
+            CHECK(res.done);
+            CHECK(!res.error);
+            size_t max_run = 0, cur = 0;
+            for (size_t k = 0; res.text[k] != '\0'; k++) {
+                unsigned char c = (unsigned char)res.text[k];
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+                    cur++;
+                    if (cur > max_run) {
+                        max_run = cur;
+                    }
+                } else {
+                    cur = 0;
+                }
+            }
+            printf("  english-slice[60.5-68.5s]: %.2f s max_ascii_run=%zu\n",
+                   res.elapsed, max_run);
+            printf("  result: \"%s\"\n", res.text);
+            CHECK(strlen(res.text) > 0);
+            CHECK(max_run <= 18);
+            unlink(slice);
+        }
+    }
 }
 
 int main(void)

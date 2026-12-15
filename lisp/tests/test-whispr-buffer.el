@@ -664,18 +664,20 @@
 ;;; ============================== 7. 端到端离线转写 ==============================
 
 (defun whispr-buffer-test--fixture (name)
-  "返回 SenseVoice 模型自带的测试音频 NAME，不存在时返回 nil。"
+  "返回 FireRedASR-2 模型自带的测试音频 NAME，不存在时返回 nil。"
   (let ((path (expand-file-name
-               (format "~/.whispr/models/sense-voice/test_wavs/%s" name))))
+               (format "~/.whispr/models/firered-asr2/test_wavs/%s" name))))
     (and (file-readable-p path) path)))
 
 (ert-deftest whispr-buffer-test-transcribe-file-writes-real-text ()
   "通过 `--stdio' 真实跑中英文音频，结果写进 Emacs buffer 且属性完整。"
   (skip-unless (file-executable-p (whispr-ipc-executable)))
-  (let ((zh (whispr-buffer-test--fixture "zh.wav"))
-        (en (whispr-buffer-test--fixture "en.wav")))
+  (let ((zh (whispr-buffer-test--fixture "0.wav"))
+        (en (whispr-buffer-test--fixture "1.wav")))
     (skip-unless (and zh en))
     (let ((whispr-ipc-transport 'stdio)
+          (whispr-engine "firered")
+          (whispr-language "zh")
           (zh-buffer nil)
           (en-buffer nil))
       (unwind-protect
