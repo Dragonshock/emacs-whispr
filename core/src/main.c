@@ -107,6 +107,7 @@ static void on_fatal_signal(int signo)
  */
 typedef struct {
     whispr_ipc_server_t *srv;
+    whispr_run_mode_t    run_mode;
     whispr_config_t      cfg;
 
     /*
@@ -1307,6 +1308,9 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
     *detail = NULL;
 
     whispr_perm_status_t perm = whispr_mac_mic_permission();
+    if (perm == WHISPR_PERM_NOT_DETERMINED && s->run_mode == WHISPR_RUN_SOCKET) {
+        perm = whispr_mac_request_mic_permission();
+    }
     if (perm == WHISPR_PERM_DENIED || perm == WHISPR_PERM_RESTRICTED) {
         *detail = (perm == WHISPR_PERM_DENIED)
                       ? "麦克风权限被拒绝：请到「系统设置 > 隐私与安全性 > 麦克风」勾选 WhisperCore，然后重新 start"
@@ -1986,6 +1990,7 @@ int main(int argc, char **argv)
         return 1;
     }
     g_session.srv = server;
+    g_session.run_mode = cli.mode;
     g_server = server;
 
     /* 设备热插拔监听：变更时向所有客户端广播 {"ev":"devices_changed"}，

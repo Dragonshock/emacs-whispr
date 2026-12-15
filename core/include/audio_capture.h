@@ -46,6 +46,12 @@ extern "C" {
 whispr_perm_status_t whispr_mac_mic_permission(void);
 
 /*
+ * 若麦克风权限为 NOT_DETERMINED，调用 AVCaptureDevice requestAccessForMediaType:
+ * 触发系统授权弹窗并等待用户选择（最多 30 秒），返回最新授权状态。
+ */
+whispr_perm_status_t whispr_mac_request_mic_permission(void);
+
+/*
  * 系统音频（内录）授权状态。
  *
  * 系统内录的两条实现路径 —— ScreenCaptureKit 音频流与 CoreAudio Process Tap

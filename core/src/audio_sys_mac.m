@@ -253,6 +253,25 @@ whispr_perm_status_t whispr_mac_mic_permission(void)
     return WHISPR_PERM_UNKNOWN;
 }
 
+whispr_perm_status_t whispr_mac_request_mic_permission(void)
+{
+    whispr_perm_status_t cur = whispr_mac_mic_permission();
+    if (cur != WHISPR_PERM_NOT_DETERMINED) {
+        return cur;
+    }
+    @autoreleasepool {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
+                                 completionHandler:^(BOOL granted) {
+            (void)granted;
+            dispatch_semaphore_signal(sem);
+        }];
+        dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC);
+        (void)dispatch_semaphore_wait(sem, timeout);
+    }
+    return whispr_mac_mic_permission();
+}
+
 whispr_perm_status_t whispr_mac_sys_audio_permission(void)
 {
     @autoreleasepool {
