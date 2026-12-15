@@ -56,7 +56,7 @@ typedef struct {
 typedef struct whispr_asr_engine whispr_asr_engine_t;
 
 struct whispr_asr_engine {
-    const char *name;       /* "sensevoice" / "whisper" */
+    const char *name;       /* "sensevoice" / "whisper" / "firered" */
 
     /*
      * 流式策略（由引擎自己声明，上层不按名字判断）：
@@ -111,6 +111,7 @@ whispr_asr_engine_t *whispr_asr_engine_create(whispr_engine_t kind);
  */
 whispr_asr_engine_t *whispr_engine_sensevoice_create(void);
 whispr_asr_engine_t *whispr_engine_whisper_create(void);
+whispr_asr_engine_t *whispr_engine_firered_create(void);
 
 /* 便捷封装：destroy 并置空指针 */
 void whispr_asr_engine_destroy(whispr_asr_engine_t **engine);

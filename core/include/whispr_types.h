@@ -163,6 +163,7 @@ typedef struct {
 typedef enum {
     WHISPR_ENGINE_SENSEVOICE = 0,   /* 默认：sherpa-onnx SenseVoice-Small INT8 */
     WHISPR_ENGINE_WHISPER,          /* 可选：whisper.cpp large-v3-turbo */
+    WHISPR_ENGINE_FIRERED,          /* 推荐：FireRedASR-2 INT8 + CT-Transformer 标点 */
 } whispr_engine_t;
 
 typedef enum {

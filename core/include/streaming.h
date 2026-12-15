@@ -40,6 +40,7 @@
 
 #include "asr_engine.h"
 #include "denoiser.h"
+#include "online_asr.h"
 #include "vad_silero.h"
 #include "whispr_types.h"
 
@@ -125,6 +126,19 @@ whispr_stream_t *whispr_stream_create(whispr_asr_engine_t *asr,
                                       const whispr_vad_config_t *cfg);
 
 void whispr_stream_destroy(whispr_stream_t *s);
+
+/*
+ * 挂载可选的 480 ms 真流式预览器（例如 FireRedASR-2 定稿 + 流式预览的组合）。
+ *
+ * online_preview 为借用指针（生命周期仍由调用方持有，stream 不 destroy）。
+ * 非 NULL 且处于语音中时，音频块直接增量喂给 online_preview，文本变化
+ * 且 defer_partial == false 时立即推 partial（按 ~300 ms 节流），不再用
+ * 离线引擎反复重跑整句；句末 final 仍由 s->asr 高精度解码完整原始句，
+ * 随后调用 whispr_online_asr_reset(online_preview) 清空预览器。
+ * 传入 NULL 恢复默认的离线引擎 partial 策略。
+ */
+void whispr_stream_set_online_preview(whispr_stream_t *s,
+                                      whispr_online_asr_t *online_preview);
 
 void whispr_stream_set_event_fn(whispr_stream_t *s, whispr_stream_event_fn fn, void *ctx);
 

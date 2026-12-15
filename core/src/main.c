@@ -42,6 +42,7 @@
 #include "ipc_server.h"
 #include "miniaudio.h"
 #include "mixer.h"
+#include "online_asr.h"
 #include "streaming.h"
 #include "vad_silero.h"
 #include "whispr_types.h"
@@ -107,16 +108,22 @@ typedef struct {
     whispr_config_t      cfg;
 
     /*
-     * 引擎缓存（M3）：按 kind 懒加载并缓存两个引擎实例。
-     * 模型加载很贵（SenseVoice 237 MB / Whisper 几百 MB），所以进程内只加载
-     * 一次；切 engine 只改 s->asr 指向，不重建另一个。
-     *   idx 0 = sensevoice, idx 1 = whisper。
+     * 引擎缓存：按 kind 懒加载并缓存三个引擎实例。
+     * 模型加载很贵（SenseVoice 237 MB / Whisper 几百 MB / FireRedASR-2 ~1.2 GB），
+     * 所以进程内只加载一次；切 engine 只改 s->asr 指向，不重建另一个。
+     *   idx 0 = sensevoice, idx 1 = whisper, idx 2 = firered。
      *   asr_failed 只记录上一次加载失败（诊断/日志用）：失败不缓存成“永久失败”，
      *   下一条命令仍会重试（用户可能刚跑完 fetch-models.sh）。
      */
-    whispr_asr_engine_t *asr_cache[2];
-    bool                 asr_failed[2];
+    whispr_asr_engine_t *asr_cache[3];
+    bool                 asr_failed[3];
     whispr_asr_engine_t *asr;       /* 当前引擎 = asr_cache[idx]，可能为 NULL */
+    /*
+     * V2-3 真流式预览器（480 ms Zipformer）：engine == "firered" 时懒加载，
+     * 与 FireRedASR-2 高精度定稿组成「流式预览 + 整句定稿」流水线。
+     * 流式模型缺失时保持 NULL，优雅降级为只用 FireRedASR-2 定稿。
+     */
+    whispr_online_asr_t *online_preview;
     whispr_vad_t        *vad;       /* 每会话 */
     whispr_stream_t     *stream;    /* 每会话 */
     whispr_mic_t        *mic;       /* 每会话 */
@@ -298,12 +305,31 @@ static void on_stream_event(void *ctx, const whispr_stream_event_t *ev)
 /* 引擎种类 -> 缓存下标 / 名字 */
 static int engine_index(whispr_engine_t kind)
 {
-    return kind == WHISPR_ENGINE_WHISPER ? 1 : 0;
+    switch (kind) {
+    case WHISPR_ENGINE_WHISPER:  return 1;
+    case WHISPR_ENGINE_FIRERED:  return 2;
+    case WHISPR_ENGINE_SENSEVOICE:
+    default:                     return 0;
+    }
+}
+
+static const char *engine_name(whispr_engine_t kind)
+{
+    switch (kind) {
+    case WHISPR_ENGINE_WHISPER: return "whisper";
+    case WHISPR_ENGINE_FIRERED: return "firered";
+    case WHISPR_ENGINE_SENSEVOICE:
+    default:                     return "sensevoice";
+    }
 }
 
 /* 模型加载失败时给用户看的提示（区分“没编进来”与“没下载模型”） */
 static const char *engine_load_hint(whispr_engine_t kind)
 {
+    if (kind == WHISPR_ENGINE_FIRERED) {
+        return "FireRedASR-2 模型加载失败（检查 ~/.whispr/models/firered-asr2/，"
+               "可运行 scripts/fetch-models.sh --firered --punct）";
+    }
     if (kind != WHISPR_ENGINE_WHISPER) {
         return "模型加载失败（检查 ~/.whispr/models/，可运行 scripts/fetch-models.sh）";
     }
@@ -312,6 +338,26 @@ static const char *engine_load_hint(whispr_engine_t kind)
 #else
     return "本构建未包含 whisper.cpp（先跑 scripts/fetch-deps.sh 再重新构建）";
 #endif
+}
+
+/*
+ * 懒加载真流式预览器（仅 engine == firered 时需要）。
+ * 模型缺失/加载失败时返回 NULL，调用方优雅降级为只用 FireRedASR-2 定稿。
+ */
+static whispr_online_asr_t *session_online_preview(whispr_session_t *s)
+{
+    if (s == NULL || s->cfg.engine != WHISPR_ENGINE_FIRERED) {
+        return NULL;
+    }
+    if (s->online_preview == NULL) {
+        s->online_preview = whispr_online_asr_create(&s->cfg);
+        if (s->online_preview == NULL) {
+            fprintf(stderr,
+                    "whisper-core: 流式预览模型不可用（~/.whispr/models/streaming-zh-en/），"
+                    "engine=firered 将降级为仅 FireRedASR-2 定稿\n");
+        }
+    }
+    return s->online_preview;
 }
 
 /*
@@ -339,7 +385,7 @@ static whispr_error_t session_ensure_asr(whispr_session_t *s)
         s->asr_failed[idx] = true;
         fprintf(stderr,
                 "whisper-core: 引擎 %s 不可用%s\n",
-                s->cfg.engine == WHISPR_ENGINE_WHISPER ? "whisper" : "sensevoice",
+                engine_name(s->cfg.engine),
                 s->cfg.engine == WHISPR_ENGINE_WHISPER
                     ? "（本构建未包含 whisper.cpp，先跑 scripts/fetch-deps.sh 再重新构建）"
                     : "");
@@ -352,8 +398,7 @@ static whispr_error_t session_ensure_asr(whispr_session_t *s)
         engine->destroy(engine);
         s->asr_failed[idx] = true;
         fprintf(stderr, "whisper-core: 引擎 %s 模型加载失败（%s）\n",
-                s->cfg.engine == WHISPR_ENGINE_WHISPER ? "whisper" : "sensevoice",
-                whispr_error_str(rc));
+                engine_name(s->cfg.engine), whispr_error_str(rc));
         return rc;
     }
 
@@ -367,11 +412,15 @@ static whispr_error_t session_ensure_asr(whispr_session_t *s)
 /* 进程退出时释放所有已加载的模型（空闲回收 / shutdown 共用） */
 static void session_release_engines(whispr_session_t *s)
 {
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         if (s->asr_cache[i] != NULL) {
             whispr_asr_engine_destroy(&s->asr_cache[i]);
         }
         s->asr_failed[i] = false;
+    }
+    if (s->online_preview != NULL) {
+        whispr_online_asr_destroy(s->online_preview);
+        s->online_preview = NULL;
     }
     s->asr = NULL;
     s->cfg.hotwords_text[0] = '\0';
@@ -624,6 +673,7 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
     yyjson_mut_obj_add_str(doc, root, "version", WHISPR_VERSION);
 
     yyjson_mut_val *engines = yyjson_mut_arr(doc);
+    yyjson_mut_arr_add_str(doc, engines, "firered");
     yyjson_mut_arr_add_str(doc, engines, "sensevoice");
 #if defined(WHISPR_HAS_WHISPER_CPP) && WHISPR_HAS_WHISPER_CPP
     yyjson_mut_arr_add_str(doc, engines, "whisper");
@@ -632,12 +682,14 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
 
     /* 每个引擎模型是否已加载（懒加载后可能只加载了其中一个） */
     yyjson_mut_val *loaded = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_bool(doc, loaded, "firered", s->asr_cache[2] != NULL);
     yyjson_mut_obj_add_bool(doc, loaded, "sensevoice", s->asr_cache[0] != NULL);
     yyjson_mut_obj_add_bool(doc, loaded, "whisper", s->asr_cache[1] != NULL);
     yyjson_mut_obj_add_val(doc, root, "engines_loaded", loaded);
 
     /* 上次加载失败的引擎（Emacs 的 doctor 可以据此提示跑 fetch-models.sh） */
     yyjson_mut_val *failed = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_bool(doc, failed, "firered", s->asr_failed[2]);
     yyjson_mut_obj_add_bool(doc, failed, "sensevoice", s->asr_failed[0]);
     yyjson_mut_obj_add_bool(doc, failed, "whisper", s->asr_failed[1]);
     yyjson_mut_obj_add_val(doc, root, "engines_failed", failed);
@@ -647,8 +699,7 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
     yyjson_mut_obj_add_bool(doc, root, "model_loaded", s->asr != NULL);
     yyjson_mut_obj_add_str(doc, root, "engine",
                            s->asr != NULL ? s->asr->name
-                                          : (s->cfg.engine == WHISPR_ENGINE_WHISPER
-                                                 ? "whisper" : "sensevoice"));
+                                          : engine_name(s->cfg.engine));
 
     add_permissions(doc, root);
     add_system_audio_status(doc, root, s);
@@ -942,6 +993,8 @@ static void apply_start_options(whispr_session_t *s, const whispr_ipc_request_t 
             s->cfg.engine = WHISPR_ENGINE_WHISPER;
         } else if (strcmp(value, "sensevoice") == 0) {
             s->cfg.engine = WHISPR_ENGINE_SENSEVOICE;
+        } else if (strcmp(value, "firered") == 0) {
+            s->cfg.engine = WHISPR_ENGINE_FIRERED;
         }
     }
 
@@ -1123,6 +1176,12 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
         return WHISPR_ERR_OOM;
     }
     whispr_stream_set_event_fn(s->stream, on_stream_event, s);
+    if (s->cfg.engine == WHISPR_ENGINE_FIRERED) {
+        whispr_online_asr_t *preview = session_online_preview(s);
+        if (preview != NULL) {
+            whispr_stream_set_online_preview(s->stream, preview);
+        }
+    }
     session_enable_denoiser(s, s->stream);
 
     /* ---- 可选：系统音频内录 + 双流弹性混音（M2-B） ----
@@ -1290,10 +1349,8 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
 
     whispr_error_t rc = session_ensure_asr(s);
     if (rc != WHISPR_OK) {
-        const char *hint = (s->cfg.engine == WHISPR_ENGINE_WHISPER)
-            ? (engine_load_hint(WHISPR_ENGINE_WHISPER))
-            : "模型加载失败（检查 ~/.whispr/models/，可运行 scripts/fetch-models.sh）";
-        whispr_ipc_send_error(client, whispr_error_str(rc), hint);
+        whispr_ipc_send_error(client, whispr_error_str(rc),
+                              engine_load_hint(s->cfg.engine));
         return WHISPR_IPC_REPLY_OK;
     }
 
@@ -1313,6 +1370,8 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
         return WHISPR_IPC_REPLY_OK;
     }
     whispr_stream_set_event_fn(stream, on_stream_event, s);
+    /* transcribe_file 明确 defer_partial=true，只需要高精度句末定稿；
+     * 不挂真流式预览器，避免离线转写时白跑一遍流式增量解码。 */
     session_enable_denoiser(s, stream);
 
     /* 解码配置：直接要 16 kHz mono f32，miniaudio 内部用状态化转换器

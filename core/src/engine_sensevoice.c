@@ -311,6 +311,8 @@ whispr_asr_engine_t *whispr_asr_engine_create(whispr_engine_t kind)
          * 让上层报“引擎不可用”，而不是在链路上访问空指针。 */
         return NULL;
 #endif
+    case WHISPR_ENGINE_FIRERED:
+        return whispr_engine_firered_create();
     }
     return NULL;
 }

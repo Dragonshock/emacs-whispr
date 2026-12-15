@@ -36,6 +36,13 @@ struct whispr_stream {
     whispr_vad_iface_t   vad;
     whispr_denoiser_t   *denoiser;   /* GTCRN VAD 侧链（可空 = 优雅降级） */
 
+    /* 可选真流式预览器（借用，不拥有）。非空时语音中的 partial 直接由它
+     * 增量产出，离线 s->asr 只在句末 final 跑一次完整原始句。 */
+    whispr_online_asr_t *online_preview;
+    size_t   preview_interval_samples;
+    uint64_t last_preview_emit_cum;
+    char     last_preview_text[WHISPR_ASR_TEXT_MAX];
+
     bool     sliding_window;      /* 引擎是“整窗解码”型（whisper） */
     size_t   window_step_samples;/* 滑窗步长（1.25 s） */
     uint64_t last_decode_cum;     /* 上次整窗解码时的 cum */
@@ -152,6 +159,7 @@ whispr_stream_t *whispr_stream_create(whispr_asr_engine_t *asr,
     }
 
     s->pre_roll_samples        = ms_to_samples(WHISPR_STREAM_PRE_ROLL_MS, s->sample_rate);
+    s->preview_interval_samples = ms_to_samples(300, s->sample_rate);
     s->min_speech_samples      = ms_to_samples(min_speech_ms, s->sample_rate);
     s->min_silence_samples     = ms_to_samples(min_silence_ms, s->sample_rate);
     s->max_speech_samples      = ms_to_samples(max_speech_ms, s->sample_rate);
@@ -193,6 +201,22 @@ void whispr_stream_destroy(whispr_stream_t *s)
         s->lock_inited = false;
     }
     free(s);
+}
+
+void whispr_stream_set_online_preview(whispr_stream_t *s,
+                                      whispr_online_asr_t *online_preview)
+{
+    if (s == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&s->lock);
+    s->online_preview        = online_preview;
+    s->last_preview_emit_cum = 0;
+    s->last_preview_text[0]  = '\0';
+    if (online_preview != NULL) {
+        whispr_online_asr_reset(online_preview);
+    }
+    pthread_mutex_unlock(&s->lock);
 }
 
 void whispr_stream_set_event_fn(whispr_stream_t *s, whispr_stream_event_fn fn, void *ctx)
@@ -320,6 +344,11 @@ static void stream_reset_utterance(whispr_stream_t *s)
     s->last_partial_cum = 0;
     s->have_partial     = false;
     s->last_decode_cum  = 0;
+    s->last_preview_emit_cum = 0;
+    s->last_preview_text[0]  = '\0';
+    if (s->online_preview != NULL) {
+        whispr_online_asr_reset(s->online_preview);
+    }
     whispr_la_reset(s->la);
 }
 
@@ -540,6 +569,12 @@ static whispr_error_t stream_maybe_emit(whispr_stream_t *s, bool defer_partial)
         return WHISPR_OK;
     }
 
+    /* 挂了真流式预览器：partial 已在 feed 循环里直接由 online_preview 增量
+     * 产出，这里绝不再用离线引擎反复重跑整句；只有上面的句末 final 走 s->asr。 */
+    if (s->online_preview != NULL) {
+        return WHISPR_OK;
+    }
+
     /* ---- 滑窗引擎（whisper）：1.25 s 步长整窗解码 + Local Agreement ---- */
     if (s->sliding_window) {
         bool due;
@@ -609,6 +644,36 @@ static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *sample
         } else if (!s->in_speech) {
             stream_trim_to_preroll(s);
             s->utt_start = s->cum - s->utt_len;
+        }
+
+        /* 真流式预览：语音中音频块直接增量喂给 online_preview，文本有变化
+         * 且超过节流间隔（~300 ms）就立即推 partial；defer_partial 时不推。
+         * 注意用尚未前进的 samples/take 喂指针，随后再消费掉这一段。 */
+        if (s->online_preview != NULL && s->in_speech) {
+            char online_text[WHISPR_ASR_TEXT_MAX];
+            online_text[0] = '\0';
+            bool changed = whispr_online_asr_accept(s->online_preview, samples,
+                                                    take, online_text,
+                                                    sizeof(online_text));
+            (void)changed;
+            if (!defer_partial && online_text[0] != '\0'
+                && (s->last_preview_emit_cum == 0
+                    || (s->cum - s->last_preview_emit_cum)
+                           >= (uint64_t)s->preview_interval_samples)) {
+                char preview_clean[WHISPR_ASR_TEXT_MAX];
+                size_t pl = whispr_suppress_hallucinations(
+                    online_text, preview_clean, sizeof(preview_clean));
+                if (pl > 0 && strcmp(preview_clean, s->last_preview_text) != 0) {
+                    uint64_t end_abs = s->last_voice_cum > s->utt_start
+                                           ? s->last_voice_cum
+                                           : s->cum;
+                    stream_emit(s, WHISPR_STREAM_PARTIAL, preview_clean, pl,
+                                s->utt_start, end_abs);
+                    snprintf(s->last_preview_text, sizeof(s->last_preview_text),
+                             "%s", preview_clean);
+                    s->last_preview_emit_cum = s->cum;
+                }
+            }
         }
 
         samples += take;

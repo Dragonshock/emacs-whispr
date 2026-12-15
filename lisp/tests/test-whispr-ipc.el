@@ -161,7 +161,7 @@
       (should (equal (plist-get reply :proto) 1))
       (should (stringp (plist-get reply :version)))
       (should (not (string-empty-p (plist-get reply :version))))
-      (should (equal (plist-get reply :engines) '("sensevoice" "whisper")))
+      (should (equal (plist-get reply :engines) '("firered" "sensevoice" "whisper")))
       (let ((permissions (plist-get reply :permissions)))
         (should (listp permissions))
         (should (member (plist-get permissions :mic)
