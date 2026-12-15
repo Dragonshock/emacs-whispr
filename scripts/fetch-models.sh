@@ -6,11 +6,20 @@
 #   sense-voice/                     sherpa-onnx SenseVoice-Small INT8（中英日韩粤）
 #   whisper/ggml-*.bin               whisper.cpp 模型（仅 --whisper / --whisper-tiny 时）
 #
+# V2 模型（--v2 或各项单独开关）：
+#   denoiser/gtcrn_simple.onnx       GTCRN 神经降噪（VAD 侧链）
+#   streaming-zh-en/                 480 ms 真流式 Zipformer 中英预览
+#   firered-asr2/                    FireRedASR-2 中英高精度定稿
+#   punct-zh-en/                     CT-Transformer 中英标点恢复
+#   speaker/campplus_zh_en.onnx      3D-Speaker CAM++ 声纹识别
+#
 # 幂等：文件已存在且校验通过即跳过；--force 强制重新下载。
 # 全部模型落在用户目录，不进 git，不污染系统。
 #
 # 用法：
 #   bash scripts/fetch-models.sh [--models-dir <dir>] [--force] [--whisper|--whisper-tiny]
+#                                [--v2] [--denoiser] [--streaming] [--firered]
+#                                [--punct] [--speaker]
 #
 #   --models-dir <dir>  模型根目录（默认 ~/.whispr/models 或 $WHISPR_MODELS_DIR）。
 #                       下载缓存随之落到 <dir>/.cache/，方便完全隔离的离线/CI 场景。
@@ -36,11 +45,26 @@ FORCE=0
 # whisper 模型选择：additive，可同时给两个（CI 只下载 tiny 即可）
 FETCH_WHISPER_LARGE=0
 FETCH_WHISPER_TINY=0
+# V2 模型开关：--v2 一次性全选，也可单独指定
+FETCH_V2_DENOISER=0
+FETCH_V2_STREAMING=0
+FETCH_V2_FIRERED=0
+FETCH_V2_PUNCT=0
+FETCH_V2_SPEAKER=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --force|-f) FORCE=1; shift ;;
     --whisper)  FETCH_WHISPER_LARGE=1; shift ;;
     --whisper-tiny) FETCH_WHISPER_TINY=1; shift ;;
+    --v2)
+      FETCH_V2_DENOISER=1; FETCH_V2_STREAMING=1; FETCH_V2_FIRERED=1
+      FETCH_V2_PUNCT=1; FETCH_V2_SPEAKER=1
+      shift ;;
+    --denoiser) FETCH_V2_DENOISER=1; shift ;;
+    --streaming) FETCH_V2_STREAMING=1; shift ;;
+    --firered) FETCH_V2_FIRERED=1; shift ;;
+    --punct) FETCH_V2_PUNCT=1; shift ;;
+    --speaker) FETCH_V2_SPEAKER=1; shift ;;
     --models-dir)
       [[ $# -ge 2 && -n "$2" ]] || { echo "fetch-models: --models-dir 需要一个目录参数" >&2; exit 2; }
       MODELS_DIR="$2"; shift 2 ;;
@@ -83,6 +107,25 @@ WHISPER_LARGE_SHA="317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e25
 WHISPER_TINY_FILE="ggml-tiny.bin"
 WHISPER_TINY_SHA="be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21"
 
+# ---- V2 模型（官方 k2-fsa/sherpa-onnx Release）----
+GTCRN_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx"
+GTCRN_SHA="e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534"
+
+STREAMING_DIRNAME="sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05"
+STREAMING_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${STREAMING_DIRNAME}.tar.bz2"
+STREAMING_SHA="fa5f63d618e5a01526e275a358bb7772e403f84808a4769fba52cffd8160bf74"
+
+FIRERED_DIRNAME="sherpa-onnx-fire-red-asr2-zh_en-int8-2026-02-26"
+FIRERED_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${FIRERED_DIRNAME}.tar.bz2"
+FIRERED_SHA="43015b3f1643a5688b4821e8ed323473d38b798c4ec291471fe00df1bcfc4f1c"
+
+PUNCT_DIRNAME="sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8"
+PUNCT_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/${PUNCT_DIRNAME}.tar.bz2"
+PUNCT_SHA="c0d5aa5f8eeb686032345e180bedf39319dc2e0556781c6264bcadba8328a6e1"
+
+SPEAKER_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+SPEAKER_SHA="53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"
+
 # ---------------------------------------------------------------- 工具函数
 C_RESET=$'\033[0m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'; C_BLUE=$'\033[34m'; C_RED=$'\033[31m'
 log()  { printf '%s[models]%s %s\n' "${C_BLUE}" "${C_RESET}" "$*"; }
@@ -115,11 +158,30 @@ download() {
   fi
 
   mkdir -p "$(dirname "${dest}")"
-  local tmp="${dest}.part.$$"
+  local tmp="${dest}.part"
   log "下载 ${label}"
   log "      <- ${url}"
-  curl -fSL --retry 3 --retry-delay 2 --connect-timeout 20 -C - -o "${tmp}" "${url}" \
-    || { rm -f "${tmp}"; die "下载失败: ${url}"; }
+  local attempt=1 have_all=0 crc=0
+  while [[ ${attempt} -le 8 ]]; do
+    if curl -fSL --retry 3 --retry-delay 2 --connect-timeout 20 -C - \
+         -o "${tmp}" "${url}"; then
+      have_all=1
+      break
+    else
+      crc=$?
+    fi
+    # 416 往往说明 .part 已经完整（上次连接在收尾时断了），交给后续校验判断
+    if [[ ${crc} -eq 33 ]]; then
+      have_all=1
+      break
+    fi
+    log "下载中断 (rc=${crc})，续传重试 ${attempt}/8"
+    sleep 2
+    attempt=$((attempt + 1))
+  done
+  if [[ ${have_all} -eq 0 || ! -s "${tmp}" ]]; then
+    die "下载失败: ${url}"
+  fi
 
   if [[ -n "${sha}" ]]; then
     local have; have="$(sha256_of "${tmp}")"
@@ -168,6 +230,90 @@ fetch_sensevoice() {
   ok "SenseVoice 解压完成"
 }
 
+# ---------------------------------------------------------------- V2 模型
+# 通用 tar.bz2 模型下载：包内顶层通常是一个 <name>/ 目录，解压后剥掉该层，
+# 落成扁平的 <models>/<dest_name>/。完整性校验以“目标文件存在 + 缓存档案可读”
+# 为准；FORCE=1 时强制重下重解。
+fetch_v2_tar() {
+  local dirname="$1" url="$2" sha="$3" dest_name="$4" label="$5" marker="$6"
+
+  local dest="${MODELS_DIR}/${dest_name}"
+  if [[ -f "${dest}/${marker}" && "${FORCE}" -eq 0 ]] \
+     && compgen -G "${dest}/*.onnx" >/dev/null 2>&1; then
+    skip "${label} (${dest_name}/ 已完整)"
+    return 0
+  fi
+
+  mkdir -p "${CACHE_DIR}" "${MODELS_DIR}"
+  local tarball="${CACHE_DIR}/${dirname}.tar.bz2"
+
+  # 已存在的缓存档案先做一次可读性校验，坏了就删掉重下
+  if [[ -f "${tarball}" && "${FORCE}" -eq 0 ]]; then
+    if ! tar -tjf "${tarball}" >/dev/null 2>&1; then
+      log "${label} 缓存档案损坏，重新下载"
+      rm -f "${tarball}"
+    fi
+  fi
+  download "${url}" "${tarball}" "${sha}" "${dirname}.tar.bz2"
+
+  log "解压到 ${dest}/"
+  local stage; stage="$(mktemp -d "${TMPDIR:-/tmp}/whispr-models.XXXXXX")"
+  tar -xjf "${tarball}" -C "${stage}" || { rm -rf "${stage}"; die "解压失败: ${tarball}"; }
+
+  rm -rf "${dest}"
+  mkdir -p "${dest}"
+  if [[ -d "${stage}/${dirname}" ]]; then
+    cp -R "${stage}/${dirname}/." "${dest}/"
+  else
+    # 兜底：若只有一个顶层目录就剥掉它，否则直接拷贝
+    local tops=("${stage}"/*)
+    if [[ ${#tops[@]} -eq 1 && -d "${tops[0]}" ]]; then
+      cp -R "${tops[0]}/." "${dest}/"
+    else
+      cp -R "${stage}/." "${dest}/"
+    fi
+  fi
+  rm -rf "${stage}"
+  [[ -f "${dest}/${marker}" ]] || die "${label} 解压后缺少 ${marker}"
+  compgen -G "${dest}/*.onnx" >/dev/null 2>&1 \
+    || die "${label} 解压后缺少 .onnx 模型文件"
+  ok "${label} 解压完成"
+}
+
+fetch_v2_denoiser() {
+  download "${GTCRN_URL}" "${MODELS_DIR}/denoiser/gtcrn_simple.onnx" \
+    "${GTCRN_SHA}" "GTCRN gtcrn_simple.onnx"
+}
+
+fetch_v2_streaming() {
+  fetch_v2_tar "${STREAMING_DIRNAME}" "${STREAMING_URL}" "${STREAMING_SHA}" \
+    "streaming-zh-en" "流式 Zipformer 中英预览" "tokens.txt"
+}
+
+fetch_v2_firered() {
+  fetch_v2_tar "${FIRERED_DIRNAME}" "${FIRERED_URL}" "${FIRERED_SHA}" \
+    "firered-asr2" "FireRedASR-2 中英定稿" "tokens.txt"
+}
+
+fetch_v2_punct() {
+  # punct 模型包只有 model.int8.onnx / tokens.json（没有 tokens.txt）
+  fetch_v2_tar "${PUNCT_DIRNAME}" "${PUNCT_URL}" "${PUNCT_SHA}" \
+    "punct-zh-en" "CT-Transformer 中英标点" "model.int8.onnx"
+}
+
+fetch_v2_speaker() {
+  download "${SPEAKER_URL}" "${MODELS_DIR}/speaker/campplus_zh_en.onnx" \
+    "${SPEAKER_SHA}" "CAM++ 声纹 campplus_zh_en.onnx"
+}
+
+fetch_v2() {
+  if [[ "${FETCH_V2_DENOISER}" -eq 1 ]]; then fetch_v2_denoiser; fi
+  if [[ "${FETCH_V2_STREAMING}" -eq 1 ]]; then fetch_v2_streaming; fi
+  if [[ "${FETCH_V2_FIRERED}" -eq 1 ]]; then fetch_v2_firered; fi
+  if [[ "${FETCH_V2_PUNCT}" -eq 1 ]]; then fetch_v2_punct; fi
+  if [[ "${FETCH_V2_SPEAKER}" -eq 1 ]]; then fetch_v2_speaker; fi
+}
+
 # ---------------------------------------------------------------- whisper.cpp
 # 模型是单文件 ggml 量化格式，直接下到 <models>/whisper/。
 # curl -C - 断点续传对 800MB+ 的大模型很有用（下载节点偶尔 429/超时）。
@@ -208,9 +354,24 @@ report() {
       printf '  %-52s %8s\n' "${w}" "$(du -h "${w}" | awk '{print $1}')"
     done
   fi
+  local v2f
+  for v2f in "${MODELS_DIR}/denoiser/gtcrn_simple.onnx" \
+             "${MODELS_DIR}/speaker/campplus_zh_en.onnx"; do
+    if [[ -f "${v2f}" ]]; then
+      printf '  %-52s %8s\n' "${v2f}" "$(du -h "${v2f}" | awk '{print $1}')"
+    fi
+  done
   echo
   log "sense-voice/ 目录内容："
   ( cd "${MODELS_DIR}/sense-voice" && ls -1 | sed 's/^/    /' ) || true
+  local v2d
+  for v2d in streaming-zh-en firered-asr2 punct-zh-en; do
+    if [[ -d "${MODELS_DIR}/${v2d}" ]]; then
+      echo
+      log "${v2d}/ 目录内容："
+      ( cd "${MODELS_DIR}/${v2d}" && ls -1 | sed 's/^/    /' ) || true
+    fi
+  done
   echo
   log "可在配置中引用（whispr 默认即使用这些路径）："
   printf '  WHISPR_VAD_MODEL=%s\n'   "${MODELS_DIR}/silero_vad.onnx"
@@ -229,6 +390,7 @@ main() {
   fetch_silero
   fetch_sensevoice
   fetch_whisper
+  fetch_v2
   report
   log "全部模型就绪 ${C_GREEN}✓${C_RESET}"
 }

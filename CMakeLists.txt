@@ -289,6 +289,7 @@ target_link_libraries(whisper-core PRIVATE
 # add_executable()，其余实现（whispr_types.c / yyjson.c / 未来的音频层）
 # 全部通过链接 whispr_core 静态库获得，包含路径与编译宏也随之继承。
 if(WHISPR_BUILD_TESTS AND EXISTS ${WHISPR_ROOT}/core/tests)
+    # test_v2_denoiser_and_whisper.c 等新增测试由 test_*.c glob 自动纳入
     file(GLOB WHISPR_TEST_SOURCES CONFIGURE_DEPENDS ${WHISPR_ROOT}/core/tests/test_*.c)
     foreach(_test_src ${WHISPR_TEST_SOURCES})
         get_filename_component(_test_name ${_test_src} NAME_WE)

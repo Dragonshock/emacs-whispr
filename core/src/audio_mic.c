@@ -209,9 +209,15 @@ static void *mic_thread_main(void *arg)
          * 所以这里一旦持锁看到 paused 就绝不会再进 on_block，而 pause 侧
          * 拿到锁即证明本次 on_block（若有）已经收尾。 */
         if (mic->on_block != NULL) {
+            /* 消费线程（绝非 RT 回调线程）查询环形缓冲剩余可读帧数：
+             * 积压 > 400 ms 时通知下游跳过陈旧 partial，优先追平实时时钟；
+             * 积压降到阈值以下后自动恢复 partial。 */
+            bool defer_partial =
+                whispr_ringbuf_available(mic->ring) >
+                (size_t)WHISPR_MIC_DEFER_PARTIAL_FRAMES;
             pthread_mutex_lock(&mic->cb_lock);
             if (!atomic_load_explicit(&mic->paused, memory_order_acquire)) {
-                mic->on_block(mic->cb_ctx, mic->scratch, got);
+                mic->on_block(mic->cb_ctx, mic->scratch, got, defer_partial);
             }
             pthread_mutex_unlock(&mic->cb_lock);
         }

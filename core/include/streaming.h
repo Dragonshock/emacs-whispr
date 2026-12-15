@@ -39,6 +39,7 @@
 #include <stdint.h>
 
 #include "asr_engine.h"
+#include "denoiser.h"
 #include "vad_silero.h"
 #include "whispr_types.h"
 
@@ -141,6 +142,27 @@ void whispr_stream_set_tuning(whispr_stream_t *s, const whispr_stream_tuning_t *
  * 这样 final 的句子边界才是确定的。
  */
 whispr_error_t whispr_stream_feed(whispr_stream_t *s, const float *samples, size_t n);
+
+/*
+ * 同 whispr_stream_feed，但可显式要求跳过中间 partial 推理（反延迟雪崩）。
+ *
+ * defer_partial == true 时：
+ *   - 照常推进 VAD、累加原始未降噪的 s->utt、检测静音/上限并触发 final；
+ *   - 跳过 partial（whisper 滑窗整窗解码与 SenseVoice 的定时 partial 都不跑）；
+ *   - 追平后下一次传入 false 会自动恢复 partial。
+ * 采集侧用它应对推理积压：环形缓冲积压超过 400 ms 时 defer，避免陈旧
+ * partial 把消费线程拖入延迟雪崩；离线 transcribe_file 也总是 defer。
+ */
+whispr_error_t whispr_stream_feed_ex(whispr_stream_t *s, const float *samples,
+                                     size_t n, bool defer_partial);
+
+/*
+ * 启用 GTCRN 神经降噪 VAD 侧链（模型存在时才应调用）。
+ * 降噪结果只送进 VAD；s->utt 中送 ASR/声纹的永远是原始未降噪音频。
+ * 句柄由 stream 持有并在 destroy 时释放；失败返回错误且 stream 保持无降噪降级。
+ */
+whispr_error_t whispr_stream_enable_denoiser(whispr_stream_t *s, const char *model_path);
+bool whispr_stream_has_denoiser(const whispr_stream_t *s);
 
 /*
  * 排空当前句：把已有语音作为 final 推出去（pause / stop / EOF 用）。

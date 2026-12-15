@@ -34,6 +34,7 @@
 struct whispr_stream {
     whispr_asr_engine_t *asr;
     whispr_vad_iface_t   vad;
+    whispr_denoiser_t   *denoiser;   /* GTCRN VAD 侧链（可空 = 优雅降级） */
 
     bool     sliding_window;      /* 引擎是“整窗解码”型（whisper） */
     size_t   window_step_samples;/* 滑窗步长（1.25 s） */
@@ -184,6 +185,8 @@ void whispr_stream_destroy(whispr_stream_t *s)
         return;
     }
     whispr_la_destroy(&s->la);
+    whispr_denoiser_destroy(s->denoiser);
+    s->denoiser = NULL;
     free(s->utt);
     if (s->lock_inited) {
         pthread_mutex_destroy(&s->lock);
@@ -234,6 +237,28 @@ void whispr_stream_set_tuning(whispr_stream_t *s, const whispr_stream_tuning_t *
 bool whispr_stream_uses_sliding_window(const whispr_stream_t *s)
 {
     return s != NULL && s->sliding_window;
+}
+
+whispr_error_t whispr_stream_enable_denoiser(whispr_stream_t *s, const char *model_path)
+{
+    if (s == NULL || model_path == NULL || model_path[0] == '\0') {
+        return WHISPR_ERR_INVALID_ARG;
+    }
+    whispr_denoiser_t *d = whispr_denoiser_create(model_path, s->sample_rate);
+    if (d == NULL) {
+        return WHISPR_ERR_MODEL_LOAD;
+    }
+    pthread_mutex_lock(&s->lock);
+    whispr_denoiser_destroy(s->denoiser);
+    s->denoiser = d;
+    pthread_mutex_unlock(&s->lock);
+    STREAM_DEBUG("GTCRN 降噪 VAD 侧链已启用：%s", model_path);
+    return WHISPR_OK;
+}
+
+bool whispr_stream_has_denoiser(const whispr_stream_t *s)
+{
+    return s != NULL && s->denoiser != NULL;
 }
 
 size_t whispr_stream_pending_samples(const whispr_stream_t *s)
@@ -491,7 +516,7 @@ static whispr_error_t stream_finalize(whispr_stream_t *s, uint64_t end_abs)
 
 /* ============================== 主循环 ============================== */
 
-static whispr_error_t stream_maybe_emit(whispr_stream_t *s)
+static whispr_error_t stream_maybe_emit(whispr_stream_t *s, bool defer_partial)
 {
     if (!s->in_speech) {
         return WHISPR_OK;
@@ -508,6 +533,11 @@ static whispr_error_t stream_maybe_emit(whispr_stream_t *s)
     }
     if (s->max_speech_samples > 0 && (s->cum - s->utt_start) >= s->max_speech_samples) {
         return stream_finalize(s, s->cum);
+    }
+
+    /* 积压时只保留 VAD 切句与最终定稿，跳过所有中间 partial 推理 */
+    if (defer_partial) {
+        return WHISPR_OK;
     }
 
     /* ---- 滑窗引擎（whisper）：1.25 s 步长整窗解码 + Local Agreement ---- */
@@ -537,7 +567,8 @@ static whispr_error_t stream_maybe_emit(whispr_stream_t *s)
     return WHISPR_OK;
 }
 
-static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *samples, size_t n)
+static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *samples,
+                                         size_t n, bool defer_partial)
 {
     if (n == 0) {
         return WHISPR_OK;
@@ -549,7 +580,16 @@ static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *sample
     while (n > 0) {
         size_t take = n < window ? n : window;
 
-        s->vad.accept(s->vad.ctx, samples, take);
+        /* VAD 侧链：只把降噪后的块送给 VAD；原始 samples 保持不动，
+         * 随后原样追加到 s->utt 交给 ASR / 未来声纹（绝不破坏音色）。 */
+        const float *vad_samples = samples;
+        float denoised_block[WHISPR_VAD_WINDOW_SAMPLES];
+        if (s->denoiser != NULL && take <= WHISPR_VAD_WINDOW_SAMPLES
+            && whispr_denoiser_process(s->denoiser, samples, take,
+                                       denoised_block, WHISPR_VAD_WINDOW_SAMPLES) == WHISPR_OK) {
+            vad_samples = denoised_block;
+        }
+        s->vad.accept(s->vad.ctx, vad_samples, take);
         if (!stream_append(s, samples, take)) {
             return WHISPR_ERR_OOM;
         }
@@ -575,7 +615,7 @@ static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *sample
         n       -= take;
 
         /* 每个 VAD 窗口检查一次：既控制延迟，也保证缓冲不会越过上限 */
-        whispr_error_t rc = stream_maybe_emit(s);
+        whispr_error_t rc = stream_maybe_emit(s, defer_partial);
         if (rc != WHISPR_OK) {
             last_rc = rc;
         }
@@ -609,7 +649,8 @@ whispr_error_t whispr_stream_flush(whispr_stream_t *s)
     return rc;
 }
 
-whispr_error_t whispr_stream_feed(whispr_stream_t *s, const float *samples, size_t n)
+whispr_error_t whispr_stream_feed_ex(whispr_stream_t *s, const float *samples,
+                                     size_t n, bool defer_partial)
 {
     if (s == NULL || (samples == NULL && n > 0)) {
         return WHISPR_ERR_INVALID_ARG;
@@ -621,9 +662,14 @@ whispr_error_t whispr_stream_feed(whispr_stream_t *s, const float *samples, size
     /* feed 只在单一生产者线程上调用（消费线程或 transcribe_file 解码循环）；
      * 这把锁只是和事件线程上的 flush/reset 互斥。 */
     pthread_mutex_lock(&s->lock);
-    whispr_error_t rc = stream_feed_locked(s, samples, n);
+    whispr_error_t rc = stream_feed_locked(s, samples, n, defer_partial);
     pthread_mutex_unlock(&s->lock);
     return rc;
+}
+
+whispr_error_t whispr_stream_feed(whispr_stream_t *s, const float *samples, size_t n)
+{
+    return whispr_stream_feed_ex(s, samples, n, false);
 }
 
 void whispr_stream_reset(whispr_stream_t *s)

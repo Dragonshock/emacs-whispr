@@ -183,7 +183,8 @@ static size_t session_sys_read(void *ctx, float *dst, size_t max_frames)
  * 没有系统音频时直接交给滑窗调度器（热静音麦克风则喂等长零样本，主时钟
  * 与时间轴照常推进）。
  */
-static void on_mic_block(void *ctx, const float *samples, size_t n_frames)
+static void on_mic_block(void *ctx, const float *samples, size_t n_frames,
+                         bool defer_partial)
 {
     whispr_session_t *s = (whispr_session_t *)ctx;
     if (s->stream == NULL || samples == NULL || n_frames == 0) {
@@ -198,7 +199,7 @@ static void on_mic_block(void *ctx, const float *samples, size_t n_frames)
         }
         (void)whispr_mixer_process(s->mixer, samples, n_frames,
                                    s->mix_buf, s->mix_cap);
-        (void)whispr_stream_feed(s->stream, s->mix_buf, n_frames);
+        (void)whispr_stream_feed_ex(s->stream, s->mix_buf, n_frames, defer_partial);
         return;
     }
 
@@ -207,11 +208,11 @@ static void on_mic_block(void *ctx, const float *samples, size_t n_frames)
             return;
         }
         memset(s->mix_buf, 0, n_frames * sizeof(float));
-        (void)whispr_stream_feed(s->stream, s->mix_buf, n_frames);
+        (void)whispr_stream_feed_ex(s->stream, s->mix_buf, n_frames, defer_partial);
         return;
     }
 
-    (void)whispr_stream_feed(s->stream, samples, n_frames);
+    (void)whispr_stream_feed_ex(s->stream, samples, n_frames, defer_partial);
 }
 
 /* 消费线程：10 Hz 音量电平（平方根压缩后的 0..1） */
@@ -1057,6 +1058,27 @@ static void emit_system_audio_unavailable(whispr_session_t *s, whispr_error_t rc
 }
 
 /*
+ * GTCRN 降噪 VAD 侧链：模型存在时自动启用，缺失/加载失败时静默降级为无降噪。
+ * 只影响 VAD 判定，ASR/声纹仍拿原始未降噪音频（见 streaming.c）。
+ */
+static void session_enable_denoiser(whispr_session_t *s, whispr_stream_t *stream)
+{
+    if (s == NULL || stream == NULL) {
+        return;
+    }
+    char raw[WHISPR_PATH_MAX];
+    char path[WHISPR_PATH_MAX];
+    snprintf(raw, sizeof(raw), "%s/denoiser/gtcrn_simple.onnx", s->cfg.models_dir);
+    if (whispr_expand_path(raw, path, sizeof(path)) != WHISPR_OK) {
+        return;
+    }
+    if (access(path, R_OK) != 0) {
+        return;
+    }
+    (void)whispr_stream_enable_denoiser(stream, path);
+}
+
+/*
  * 开流。权限检查必须排在**最前面**：
  *   denied / restricted -> 直接 error 事件并返回，绝不打开设备（否则就是
  *   静默录一段全零音频，用户以为在转写其实什么都没发生）。
@@ -1101,6 +1123,7 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
         return WHISPR_ERR_OOM;
     }
     whispr_stream_set_event_fn(s->stream, on_stream_event, s);
+    session_enable_denoiser(s, s->stream);
 
     /* ---- 可选：系统音频内录 + 双流弹性混音（M2-B） ----
      * 麦克风是主时钟，系统音频只被 mixer 弹性消费。
@@ -1208,6 +1231,8 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
                                (int64_t)whispr_mic_native_sample_rate(s->mic));
         yyjson_mut_obj_add_int(doc, root, "sample_rate", WHISPR_SAMPLE_RATE);
         yyjson_mut_obj_add_bool(doc, root, "paused", false);
+        yyjson_mut_obj_add_bool(doc, root, "denoiser",
+                                whispr_stream_has_denoiser(s->stream));
         yyjson_mut_obj_add_bool(doc, root, "system_audio", s->mixer != NULL);
         yyjson_mut_obj_add_str(doc, root, "audio",
                                s->mixer != NULL
@@ -1288,6 +1313,7 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
         return WHISPR_IPC_REPLY_OK;
     }
     whispr_stream_set_event_fn(stream, on_stream_event, s);
+    session_enable_denoiser(s, stream);
 
     /* 解码配置：直接要 16 kHz mono f32，miniaudio 内部用状态化转换器
      * （同样的抗混叠重采样）把 44.1/48 kHz 的下采样一次做对。 */
@@ -1327,7 +1353,9 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
         if (got == 0) {
             break;
         }
-        (void)whispr_stream_feed(stream, chunk, (size_t)got);
+        /* 离线文件转写不需要中间 partial 预览：全部跳过，只保留句末 final，
+         * 消除离线转写时多余的 6-7 次重复 partial 编码。 */
+        (void)whispr_stream_feed_ex(stream, chunk, (size_t)got, true);
         total_frames += got;
         if (mr != MA_SUCCESS && mr != MA_AT_END) {
             break;

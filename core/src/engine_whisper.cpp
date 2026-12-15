@@ -59,6 +59,10 @@ namespace {
         }                                                                       \
     } while (0)
 
+/* lang=zh 且用户没给热词时的默认引导：显著抑制简体跳繁体 */
+static const char kZhSimplifiedPrompt[] =
+    "以下是普通话与英文混合会议记录，请使用简体中文输出。";
+
 /* 引擎内部状态。生命周期与 whispr_asr_engine_t 一一对应。 */
 struct whisper_impl {
     whisper_context *ctx = nullptr;
@@ -329,6 +333,10 @@ whispr_error_t whisper_init(whispr_asr_engine_t *self, const whispr_config_t *cf
     }
 
     build_initial_prompt(cfg, impl->initial_prompt, sizeof(impl->initial_prompt));
+    if (strcmp(impl->language, "zh") == 0 && impl->initial_prompt[0] == '\0') {
+        snprintf(impl->initial_prompt, sizeof(impl->initial_prompt), "%s",
+                 kZhSimplifiedPrompt);
+    }
 
     impl->sample_rate = WHISPR_SAMPLE_RATE;
     impl->n_threads   = (int)std::max(1u, std::min(4u, std::thread::hardware_concurrency()));
@@ -495,6 +503,10 @@ whispr_error_t whisper_configure(whispr_asr_engine_t *self, const whispr_config_
     default:             impl->language[0] = '\0'; break;
     }
     build_initial_prompt(cfg, impl->initial_prompt, sizeof(impl->initial_prompt));
+    if (strcmp(impl->language, "zh") == 0 && impl->initial_prompt[0] == '\0') {
+        snprintf(impl->initial_prompt, sizeof(impl->initial_prompt), "%s",
+                 kZhSimplifiedPrompt);
+    }
     return WHISPR_OK;
 }
 
@@ -561,6 +573,33 @@ whispr_error_t whisper_transcribe(whispr_asr_engine_t *self,
     params.language         = impl->language[0] != '\0' ? impl->language : nullptr;
     params.initial_prompt   = impl->initial_prompt[0] != '\0' ? impl->initial_prompt : nullptr;
     params.detect_language  = false;
+
+    /*
+     * 动态缩减 audio_ctx：whisper 默认永远算满 30 s（1500 个 encoder token），
+     * 但 8 s 短句其实只需要约 1/4 的编码量。按输入时长缩放并留 1 s + 64 token
+     * 余量，钳制到 [256, 1500]，同时不超过模型自身允许的最大值。
+     *
+     * whisper.cpp 的约束：audio_ctx 必须 <= whisper_n_audio_ctx(ctx)（否则 return -5），
+     * 0 表示用默认值。encoder 内部会按 2*audio_ctx 个 mel 帧做卷积再 stride 2，
+     * 任意 [256, max] 的值都合法（cross-attn KV 另有 GGML_PAD 到 256）。
+     */
+    {
+        const double audio_sec = (double)n_samples_i / (double)WHISPER_SAMPLE_RATE;
+        int ctx = (int)((audio_sec + 1.0) / 30.0 * 1500.0) + 64;
+        if (ctx < 256) {
+            ctx = 256;
+        }
+        if (ctx > 1500) {
+            ctx = 1500;
+        }
+        const int max_ctx = whisper_n_audio_ctx(impl->ctx);
+        if (max_ctx > 0 && ctx > max_ctx) {
+            ctx = max_ctx;
+        }
+        params.audio_ctx = ctx;
+        WHISPER_DEBUG("whisper audio_ctx=%d（audio=%.2fs, max=%d）",
+                      ctx, audio_sec, max_ctx);
+    }
 
     int rc = whisper_full(impl->ctx, params, audio, n_samples_i);
     if (rc != 0) {

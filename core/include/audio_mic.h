@@ -33,8 +33,18 @@ extern "C" {
 
 typedef struct whispr_mic whispr_mic_t;
 
-/* 收到一块 16 kHz float32 单声道 PCM（在消费线程上调用） */
-typedef void (*whispr_mic_block_fn)(void *ctx, const float *samples, size_t n_frames);
+/* 环形缓冲积压超过该阈值时跳过中间 partial 推理，防止延迟雪崩（400 ms） */
+#define WHISPR_MIC_DEFER_PARTIAL_MS 400
+#define WHISPR_MIC_DEFER_PARTIAL_FRAMES \
+    ((WHISPR_SAMPLE_RATE * WHISPR_MIC_DEFER_PARTIAL_MS) / 1000)
+
+/*
+ * 收到一块 16 kHz float32 单声道 PCM（在消费线程上调用）。
+ * defer_partial=true 表示环形缓冲里还有超过 400 ms 的积压，下游应跳过
+ * 中间 partial、只推进 VAD 与句末 final，追平后自动恢复 partial。
+ */
+typedef void (*whispr_mic_block_fn)(void *ctx, const float *samples, size_t n_frames,
+                                    bool defer_partial);
 
 /* 音量电平：0.0 ~ 1.0，已做平方根压缩（在消费线程上调用） */
 typedef void (*whispr_mic_level_fn)(void *ctx, float level);

@@ -93,6 +93,18 @@ static inline void whispr_ringbuf_destroy(whispr_ringbuf_t *rb)
 }
 
 /* 可读帧数（消费者调用） */
+static inline size_t whispr_ringbuf_available(const whispr_ringbuf_t *rb)
+{
+    if (rb == NULL) {
+        return 0;
+    }
+    uint64_t head = atomic_load_explicit(&rb->head, memory_order_acquire);
+    uint64_t tail = atomic_load_explicit(&rb->tail, memory_order_relaxed);
+    uint64_t used = head - tail;
+    return used > rb->capacity ? rb->capacity : (size_t)used;
+}
+
+/* 兼容旧名字：可读帧数（消费者调用） */
 static inline size_t whispr_ringbuf_readable(const whispr_ringbuf_t *rb)
 {
     if (rb == NULL) {
