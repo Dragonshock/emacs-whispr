@@ -61,6 +61,15 @@
   :type 'integer
   :group 'whispr-buffer)
 
+(defcustom whispr-mode-line-refresh-interval 0.25
+  "电平条 mode-line 刷新最小间隔（秒），默认 0.25 秒即至多 4 Hz。
+
+仅当渲染后的 mode-line 字符串实际变化且距上次刷新超过该间隔时才触发
+`force-mode-line-update'；状态切换（开始/停止/暂停/静音）不受此限制，
+总是立即强制刷新。"
+  :type 'number
+  :group 'whispr-buffer)
+
 (defcustom whispr-silence-warning-seconds 3.0
   "录音中麦克风电平连续为 0 多少秒后提醒一次。"
   :type 'number
@@ -171,6 +180,12 @@ insertion-type 为 t 只为一件事：用户在灰字末尾继续打字时（�
 
 (defvar whispr-buffer--silence-warned nil
   "本次会话是否已经提醒过无声。")
+
+(defvar whispr-buffer--last-mode-line nil
+  "上一次真正刷新到 mode-line 的渲染字符串。")
+
+(defvar whispr-buffer--last-mode-line-time nil
+  "上一次真正刷新 mode-line 的时间（`float-time'）。")
 
 (defconst whispr-buffer--mode-line-element
   '(:eval (whispr-buffer-mode-line-string))
@@ -515,7 +530,9 @@ EVENT 是 `whispr-ipc' 的 final 事件 plist（:text :start :end :speaker :id�
 (defun whispr-buffer-replace-segment-text (buffer seq-id new-text)
   "按 `whispr-seq-id' 在 BUFFER 中定位 SEQ-ID 的段落并原地替换为 NEW-TEXT。
 
-保留 `- [MM:SS] [说话人] ' 前缀与尾部换行，保留所有文本属性；返回 t，找不到
+从缓冲区末尾反向按 `previous-single-property-change' 查找 `whispr-seq-id'，
+刚定稿待纠错的段落通常都在尾部，长会议中定位接近 O(1)。保留
+`- [MM:SS] [说话人] ' 前缀与尾部换行，保留所有文本属性；返回 t，找不到
 或参数非法返回 nil。不污染撤销栈、不抢光标。"
   (when (and (buffer-live-p buffer)
              seq-id
@@ -523,33 +540,38 @@ EVENT 是 `whispr-ipc' 的 final 事件 plist（:text :start :end :speaker :id�
     (with-current-buffer buffer
       (let ((window-points (whispr-buffer--window-points buffer))
             (original-point (point))
-            (found nil))
+            (found nil)
+            (pos (point-max)))
         (save-excursion
           (let ((inhibit-read-only t)
                 (buffer-undo-list t))
-            (goto-char (point-min))
-            (while (and (not found) (< (point) (point-max)))
-              (let ((line-beg (line-beginning-position))
-                    (line-end (line-end-position)))
-                (when (equal (get-text-property line-beg 'whispr-seq-id) seq-id)
+            (while (and (not found) (> pos (point-min)))
+              (let ((run-beg (previous-single-property-change
+                              pos 'whispr-seq-id nil (point-min))))
+                (when (and run-beg (< run-beg pos))
                   (save-excursion
-                    (goto-char line-beg)
-                    (when (looking-at
-                           "^- \\[[0-9]+:[0-9]+:[0-9]+\\]\\(?: \\[[^]\n]+\\]\\)? ")
-                      (let* ((body-beg (match-end 0))
-                             (body-end line-end)
-                             (props (if (< body-beg body-end)
-                                        (text-properties-at body-beg)
-                                      (text-properties-at line-beg))))
-                        (delete-region body-beg body-end)
-                        (goto-char body-beg)
-                        (insert (apply #'propertize new-text props))
-                        (put-text-property line-beg (line-end-position)
-                                           'whispr-seq-id seq-id)
-                        (setq found t)))))
-                (unless found
-                  (goto-char line-beg)
-                  (forward-line 1))))))
+                    (goto-char run-beg)
+                    (let* ((line-beg (line-beginning-position))
+                           (line-end (line-end-position)))
+                      (when (equal (get-text-property line-beg 'whispr-seq-id)
+                                   seq-id)
+                        (goto-char line-beg)
+                        (when (looking-at
+                               "^- \\[[0-9]+:[0-9]+:[0-9]+\\]\\(?: \\[[^]\n]+\\]\\)? ")
+                          (let* ((body-beg (match-end 0))
+                                 (body-end line-end)
+                                 (props (if (< body-beg body-end)
+                                            (text-properties-at body-beg)
+                                          (text-properties-at line-beg))))
+                            (delete-region body-beg body-end)
+                            (goto-char body-beg)
+                            (insert (apply #'propertize new-text props))
+                            (put-text-property line-beg (line-end-position)
+                                               'whispr-seq-id seq-id)
+                            (setq found t)))))))
+                (setq pos (if (and run-beg (< run-beg pos))
+                              run-beg
+                            (max (point-min) (1- pos))))))))
         (goto-char (min original-point (point-max)))
         (whispr-buffer--restore-window-points window-points)
         found))))
@@ -621,16 +643,35 @@ EVENT 是 `whispr-ipc' 的 final 事件 plist（:text :start :end :speaker :id�
           whispr--mode-line-installed nil)
     (force-mode-line-update)))
 
-(defun whispr-buffer-refresh-mode-line ()
+(defun whispr-buffer-refresh-mode-line (&optional force)
   "刷新所有正在转写的缓冲区的 mode-line。
 
+可选 FORCE 非 nil 时无条件立即刷新（状态切换用），并更新缓存。
+FORCE 为 nil 时只有渲染后的字符串与上次不同、且距上次刷新已过
+`whispr-mode-line-refresh-interval' 才刷新，避免无谓的 GUI 重绘。
 顺手扔掉已经被 kill 的缓冲区，避免列表无限增长。"
   (setq whispr-buffer--active-buffers
         (delq nil (mapcar (lambda (buf) (and (buffer-live-p buf) buf))
                           whispr-buffer--active-buffers)))
-  (dolist (buf whispr-buffer--active-buffers)
-    (with-current-buffer buf
-      (force-mode-line-update))))
+  (let* ((now (float-time))
+         (rendered (whispr-buffer-mode-line-string))
+         (changed (not (equal rendered whispr-buffer--last-mode-line)))
+         (elapsed (if (numberp whispr-buffer--last-mode-line-time)
+                      (- now whispr-buffer--last-mode-line-time)
+                    whispr-mode-line-refresh-interval)))
+    (when (and (or force
+                   (and changed
+                        (>= elapsed
+                            (max 0.0 (float whispr-mode-line-refresh-interval)))))
+               whispr-buffer--active-buffers)
+      (setq whispr-buffer--last-mode-line rendered
+            whispr-buffer--last-mode-line-time now)
+      (dolist (buf whispr-buffer--active-buffers)
+        (with-current-buffer buf
+          (force-mode-line-update))))
+    (when force
+      (setq whispr-buffer--last-mode-line rendered
+            whispr-buffer--last-mode-line-time now))))
 
 ;;;; ------------------------------ 电平与静音看门狗 ------------------------------
 
@@ -670,7 +711,7 @@ EVENT 是 `whispr-ipc' 的 final 事件 plist（:text :start :end :speaker :id�
   (whispr-buffer--push-level whispr-buffer--level)
   (whispr-buffer--push-sys-level whispr-buffer--sys-level)
   (whispr-buffer--check-silence whispr-buffer--level whispr-buffer--sys-level)
-  (whispr-buffer-refresh-mode-line)
+  (whispr-buffer-refresh-mode-line nil)
   whispr-buffer--level)
 
 (defun whispr-buffer-set-state (&optional recording muted paused)
@@ -683,7 +724,7 @@ RECORDING 表示正在采集；MUTED 是用户手动静音；PAUSED 表示采集
         whispr-buffer--paused (and paused t))
   (unless whispr-buffer--recording
     (setq whispr-buffer--silent-samples 0))
-  (whispr-buffer-refresh-mode-line))
+  (whispr-buffer-refresh-mode-line t))
 
 (defun whispr-buffer-reset-level (&optional recording muted paused)
   "为一次新会话重置电平、电平历史与静音看门狗，并设置初始状态。"

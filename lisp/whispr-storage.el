@@ -180,9 +180,20 @@ FTS5 本身不可用时返回 nil，所有检索退回 `LIKE' 兜底。"
   (sqlite-execute db (format "PRAGMA user_version=%d" whispr-storage--schema-version))
   db)
 
+(defun whispr-storage--checkpoint (db)
+  "安全执行 `PRAGMA wal_checkpoint(TRUNCATE)'，忽略 busy 等错误。
+
+WAL 在读写后可能膨胀到数 MB，定期截断可彻底防止 `whispr.db-wal' 常驻
+占用磁盘。DB 不可用或 checkpoint busy 时静默忽略，绝不抛异常。"
+  (when db
+    (condition-case nil
+        (sqlite-execute db "PRAGMA wal_checkpoint(TRUNCATE)")
+      (error nil))))
+
 (defun whispr-storage-close ()
   "关闭数据库连接（测试与切换 `whispr-db-path' 时用）。"
   (when whispr-storage--db
+    (whispr-storage--checkpoint whispr-storage--db)
     (ignore-errors (sqlite-close whispr-storage--db)))
   (setq whispr-storage--db nil
         whispr-storage--db-file nil
@@ -604,35 +615,53 @@ TEXT 是正文；SEQ-ID 缺省自动递增（从 1 开始），START / END 是�
   "把 SEGMENTS 同步进 SESSION-ID：有则更新、无则插入、多余则删除。
 
 按 `:seq-id' 对齐，所以重复调用（停止会议、生成纪要、导出前）不会
-产生重复段落，也不会丢掉已记的段落 id。"
-  (let ((existing (mapcar (lambda (row) (cons (nth 1 row) (nth 0 row)))
-                          (sqlite-select
-                           db "SELECT id, seq_id FROM segments WHERE session_id = ?"
-                           (list session-id)))))
+产生重复段落，也不会丢掉已记的段落 id。已存在段落的
+start/end/speaker/text 与目标完全一致时直接跳过 UPDATE 与 FTS 重建，
+避免会议结束等场景产生冗余磁盘写入。"
+  (let ((existing
+         (mapcar (lambda (row)
+                   (list (nth 1 row)
+                         (nth 0 row)
+                         (let ((value (nth 2 row)))
+                           (and (numberp value) (float value)))
+                         (let ((value (nth 3 row)))
+                           (and (numberp value) (float value)))
+                         (nth 4 row)
+                         (or (nth 5 row) "")))
+                 (sqlite-select
+                  db
+                  (concat "SELECT id, seq_id, start_seconds, end_seconds,"
+                          " speaker, text FROM segments WHERE session_id = ?")
+                  (list session-id)))))
     (dolist (segment segments)
       (let* ((seq (plist-get segment :seq-id))
-             (row-id (cdr (assq seq existing)))
+             (row (assq seq existing))
+             (row-id (nth 1 row))
              (text (or (plist-get segment :text) ""))
-             (start (plist-get segment :start))
-             (end (plist-get segment :end))
+             (start (let ((value (plist-get segment :start)))
+                      (and (numberp value) (float value))))
+             (end (let ((value (plist-get segment :end)))
+                    (and (numberp value) (float value))))
              (speaker (plist-get segment :speaker)))
         (if row-id
             (progn
-              (sqlite-execute
-               db
-               (concat "UPDATE segments SET start_seconds = ?, end_seconds = ?,"
-                       " speaker = ?, text = ? WHERE id = ?")
-               (list (and (numberp start) (float start))
-                     (and (numberp end) (float end))
-                     speaker text row-id))
-              (whispr-storage--fts-index db row-id text)
+              (unless (and (equal (nth 2 row) start)
+                           (equal (nth 3 row) end)
+                           (equal (nth 4 row) speaker)
+                           (equal (nth 5 row) text))
+                (sqlite-execute
+                 db
+                 (concat "UPDATE segments SET start_seconds = ?, end_seconds = ?,"
+                         " speaker = ?, text = ? WHERE id = ?")
+                 (list start end speaker text row-id))
+                (whispr-storage--fts-index db row-id text))
               (setq existing (assq-delete-all seq existing)))
           (whispr-storage-append-segment session-id text
                                          :seq-id seq :start start :end end
                                          :speaker speaker))))
     ;; 缓冲区里已经删掉的行，数据库也跟着删
     (dolist (pair existing)
-      (whispr-storage--delete-segment db (cdr pair)))))
+      (whispr-storage--delete-segment db (nth 1 pair)))))
 
 (cl-defun whispr-storage-sync-buffer (&optional buffer)
   "把会议 BUFFER（默认当前）整体写入数据库，返回会话 id。
@@ -675,6 +704,7 @@ TEXT 是正文；SEQ-ID 缺省自动递增（从 1 开始），START / END 是�
       (whispr-storage--sync-segments db id segments)
       (dolist (pair (whispr-meeting-session-summaries session))
         (whispr-storage-save-summary id (car pair) (cdr pair)))
+      (whispr-storage--checkpoint db)
       id)))
 
 (defun whispr-storage-ensure-session (&optional buffer)

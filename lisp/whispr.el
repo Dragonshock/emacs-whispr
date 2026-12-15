@@ -130,6 +130,23 @@ Whisper 引擎会把它拼成一句自然语言放进 `initial_prompt'（例如
   :type 'number
   :group 'whispr)
 
+(defcustom whispr-idle-disconnect-seconds 60
+  "停录后多少秒自动断开 socket 连接（nil 表示不自动断开）。
+
+断开连接后 `whisper-core' 在持续 60 秒无客户端时优雅退出，把加载过的
+模型内存（约 2.2 GB）完全归还系统；下次执行任何命令时会自动重连并
+按需重新加载模型。仅在 socket 传输下生效。"
+  :type '(choice (const :tag "不自动断开" nil) number)
+  :group 'whispr)
+
+(defcustom whispr-streaming-preview t
+  "是否在 start 时开启核心的流式预览（`:streaming_preview'）。
+
+开启时核心会推送未定稿的 partial 灰字；关闭可进一步节省流式预览器占用的
+内存与 CPU。"
+  :type 'boolean
+  :group 'whispr)
+
 (defcustom whispr-recordings-directory (expand-file-name "~/.whispr/recordings")
   "听写模式原声 WAV 的保存目录。
 
@@ -188,6 +205,15 @@ Process Tap 采集，不需要 BlackHole；失败时会在 minibuffer 提示并�
 :mic-muted / :sys-muted（两路热静音）、:engine、:audio、:started、
 :last-error。")
 
+(defvar whispr--idle-disconnect-timer nil
+  "停录后等待自动断开 socket 的一次性定时器；nil 表示没有。")
+
+(defvar whispr--offline-transcribing nil
+  "是否正在执行 `whispr-transcribe-file' 离线转写。
+
+离线转写期间即使没有实时会话，空闲断连定时器也不能断开正在使用的
+连接。")
+
 (defun whispr--sget (key)
   "读当前会话的 KEY。"
   (plist-get whispr--session key))
@@ -205,12 +231,36 @@ Process Tap 采集，不需要 BlackHole；失败时会在 minibuffer 提示并�
   (let ((buffer (whispr--sget :buffer)))
     (and (buffer-live-p buffer) buffer)))
 
+(defun whispr--cancel-idle-disconnect ()
+  "取消待触发的空闲断连定时器（如果有）。"
+  (when (timerp whispr--idle-disconnect-timer)
+    (ignore-errors (cancel-timer whispr--idle-disconnect-timer)))
+  (setq whispr--idle-disconnect-timer nil))
+
+(defun whispr--idle-disconnect-now ()
+  "空闲定时器到期：无会话且无离线转写时断开 socket。"
+  (setq whispr--idle-disconnect-timer nil)
+  (when (and (not whispr--session)
+             (not whispr--offline-transcribing))
+    (whispr-ipc-disconnect)))
+
+(defun whispr--schedule-idle-disconnect ()
+  "安排停录后的自动断连：仅当配置为正数且当前使用 socket 传输。"
+  (whispr--cancel-idle-disconnect)
+  (when (and (numberp whispr-idle-disconnect-seconds)
+             (> whispr-idle-disconnect-seconds 0)
+             (eq whispr-ipc--transport 'socket))
+    (setq whispr--idle-disconnect-timer
+          (run-with-timer whispr-idle-disconnect-seconds nil
+                          #'whispr--idle-disconnect-now))))
+
 (defun whispr-connect (&optional transport)
   "确保与 Helper 的连接并返回 process。
 
 TRANSPORT 为 nil 时用 `whispr-ipc-transport'；不过非交互（`emacs
 --batch'）且没有 Helper 在监听时会自动退回 `stdio'：批量测试与脚本化
 验收不该被 TCC / GUI 会话卡住。"
+  (whispr--cancel-idle-disconnect)
   (or (whispr-ipc-connected-p)
       (whispr-ipc-connect
        (or transport
@@ -234,7 +284,8 @@ MODE 为 `meeting' 且 `whispr-meeting-system-audio' 非 nil 时请求系统
     (append (list :engine whispr-engine :lang whispr-language
                   :system_audio (if (and (eq mode 'meeting)
                                          whispr-meeting-system-audio)
-                                    t :false))
+                                    t :false)
+                  :streaming_preview (if whispr-streaming-preview t :false))
             (when hotwords
               ;; `json-serialize' 只把 vector 序列化为 JSON 数组，
               ;; Lisp 列表会被当成 alist/plist 而报错。
@@ -278,12 +329,27 @@ MODE 为 `meeting' 且 `whispr-meeting-system-audio' 非 nil 时请求系统
     (whispr-buffer-update-partial buffer (or text ""))))
 
 (defun whispr--on-final (event)
-  "把定稿事件 EVENT 写进会话缓冲区；会议模式按需加入微批纠错队列。"
+  "把定稿事件 EVENT 写进会话缓冲区；会议模式按需加入微批纠错队列。
+
+会议模式若已经建立 SQLite session，则在缓冲区落字之后立即增量写入该段，
+避免录音期间意外退出丢失记录。"
   (when-let* ((buffer (whispr--session-buffer)))
     (whispr-buffer-append-final buffer event)
-    (when (and whispr-live-refine
-               (eq (whispr--sget :mode) 'meeting))
-      (whispr-refine-enqueue event buffer))))
+    (when (eq (whispr--sget :mode) 'meeting)
+      (let ((session-id (buffer-local-value 'whispr-storage--session-id buffer)))
+        (when session-id
+          (condition-case nil
+              (whispr-storage-append-segment
+               session-id
+               (or (plist-get event :text) "")
+               :seq-id (or (plist-get event :id)
+                           (plist-get event :seq))
+               :start (plist-get event :start)
+               :end (plist-get event :end)
+               :speaker (plist-get event :speaker))
+            (error nil)))
+        (when whispr-live-refine
+          (whispr-refine-enqueue event buffer))))))
 
 (defun whispr--handle-status (event)
   "处理核心的 status 事件 EVENT。"
@@ -369,7 +435,8 @@ NOTE 非空时在 minibuffer 里额外说一句。可以重复调用。"
     (whispr-buffer-reset-level)
     (setq whispr--session nil)
     (when (and note (not (string-empty-p note)))
-      (message "%s" note))))
+      (message "%s" note))
+    (whispr--schedule-idle-disconnect)))
 
 ;;;; ============================== 启动与命令 ==============================
 
@@ -381,6 +448,7 @@ NOTE 非空时在 minibuffer 里额外说一句。可以重复调用。"
 沿用 `whispr-meeting-create' 已经放在正文标题下的锚点。
 
 成功返回 t，失败时报错（并且已经把会话收尾干净）。"
+  (whispr--cancel-idle-disconnect)
   (when whispr--session
     (user-error "whispr：已有转写在进行中，先 M-x whispr-stop"))
   (whispr-connect)
@@ -406,6 +474,11 @@ NOTE 非空时在 minibuffer 里额外说一句。可以重复调用。"
         (progn
           (whispr--sput :state 'running)
           (whispr--sync-buffer-state)
+          (when (and (eq mode 'meeting)
+                     (whispr-storage-available-p))
+            (condition-case nil
+                (whispr-storage-ensure-session buffer)
+              (error nil)))
           t)
       (let ((why (or (whispr--sget :last-error)
                      (plist-get reply :message)
@@ -564,6 +637,7 @@ C-c C-h 打开历史库。"
 
 BUFFER 非 nil 时只往它末尾追加，不改变它的主模式与已有内容。"
   (interactive "f要转写的音频文件: ")
+  (whispr--cancel-idle-disconnect)
   (when whispr--session
     (user-error "whispr：先 M-x whispr-stop 结束正在进行的转写"))
   (let* ((file (expand-file-name file))
@@ -573,6 +647,7 @@ BUFFER 非 nil 时只往它末尾追加，不改变它的主模式与已有内�
                       (format "*Whispr 转写：%s*" (file-name-nondirectory file)))
                    buffer))
          (was-connected (whispr-ipc-connected-p))
+         (whispr--offline-transcribing t)
          (finals 0)
          (reply nil))
     (unless (file-readable-p file)
@@ -996,6 +1071,22 @@ PROCS 来自 `list_devices` 的 `audio_processes'（Helper 只下发正在发声
                                          whispr-llm-api-format)))
                           "关闭（设 whispr-live-refine 为 t 开启）")))
         (insert "\n"))
+
+      ;; V3：Emacs 层内存控制（流式预览开关 / 停录自动断连）
+      (insert "V3 内存控制\n")
+      (insert (format "  %-24s: %s\n"
+                      "流式预览 (whispr-streaming-preview)"
+                      (if whispr-streaming-preview
+                          "开启（关闭可省内存，partial 不再显示）"
+                        "关闭")))
+      (insert (format "  %-24s: %s\n"
+                      "停录自动断连 (whispr-idle-disconnect-seconds)"
+                      (if (and (numberp whispr-idle-disconnect-seconds)
+                               (> whispr-idle-disconnect-seconds 0))
+                          (format "%.0f 秒后断开 socket（核心空闲自动退出释放内存）"
+                                  whispr-idle-disconnect-seconds)
+                        "关闭")))
+      (insert "\n")
 
       ;; 只在真的需要用户动手时才给提示
       (let ((permissions (and transport (plist-get hello :permissions))))

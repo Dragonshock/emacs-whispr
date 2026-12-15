@@ -57,6 +57,21 @@
   :type 'number
   :group 'whispr-refine)
 
+(defcustom whispr-refine-connect-timeout 5
+  "curl 建立连接的最长秒数（`--connect-timeout'）。"
+  :type 'number
+  :group 'whispr-refine)
+
+(defcustom whispr-refine-max-time 25
+  "curl 单次纠错请求的总时限秒数（`--max-time'），防止请求挂死。"
+  :type 'number
+  :group 'whispr-refine)
+
+(defcustom whispr-refine-max-inflight 2
+  "同时在飞的纠错请求上限；超出的批次留在队列中等待前序完成后自动发送。"
+  :type 'integer
+  :group 'whispr-refine)
+
 (defvar whispr-refine-request-function nil
   "可注入的请求函数（ERT 离线单测用）。
 
@@ -70,6 +85,9 @@
 
 (defvar whispr-refine--idle-timer nil
   "等待空闲冲刷的 timer；nil 表示没有。")
+
+(defvar whispr-refine--inflight 0
+  "当前已发出但尚未收到完成回调的纠错请求数量。")
 
 (defconst whispr-refine--system-prompt
   "你是一名会议转写的保守校对员。你只做极小、克制的纠错：只允许纠正明显的同音错字，以及参考当前热词表纠正中英文专有名词的识别错误。严禁删减任何内容，严禁扩写，严禁改写原意或调整语序，严禁把正确内容替换成别的说法。不确定时保留原文不动。必须只返回严格 JSON 数组，格式为 [{\"id\": <段落编号>, \"text\": \"<纠错后的正文>\"}]，不要输出任何解释、Markdown 代码围栏或额外文字。"
@@ -340,7 +358,12 @@
       (let* ((body-file (make-temp-file "whispr-refine-" nil ".json"))
              (config-file (make-temp-file "whispr-refine-" nil ".curlrc"))
              (out-buffer (generate-new-buffer " *whispr-refine-curl*"))
-             (args (list curl "-sS" "-K" config-file)))
+             (args (list curl "-sS"
+                         "--connect-timeout"
+                         (number-to-string whispr-refine-connect-timeout)
+                         "--max-time"
+                         (number-to-string whispr-refine-max-time)
+                         "-K" config-file)))
         (condition-case nil
             (progn
               (let ((coding-system-for-write 'utf-8-unix))
@@ -374,21 +397,38 @@
            nil))))))
 
 (defun whispr-refine--send-request (request callback)
-  "发送 REQUEST，收到响应后调用 CALLBACK（离线测试可注入请求函数）。"
+  "发送 REQUEST，收到响应后调用 CALLBACK（离线测试可注入请求函数）。
+
+无论成功、失败还是注入函数抛错，都保证最终恰好调用一次 CALLBACK
+（异步函数交出第二个参数回调时由该回调完成），避免调用方计数泄漏。"
   (if whispr-refine-request-function
       (let* ((called nil)
              (wrapped (lambda (response)
-                       (unless called
-                         (setq called t)
-                         (funcall callback response)))))
-        (let ((result
-               (condition-case nil
-                   (funcall whispr-refine-request-function request)
-                 (wrong-number-of-arguments
-                  (funcall whispr-refine-request-function request wrapped))
-                 (error nil))))
-          (when (and (stringp result) (not called))
-            (funcall wrapped result)))
+                        (unless called
+                          (setq called t)
+                          (funcall callback response))))
+             (async nil)
+             (failed nil)
+             (result nil))
+        (condition-case nil
+            (setq result (funcall whispr-refine-request-function request))
+          (wrong-number-of-arguments
+           (setq async t)
+           (unless (condition-case nil
+                       (progn
+                         (funcall whispr-refine-request-function request wrapped)
+                         t)
+                     (error (setq failed t) nil))
+             (setq async nil)))
+          (error (setq failed t)))
+        (cond
+         ((and (stringp result) (not called))
+          (funcall wrapped result))
+         ((and (not async) (not called))
+          ;; 同步失败 / 返回值非法 / 抛错：显式以 nil 完成，绝不能卡住 inflight
+          (funcall wrapped nil))
+         ((and failed (not called))
+          (funcall wrapped nil)))
         nil)
     (whispr-refine--launch-curl request callback)))
 
@@ -429,24 +469,44 @@ EVENT 至少带 `:text' 与 `:id'/`:seq'；BUFFER 为所属会议缓冲区（缺
       t)))
 
 (defun whispr-refine-flush ()
-  "立刻把当前积攒的待纠错段落作为一批发送；没有待处理段落时返回 nil。"
+  "立刻把当前积攒的待纠错段落作为一批发送；没有待处理段落时返回 nil。
+
+若在飞请求数已达到 `whispr-refine-max-inflight'，则保留 `pending' 队列
+不动，等前序请求完成回调递减计数后自动再次调用本函数冲刷。"
   (interactive)
   (when whispr-refine--idle-timer
     (ignore-errors (cancel-timer whispr-refine--idle-timer))
     (setq whispr-refine--idle-timer nil))
-  (when whispr-refine--pending
+  (when (and whispr-refine--pending
+             (< whispr-refine--inflight
+                (max 1 whispr-refine-max-inflight)))
     (let ((batch whispr-refine--pending))
       (setq whispr-refine--pending nil)
       (let ((request (condition-case nil
                          (whispr-refine-request batch)
                        (error nil))))
-        (when request
-          (whispr-refine--send-request
-           request
-           (lambda (response)
-             (when response
-               (whispr-refine--apply-response batch response)))))
-        t))))
+        (if (not request)
+            (progn
+              ;; 请求构造失败：保留队列顺序，避免静默丢掉待纠错段落
+              (setq whispr-refine--pending (append batch whispr-refine--pending))
+              nil)
+          (let ((done nil))
+            (setq whispr-refine--inflight (1+ whispr-refine--inflight))
+            (let ((finish
+                   (lambda (response)
+                     (unless done
+                       (setq done t)
+                       (when response
+                         (condition-case nil
+                             (whispr-refine--apply-response batch response)
+                           (error nil)))
+                       (setq whispr-refine--inflight
+                             (max 0 (1- whispr-refine--inflight)))
+                       (whispr-refine-flush)))))
+              (condition-case nil
+                  (whispr-refine--send-request request finish)
+                (error (funcall finish nil))))
+            t))))))
 
 (provide 'whispr-refine)
 ;;; whispr-refine.el ends here
