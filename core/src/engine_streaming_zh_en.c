@@ -212,6 +212,295 @@ static void destroy_impl(whispr_online_asr_t *a)
     free(a);
 }
 
+/*
+ * sherpa-onnx 的 EncodeHotwords 会把 `#` / `:` 解析成权重或属性并调用
+ * std::stof，遇到用户热词表里的 `# 注释`、空行或 `GLM 5.4` 等内容会直接
+ * 抛出 C++ std::invalid_argument 导致 SIGABRT 闪退。
+ *
+ * 这里先读入模型 tokens.txt 构建合法 token 表，把用户 hotwords.txt 去注释、
+ * 拆词并映射为 tokens.txt 中存在的 token 序列后写入 0600 临时文件；若最终
+ * 无有效热词行则回退 greedy_search。
+ */
+typedef struct {
+    char **items;
+    size_t count;
+    size_t cap;
+} token_set_t;
+
+static int cmp_str_ptr(const void *a, const void *b)
+{
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+static void token_set_free(token_set_t *ts)
+{
+    if (ts == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < ts->count; i++) {
+        free(ts->items[i]);
+    }
+    free(ts->items);
+    ts->items = NULL;
+    ts->count = 0;
+    ts->cap   = 0;
+}
+
+static bool token_set_load(token_set_t *ts, const char *tokens_path)
+{
+    memset(ts, 0, sizeof(*ts));
+    FILE *fp = fopen(tokens_path, "r");
+    if (fp == NULL) {
+        return false;
+    }
+    char line[512];
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        char *sp = line;
+        while (*sp == ' ' || *sp == '\t') {
+            sp++;
+        }
+        char *end = sp;
+        while (*end != '\0' && *end != ' ' && *end != '\t'
+               && *end != '\r' && *end != '\n') {
+            end++;
+        }
+        if (end == sp) {
+            continue;
+        }
+        *end = '\0';
+        if (ts->count == ts->cap) {
+            size_t ncap = ts->cap == 0 ? 1024 : ts->cap * 2;
+            char **narr = (char **)realloc(ts->items, ncap * sizeof(char *));
+            if (narr == NULL) {
+                fclose(fp);
+                token_set_free(ts);
+                return false;
+            }
+            ts->items = narr;
+            ts->cap   = ncap;
+        }
+        char *copy = strdup(sp);
+        if (copy == NULL) {
+            fclose(fp);
+            token_set_free(ts);
+            return false;
+        }
+        ts->items[ts->count++] = copy;
+    }
+    fclose(fp);
+    if (ts->count > 1) {
+        qsort(ts->items, ts->count, sizeof(char *), cmp_str_ptr);
+    }
+    return ts->count > 0;
+}
+
+static bool token_set_has(const token_set_t *ts, const char *tok)
+{
+    if (ts == NULL || ts->count == 0 || tok == NULL || tok[0] == '\0') {
+        return false;
+    }
+    const char *key = tok;
+    return bsearch(&key, ts->items, ts->count, sizeof(char *), cmp_str_ptr) != NULL;
+}
+
+static size_t utf8_char_len(const char *s)
+{
+    unsigned char c = (unsigned char)s[0];
+    if (c == 0) return 0;
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0 && s[1] != '\0') return 2;
+    if ((c & 0xF0) == 0xE0 && s[1] != '\0' && s[2] != '\0') return 3;
+    if ((c & 0xF8) == 0xF0 && s[1] != '\0' && s[2] != '\0' && s[3] != '\0') return 4;
+    return 1;
+}
+
+/* 把单个热词编码成空格分隔的合法 tokens.txt 符号；全部符号都存在才返回 true */
+static bool encode_phrase_tokens(const token_set_t *ts, const char *phrase,
+                                 char *out, size_t cap)
+{
+    out[0] = '\0';
+    size_t o = 0;
+    size_t n = strlen(phrase);
+    size_t i = 0;
+    while (i < n) {
+        while (i < n && (phrase[i] == ' ' || phrase[i] == '\t')) {
+            i++;
+        }
+        if (i >= n) {
+            break;
+        }
+        /* 拒绝任何会触发 EncodeHotwords 解析异常的字符 */
+        if (phrase[i] == '#' || phrase[i] == ':') {
+            return false;
+        }
+        unsigned char c = (unsigned char)phrase[i];
+        if (c < 0x80) {
+            /* 英文/数字连续片段：优先整词，其次带 ▁ 整词，再退回单字符 */
+            size_t j = i;
+            while (j < n && (unsigned char)phrase[j] < 0x80
+                   && phrase[j] != ' ' && phrase[j] != '\t') {
+                if (phrase[j] == '#' || phrase[j] == ':') {
+                    return false;
+                }
+                j++;
+            }
+            size_t wlen = j - i;
+            char cand[160];
+            bool matched = false;
+            if (wlen < 120) {
+                snprintf(cand, sizeof(cand), "\xE2\x96\x81%.*s", (int)wlen, phrase + i);
+                if (token_set_has(ts, cand)) {
+                    matched = true;
+                } else {
+                    snprintf(cand, sizeof(cand), "%.*s", (int)wlen, phrase + i);
+                    if (token_set_has(ts, cand)) {
+                        matched = true;
+                    }
+                }
+            }
+            if (matched) {
+                size_t clen = strlen(cand);
+                if (o + clen + 2 >= cap) return false;
+                if (o > 0) out[o++] = ' ';
+                memcpy(out + o, cand, clen);
+                o += clen;
+                i = j;
+                continue;
+            }
+            /* 逐字符匹配大写字母等 */
+            for (size_t k = i; k < j; k++) {
+                char ch = phrase[k];
+                if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+                char single[2] = {ch, '\0'};
+                char spm[8];
+                snprintf(spm, sizeof(spm), "\xE2\x96\x81%c", ch);
+                const char *use = token_set_has(ts, spm) ? spm
+                                : (token_set_has(ts, single) ? single : NULL);
+                if (use == NULL) {
+                    return false;
+                }
+                size_t ulen = strlen(use);
+                if (o + ulen + 2 >= cap) return false;
+                if (o > 0) out[o++] = ' ';
+                memcpy(out + o, use, ulen);
+                o += ulen;
+            }
+            i = j;
+        } else {
+            size_t clen = utf8_char_len(phrase + i);
+            if (clen == 0 || clen > 4) return false;
+            char ch_tok[8];
+            char spm_tok[12];
+            memcpy(ch_tok, phrase + i, clen);
+            ch_tok[clen] = '\0';
+            snprintf(spm_tok, sizeof(spm_tok), "\xE2\x96\x81%s", ch_tok);
+            const char *use = token_set_has(ts, spm_tok) ? spm_tok
+                            : (token_set_has(ts, ch_tok) ? ch_tok : NULL);
+            if (use == NULL) {
+                return false;
+            }
+            size_t ulen = strlen(use);
+            if (o + ulen + 2 >= cap) return false;
+            if (o > 0) out[o++] = ' ';
+            memcpy(out + o, use, ulen);
+            o += ulen;
+            i += clen;
+        }
+    }
+    out[o] = '\0';
+    return o > 0;
+}
+
+static bool prepare_sanitized_hotwords_file(const char *src_path,
+                                            const char *tokens_path,
+                                            char *out_tmp_path,
+                                            size_t out_cap)
+{
+    out_tmp_path[0] = '\0';
+    token_set_t ts;
+    if (!token_set_load(&ts, tokens_path)) {
+        return false;
+    }
+
+    FILE *in = fopen(src_path, "r");
+    if (in == NULL) {
+        token_set_free(&ts);
+        return false;
+    }
+
+    char tmpl[] = "/tmp/whispr_hw_XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) {
+        fclose(in);
+        token_set_free(&ts);
+        return false;
+    }
+    fchmod(fd, 0600);
+    FILE *out = fdopen(fd, "w");
+    if (out == NULL) {
+        close(fd);
+        unlink(tmpl);
+        fclose(in);
+        token_set_free(&ts);
+        return false;
+    }
+
+    size_t valid_lines = 0;
+    char line[1024];
+    while (fgets(line, sizeof(line), in) != NULL) {
+        /* 剥离 # 注释 */
+        char *hash = strchr(line, '#');
+        if (hash != NULL) {
+            *hash = '\0';
+        }
+        /* 把逗号/顿号/分号/换行替换成 \n 再逐词编码 */
+        size_t len = strlen(line);
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)line[i];
+            if (c == ',' || c == ';' || c == '\r' || c == '\n') {
+                line[i] = '\n';
+            } else if (c == 0xE3 && i + 2 < len
+                       && (unsigned char)line[i + 1] == 0x80
+                       && (unsigned char)line[i + 2] == 0x81) {
+                line[i] = '\n';
+                line[i + 1] = ' ';
+                line[i + 2] = ' ';
+                i += 2;
+            }
+        }
+        char *cursor = line;
+        char *tok_sep = NULL;
+        while ((tok_sep = strsep(&cursor, "\n")) != NULL) {
+            while (*tok_sep == ' ' || *tok_sep == '\t') tok_sep++;
+            size_t tlen = strlen(tok_sep);
+            while (tlen > 0 && (tok_sep[tlen - 1] == ' ' || tok_sep[tlen - 1] == '\t')) {
+                tok_sep[--tlen] = '\0';
+            }
+            if (tlen == 0) {
+                continue;
+            }
+            char encoded[1024];
+            if (encode_phrase_tokens(&ts, tok_sep, encoded, sizeof(encoded))) {
+                fprintf(out, "%s\n", encoded);
+                valid_lines++;
+            }
+        }
+    }
+
+    fclose(out);
+    fclose(in);
+    token_set_free(&ts);
+
+    if (valid_lines == 0) {
+        unlink(tmpl);
+        return false;
+    }
+    snprintf(out_tmp_path, out_cap, "%s", tmpl);
+    return true;
+}
+
 whispr_online_asr_t *whispr_online_asr_create(const whispr_config_t *cfg)
 {
     whispr_online_asr_t *a = (whispr_online_asr_t *)calloc(1, sizeof(*a));
@@ -246,6 +535,8 @@ whispr_online_asr_t *whispr_online_asr_create(const whispr_config_t *cfg)
     }
 
     bool use_hotwords = false;
+    char sanitized_hw[WHISPR_PATH_MAX];
+    sanitized_hw[0] = '\0';
     if (cfg != NULL && cfg->hotwords_file[0] != '\0') {
         if (whispr_expand_path(cfg->hotwords_file, a->hotwords_file,
                                sizeof(a->hotwords_file)) == WHISPR_OK) {
@@ -253,14 +544,16 @@ whispr_online_asr_t *whispr_online_asr_create(const whispr_config_t *cfg)
             if (stat(a->hotwords_file, &hw_st) == 0
                 && S_ISREG(hw_st.st_mode)
                 && access(a->hotwords_file, R_OK) == 0) {
-                use_hotwords = true;
+                use_hotwords = prepare_sanitized_hotwords_file(
+                    a->hotwords_file, a->tokens_path,
+                    sanitized_hw, sizeof(sanitized_hw));
             } else {
                 a->hotwords_file[0] = '\0';
             }
         } else {
             a->hotwords_file[0] = '\0';
         }
-        /* 热词文件缺失/不可读时安全回退 greedy_search，绝不阻断初始化。 */
+        /* 热词文件缺失/不可读/无有效词条时安全回退 greedy_search，绝不阻断或崩溃。 */
     }
 
     SherpaOnnxOnlineRecognizerConfig rc;
@@ -279,7 +572,7 @@ whispr_online_asr_t *whispr_online_asr_create(const whispr_config_t *cfg)
     if (use_hotwords) {
         rc.decoding_method  = "modified_beam_search";
         rc.max_active_paths = 4;
-        rc.hotwords_file    = a->hotwords_file;
+        rc.hotwords_file    = sanitized_hw;
         rc.hotwords_score   = 1.5f;
     } else {
         rc.decoding_method  = "greedy_search";
@@ -287,6 +580,9 @@ whispr_online_asr_t *whispr_online_asr_create(const whispr_config_t *cfg)
     }
 
     a->recognizer = SherpaOnnxCreateOnlineRecognizer(&rc);
+    if (sanitized_hw[0] != '\0') {
+        unlink(sanitized_hw);
+    }
     if (a->recognizer == NULL && use_hotwords) {
         /* 热词路径创建失败时同样回退 greedy_search，保证可用性。 */
         rc.decoding_method = "greedy_search";

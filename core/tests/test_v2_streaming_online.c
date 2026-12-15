@@ -369,6 +369,35 @@ int main(void)
         if (dfb != NULL) {
             whispr_online_asr_destroy(dfb);
         }
+
+        /* 含 # 注释、空行、冒号、GLM 5.4 的用户热词文件绝不能导致 sherpa-onnx SIGABRT */
+        char noisy_hw[] = "/tmp/whispr-hw-noisy-XXXXXX";
+        int nfd = mkstemp(noisy_hw);
+        CHECK(nfd >= 0);
+        if (nfd >= 0) {
+            const char *noisy =
+                "# comment line\n"
+                "\n"
+                "千问, DeepSeek、Emacs\n"
+                "GLM 5.4 # inline comment\n"
+                "foo:bar\n"
+                "对公转账\n";
+            (void)write(nfd, noisy, strlen(noisy));
+            close(nfd);
+            whispr_config_t ncfg = cfg;
+            snprintf(ncfg.hotwords_file, sizeof(ncfg.hotwords_file), "%s", noisy_hw);
+            whispr_online_asr_t *nfb = whispr_online_asr_create(&ncfg);
+            CHECK(nfb != NULL);
+            if (nfb != NULL) {
+                char out[WHISPR_ASR_TEXT_MAX];
+                out[0] = '\0';
+                (void)whispr_online_asr_accept(nfb, audio1,
+                                               n1 < 16000 ? n1 : 16000,
+                                               out, sizeof(out));
+                whispr_online_asr_destroy(nfb);
+            }
+            unlink(noisy_hw);
+        }
     }
 
     free(audio1);
