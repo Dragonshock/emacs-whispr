@@ -61,6 +61,15 @@ typedef struct {
     int64_t     end_ms;
     const char *text;           /* UTF-8，仅供回调期间使用 */
     size_t      text_len;
+    /*
+     * 定稿句的原始未降噪 PCM（16 kHz mono float32）。
+     * 仅 WHISPR_STREAM_FINAL 回调期间非 NULL，指向 streaming 内部 s->utt
+     * （含 ASR 句首静音垫与句尾余量，长度 = audio_len 样点）；回调返回后
+     * 下一次 feed / flush 可能改写或 realloc，调用方不得保存该指针。
+     * WHISPR_STREAM_PARTIAL 恒为 NULL / 0。
+     */
+    const float *audio_samples;
+    size_t       audio_len;
 } whispr_stream_event_t;
 
 typedef void (*whispr_stream_event_fn)(void *ctx, const whispr_stream_event_t *ev);

@@ -659,6 +659,50 @@ const char *whispr_mixer_infer_speaker(const whispr_mixer_t *m,
     return fallback;
 }
 
+bool whispr_mixer_segment_rms(const whispr_mixer_t *m,
+                              double start_sec, double end_sec,
+                              float *out_mic_rms, float *out_sys_rms)
+{
+    if (out_mic_rms != NULL) {
+        *out_mic_rms = 0.0f;
+    }
+    if (out_sys_rms != NULL) {
+        *out_sys_rms = 0.0f;
+    }
+    if (m == NULL || end_sec <= start_sec || m->slice_count == 0) {
+        return false;
+    }
+
+    double mic_energy = 0.0;
+    double sys_energy = 0.0;
+    double total      = 0.0;
+    for (size_t i = timeline_lower_bound(m, start_sec); i < m->slice_count; i++) {
+        const whispr_mixer_slice_t *s = &m->slices[i];
+        if (s->start_sec >= end_sec) {
+            break;
+        }
+        double a = s->start_sec > start_sec ? s->start_sec : start_sec;
+        double b = s->end_sec < end_sec ? s->end_sec : end_sec;
+        if (b <= a) {
+            continue;
+        }
+        double w = b - a;
+        mic_energy += w * (double)s->mic_rms * (double)s->mic_rms;
+        sys_energy += w * (double)s->sys_rms * (double)s->sys_rms;
+        total      += w;
+    }
+    if (total <= 0.0) {
+        return false;
+    }
+    if (out_mic_rms != NULL) {
+        *out_mic_rms = (float)sqrt(mic_energy / total);
+    }
+    if (out_sys_rms != NULL) {
+        *out_sys_rms = (float)sqrt(sys_energy / total);
+    }
+    return true;
+}
+
 /* ============================== 读数 ============================== */
 
 float whispr_mixer_mic_level(const whispr_mixer_t *m)

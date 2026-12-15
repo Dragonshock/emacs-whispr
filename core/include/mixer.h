@@ -155,6 +155,16 @@ const char *whispr_mixer_infer_speaker(const whispr_mixer_t *m,
                                        double start_sec, double end_sec,
                                        const char *prev_speaker);
 
+/*
+ * 读取 [start_sec, end_sec) 区间的双轨 RMS（按时间轴片加权能量后开方，
+ * 与 infer_speaker 同一算法）。区间与时间轴无交集/参数非法返回 false，
+ * 成功返回 true（两路能量为 0 也可能返回 true）。
+ * 供 main.c 判断 mic_dominant_hint：mic_rms >= sys_rms * 2.0 且 mic_rms >= 0.01。
+ */
+bool whispr_mixer_segment_rms(const whispr_mixer_t *m,
+                              double start_sec, double end_sec,
+                              float *out_mic_rms, float *out_sys_rms);
+
 /* ------------------------- 电平 / 诊断读数 ------------------------- */
 
 /* 最近一块的实时电平（0..1，sqrt 压缩，与 audio_mic 的口径一致）。

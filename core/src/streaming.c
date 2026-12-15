@@ -359,7 +359,8 @@ static void stream_reset_utterance(whispr_stream_t *s)
  */
 static void stream_emit(whispr_stream_t *s, whispr_stream_kind_t kind,
                         const char *text, size_t len,
-                        uint64_t start_abs, uint64_t end_abs)
+                        uint64_t start_abs, uint64_t end_abs,
+                        const float *audio_samples, size_t audio_len)
 {
     if (text == NULL || len == 0) {
         return;
@@ -384,6 +385,8 @@ static void stream_emit(whispr_stream_t *s, whispr_stream_kind_t kind,
     ev.end_ms   = end_ms;
     ev.text     = text;
     ev.text_len = len;
+    ev.audio_samples = (kind == WHISPR_STREAM_FINAL) ? audio_samples : NULL;
+    ev.audio_len     = (kind == WHISPR_STREAM_FINAL) ? audio_len : 0;
 
     if (kind == WHISPR_STREAM_FINAL) {
         s->last_end_ms = end_ms;
@@ -423,7 +426,14 @@ static whispr_error_t stream_run_asr(whispr_stream_t *s,
         char clean[WHISPR_ASR_TEXT_MAX];
         size_t cl = whispr_suppress_hallucinations(res.text, clean, sizeof(clean));
         if (cl > 0) {
-            stream_emit(s, kind, clean, cl, start_abs, start_abs + voiced_samples);
+            /* FINAL 借用原始 s->utt（未降噪、未改动）；partial 恒 NULL/0。
+             * 指针仅在回调期间有效，回调返回后句缓冲会被 reset/复用。 */
+            const float *ev_audio =
+                (kind == WHISPR_STREAM_FINAL) ? s->utt : NULL;
+            size_t ev_audio_len =
+                (kind == WHISPR_STREAM_FINAL) ? audio_samples : 0;
+            stream_emit(s, kind, clean, cl, start_abs,
+                        start_abs + voiced_samples, ev_audio, ev_audio_len);
             emitted = true;
         }
     }
@@ -502,7 +512,7 @@ static whispr_error_t stream_run_window_decode(whispr_stream_t *s)
                     uint64_t end_abs = s->last_voice_cum > s->utt_start
                                            ? s->last_voice_cum : s->cum;
                     stream_emit(s, WHISPR_STREAM_PARTIAL, final_text, fn,
-                                s->utt_start, end_abs);
+                                s->utt_start, end_abs, NULL, 0);
                 }
             }
         }
@@ -668,7 +678,7 @@ static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *sample
                                            ? s->last_voice_cum
                                            : s->cum;
                     stream_emit(s, WHISPR_STREAM_PARTIAL, preview_clean, pl,
-                                s->utt_start, end_abs);
+                                s->utt_start, end_abs, NULL, 0);
                     snprintf(s->last_preview_text, sizeof(s->last_preview_text),
                              "%s", preview_clean);
                     s->last_preview_emit_cum = s->cum;

@@ -34,11 +34,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "asr_engine.h"
 #include "audio_capture.h"
 #include "audio_mic.h"
+#include "diarizer.h"
 #include "ipc_server.h"
 #include "miniaudio.h"
 #include "mixer.h"
@@ -129,14 +131,21 @@ typedef struct {
     whispr_mic_t        *mic;       /* 每会话 */
     whispr_sys_audio_t  *sys;       /* 每会话：系统音频内录（可空） */
     whispr_mixer_t      *mixer;     /* 每会话：双流混音（sys 打开时才建） */
+    /* V2-4 CAM++ 声纹识别器：会话中懒加载、进程内缓存，模型缺失时保持 NULL
+     * 并优雅降级回 mixer 说话人推断（绝不阻断录音）。 */
+    whispr_diarizer_t   *diarizer;
+    bool                 diarizer_warned;
+    /* online_preview 创建时使用的热词文件（变化时重建以生效） */
+    char                 preview_hotwords_file[WHISPR_PATH_MAX];
 
     /* 混音输出缓冲区：麦克风主时钟交付的块最大 100 ms（1600 帧），
      * 这里给足余量，热路径零分配。 */
     float  *mix_buf;
     size_t  mix_cap;
 
-    /* 上一句 final 的说话人标签：灰区/平局时沿用它，避免标签抖动 */
-    char    prev_speaker[16];
+    /* 上一句 final 的说话人标签：灰区/平局时沿用它，避免标签抖动。
+     * 容量必须能容纳声纹注册的中文/长名字（WHISPR_DIARIZER_LABEL_MAX）。 */
+    char    prev_speaker[WHISPR_DIARIZER_LABEL_MAX];
 
     bool    mic_muted;              /* 用户热静音麦克风 */
     bool    sys_muted;              /* 用户热静音系统音频 */
@@ -258,12 +267,45 @@ static void on_stream_event(void *ctx, const whispr_stream_event_t *ev)
 
     bool is_final = (ev->kind == WHISPR_STREAM_FINAL);
 
-    /* 说话人只由混音器的双轨 RMS 时间轴推断。句子定稿时把标签写进
-     * prev_speaker 冻结下来；灰区/平局沿用上一句，绝不随续写闪烁。
-     * 没有混音器（纯麦克风 / 离线转写）时恒为 "me"。 */
-    char speaker_buf[16];
+    /*
+     * 说话人：
+     *   - 定稿句优先走 CAM++ 声纹识别（单麦会议 / transcribe_file 也输出
+     *     spk1 / spk2 / 已注册人名）；
+     *   - 声纹模型不可用或提取失败时才退回 mixer 双轨 RMS 推断；
+     *   - 双轨开启时用区间 RMS 判断本机麦克风是否绝对主导（mic_rms >=
+     *     sys_rms * 2.0 且 mic_rms >= 0.01），作为 mic_dominant_hint。
+     */
+    char speaker_buf[WHISPR_DIARIZER_LABEL_MAX];
     const char *speaker = "me";
-    if (s->mixer != NULL) {
+    bool have_diar_label = false;
+    if (is_final && s->diarizer != NULL && ev->audio_samples != NULL
+        && ev->audio_len > 0) {
+        bool mic_hint = false;
+        if (s->mixer != NULL) {
+            float mic_rms = 0.0f;
+            float sys_rms = 0.0f;
+            double start_sec = (double)ev->start_ms / 1000.0;
+            double end_sec   = (double)ev->end_ms / 1000.0;
+            if (whispr_mixer_segment_rms(s->mixer, start_sec, end_sec,
+                                         &mic_rms, &sys_rms)) {
+                mic_hint = (mic_rms >= sys_rms * 2.0f && mic_rms >= 0.01f);
+            }
+        }
+        char diar_label[WHISPR_DIARIZER_LABEL_MAX];
+        diar_label[0] = '\0';
+        whispr_error_t drc = whispr_diarizer_identify(
+            s->diarizer, ev->audio_samples, ev->audio_len, WHISPR_SAMPLE_RATE,
+            mic_hint, diar_label, sizeof(diar_label));
+        if (drc == WHISPR_OK && diar_label[0] != '\0') {
+            snprintf(speaker_buf, sizeof(speaker_buf), "%s", diar_label);
+            speaker = speaker_buf;
+            snprintf(s->prev_speaker, sizeof(s->prev_speaker), "%s", speaker_buf);
+            speaker = s->prev_speaker;
+            have_diar_label = true;
+        }
+    }
+
+    if (!have_diar_label && s->mixer != NULL) {
         double start_sec = (double)ev->start_ms / 1000.0;
         double end_sec   = (double)ev->end_ms / 1000.0;
         const char *prev = s->prev_speaker[0] != '\0' ? s->prev_speaker : NULL;
@@ -280,6 +322,8 @@ static void on_stream_event(void *ctx, const whispr_stream_event_t *ev)
             snprintf(s->prev_speaker, sizeof(s->prev_speaker), "%s", speaker_buf);
             speaker = s->prev_speaker;
         }
+    } else if (!have_diar_label) {
+        speaker = "me";
     }
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -349,12 +393,24 @@ static whispr_online_asr_t *session_online_preview(whispr_session_t *s)
     if (s == NULL || s->cfg.engine != WHISPR_ENGINE_FIRERED) {
         return NULL;
     }
+    if (s->online_preview != NULL
+        && strcmp(s->preview_hotwords_file, s->cfg.hotwords_file) != 0) {
+        /* 热词文件配置变了：重建预览器让 modified_beam_search 热词生效。
+         * 调用点都在旧 stream 已销毁之后（无并发解码）。 */
+        whispr_online_asr_destroy(s->online_preview);
+        s->online_preview = NULL;
+        s->preview_hotwords_file[0] = '\0';
+    }
     if (s->online_preview == NULL) {
         s->online_preview = whispr_online_asr_create(&s->cfg);
         if (s->online_preview == NULL) {
             fprintf(stderr,
                     "whisper-core: 流式预览模型不可用（~/.whispr/models/streaming-zh-en/），"
                     "engine=firered 将降级为仅 FireRedASR-2 定稿\n");
+        } else {
+            snprintf(s->preview_hotwords_file,
+                     sizeof(s->preview_hotwords_file), "%s",
+                     s->cfg.hotwords_file);
         }
     }
     return s->online_preview;
@@ -409,6 +465,49 @@ static whispr_error_t session_ensure_asr(whispr_session_t *s)
     return WHISPR_OK;
 }
 
+/* ------------------------- V2-4 声纹识别器 ------------------------- */
+
+static void session_diarizer_model_raw(const whispr_session_t *s,
+                                       char *out, size_t cap)
+{
+    const char *dir = (s != NULL && s->cfg.models_dir[0] != '\0')
+                          ? s->cfg.models_dir
+                          : WHISPR_DEFAULT_MODELS_DIR;
+    snprintf(out, cap, "%s/speaker/campplus_zh_en.onnx", dir);
+}
+
+static bool session_diarizer_available(const whispr_session_t *s)
+{
+    char raw[WHISPR_PATH_MAX];
+    char expanded[WHISPR_PATH_MAX];
+    session_diarizer_model_raw(s, raw, sizeof(raw));
+    if (whispr_expand_path(raw, expanded, sizeof(expanded)) != WHISPR_OK) {
+        return false;
+    }
+    return access(expanded, R_OK) == 0;
+}
+
+/* 会话中懒加载；模型缺失/加载失败返回 NULL（只在 stderr 警告一次，不阻断录音） */
+static whispr_diarizer_t *session_ensure_diarizer(whispr_session_t *s)
+{
+    if (s == NULL) {
+        return NULL;
+    }
+    if (s->diarizer != NULL) {
+        return s->diarizer;
+    }
+    char raw[WHISPR_PATH_MAX];
+    session_diarizer_model_raw(s, raw, sizeof(raw));
+    s->diarizer = whispr_diarizer_create(raw, NULL);
+    if (s->diarizer == NULL && !s->diarizer_warned) {
+        s->diarizer_warned = true;
+        fprintf(stderr,
+                "whisper-core: 声纹模型不可用（~/.whispr/models/speaker/campplus_zh_en.onnx），"
+                "说话人识别降级为 mixer 双轨推断\n");
+    }
+    return s->diarizer;
+}
+
 /* 进程退出时释放所有已加载的模型（空闲回收 / shutdown 共用） */
 static void session_release_engines(whispr_session_t *s)
 {
@@ -421,6 +520,11 @@ static void session_release_engines(whispr_session_t *s)
     if (s->online_preview != NULL) {
         whispr_online_asr_destroy(s->online_preview);
         s->online_preview = NULL;
+    }
+    s->preview_hotwords_file[0] = '\0';
+    if (s->diarizer != NULL) {
+        whispr_diarizer_destroy(s->diarizer);
+        s->diarizer = NULL;
     }
     s->asr = NULL;
     s->cfg.hotwords_text[0] = '\0';
@@ -494,7 +598,8 @@ static void print_usage(FILE *out)
             "  -h, --help               显示本帮助\n"
             "\n"
             "命令: hello / list_devices / list_audio_processes / ping / shutdown / start /\n"
-            "      pause / resume / mute / stop / toggle / transcribe_file\n"
+            "      pause / resume / mute / stop / toggle / transcribe_file /\n"
+            "      rename_speaker / enroll_speaker / list_speakers\n"
             "单行 NDJSON 上限 256 KiB；每条命令必须在同一行内。\n"
             "环境变量 WHISPR_DEBUG=1 打开 stderr 排障日志。\n",
             WHISPR_VERSION, WHISPR_DEFAULT_SOCKET);
@@ -696,6 +801,8 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
 
     yyjson_mut_obj_add_bool(doc, root, "running", s->running);
     yyjson_mut_obj_add_bool(doc, root, "paused", s->paused);
+    yyjson_mut_obj_add_bool(doc, root, "diarizer",
+                            s->diarizer != NULL || session_diarizer_available(s));
     yyjson_mut_obj_add_bool(doc, root, "model_loaded", s->asr != NULL);
     yyjson_mut_obj_add_str(doc, root, "engine",
                            s->asr != NULL ? s->asr->name
@@ -976,6 +1083,63 @@ static void session_hotwords_from_request(whispr_session_t *s,
     session_set_hotwords(s, NULL);
 }
 
+/* 请求里的 hotwords 是否被显式清空（空串 / 空数组 / null / 非字符串） */
+static bool request_hotwords_cleared(const whispr_ipc_request_t *req)
+{
+    const yyjson_val *field = whispr_ipc_request_field(req, "hotwords");
+    if (field == NULL) {
+        return false;
+    }
+    if (yyjson_is_str(field)) {
+        const char *v = yyjson_get_str(field);
+        return v == NULL || v[0] == '\0';
+    }
+    if (yyjson_is_arr(field)) {
+        return yyjson_arr_size(field) == 0;
+    }
+    return true;
+}
+
+/*
+ * 可选 hotwords_file：显式传入优先；否则若 ~/.whispr/hotwords.txt 存在且
+ * hotwords 未被显式清空，自动把它透传给真流式预览引擎（modified_beam_search
+ * + hotwords_file）。
+ */
+static void session_apply_hotwords_file(whispr_session_t *s,
+                                        const whispr_ipc_request_t *req)
+{
+    const yyjson_val *field = whispr_ipc_request_field(req, "hotwords_file");
+    if (field != NULL) {
+        if (yyjson_is_str(field)) {
+            const char *v = yyjson_get_str(field);
+            if (v != NULL && v[0] != '\0') {
+                snprintf(s->cfg.hotwords_file, sizeof(s->cfg.hotwords_file),
+                         "%s", v);
+            } else {
+                s->cfg.hotwords_file[0] = '\0';
+            }
+        } else {
+            s->cfg.hotwords_file[0] = '\0';
+        }
+        return;
+    }
+    s->cfg.hotwords_file[0] = '\0';
+    if (request_hotwords_cleared(req)) {
+        return;
+    }
+    char expanded[WHISPR_PATH_MAX];
+    if (whispr_expand_path("~/.whispr/hotwords.txt", expanded,
+                           sizeof(expanded)) != WHISPR_OK) {
+        return;
+    }
+    struct stat st;
+    if (stat(expanded, &st) == 0 && S_ISREG(st.st_mode)
+        && access(expanded, R_OK) == 0) {
+        snprintf(s->cfg.hotwords_file, sizeof(s->cfg.hotwords_file),
+                 "%s", expanded);
+    }
+}
+
 /* 从请求里取可选字段覆盖 cfg（只影响后续的 start） */
 static void apply_start_options(whispr_session_t *s, const whispr_ipc_request_t *req)
 {
@@ -1016,6 +1180,7 @@ static void apply_start_options(whispr_session_t *s, const whispr_ipc_request_t 
 
     /* 热词 / 术语表（M3）：Whisper 进 initial_prompt，SenseVoice 侧留给后处理 */
     session_hotwords_from_request(s, req);
+    session_apply_hotwords_file(s, req);
 
     value = whispr_ipc_request_str_field(req, "save_audio_path");
     if (value != NULL) {
@@ -1155,6 +1320,11 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
 
     session_teardown_audio(s);
 
+    /* V2-4：每场会话重置临时簇并重新加载持久化注册声纹。模型缺失时静默降级。 */
+    if (session_ensure_diarizer(s) != NULL) {
+        (void)whispr_diarizer_reset_session(s->diarizer);
+    }
+
     whispr_error_t rc = session_ensure_asr(s);
     if (rc != WHISPR_OK) {
         *detail = engine_load_hint(s->cfg.engine);
@@ -1292,6 +1462,7 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
         yyjson_mut_obj_add_bool(doc, root, "paused", false);
         yyjson_mut_obj_add_bool(doc, root, "denoiser",
                                 whispr_stream_has_denoiser(s->stream));
+        yyjson_mut_obj_add_bool(doc, root, "diarizer", s->diarizer != NULL);
         yyjson_mut_obj_add_bool(doc, root, "system_audio", s->mixer != NULL);
         yyjson_mut_obj_add_str(doc, root, "audio",
                                s->mixer != NULL
@@ -1346,6 +1517,11 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
     }
 
     apply_start_options(s, req);
+
+    /* 离线转写也开启独立声纹会话（静音/纯单麦音频同样输出 spk1/spk2） */
+    if (session_ensure_diarizer(s) != NULL) {
+        (void)whispr_diarizer_reset_session(s->diarizer);
+    }
 
     whispr_error_t rc = session_ensure_asr(s);
     if (rc != WHISPR_OK) {
@@ -1622,6 +1798,120 @@ static whispr_ipc_reply_t dispatch_request(whispr_ipc_server_t *srv,
         return cmd_transcribe_file(srv, client, s, req);
     }
 
+    if (strcmp(req->cmd, "rename_speaker") == 0) {
+        const char *from = whispr_ipc_request_str_field(req, "from");
+        const char *to   = whispr_ipc_request_str_field(req, "to");
+        if (from == NULL || from[0] == '\0' || to == NULL || to[0] == '\0') {
+            whispr_ipc_send_error(client, "invalid_argument",
+                                  "rename_speaker 需要非空的 \"from\" 与 \"to\" 字段");
+            return WHISPR_IPC_REPLY_OK;
+        }
+        whispr_diarizer_t *d = session_ensure_diarizer(s);
+        if (d == NULL) {
+            whispr_ipc_send_error(client, "diarizer_unavailable",
+                                  "声纹模型不可用（~/.whispr/models/speaker/campplus_zh_en.onnx）");
+            return WHISPR_IPC_REPLY_OK;
+        }
+        whispr_error_t rc = whispr_diarizer_rename(d, from, to);
+        if (rc != WHISPR_OK) {
+            whispr_ipc_send_error(client,
+                                  rc == WHISPR_ERR_INVALID_ARG
+                                      ? "invalid_argument"
+                                      : whispr_error_str(rc),
+                                  rc == WHISPR_ERR_NOT_FOUND
+                                      ? "未找到匹配的说话人"
+                                      : "改名失败（名字非法/重名）");
+            return WHISPR_IPC_REPLY_OK;
+        }
+        yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+        if (doc != NULL) {
+            yyjson_mut_val *root = yyjson_mut_obj(doc);
+            yyjson_mut_doc_set_root(doc, root);
+            yyjson_mut_obj_add_str(doc, root, "ev", "speaker_renamed");
+            yyjson_mut_obj_add_str(doc, root, "from", from);
+            yyjson_mut_obj_add_str(doc, root, "to", to);
+            (void)whispr_ipc_send_doc(client, doc);
+            yyjson_mut_doc_free(doc);
+        }
+        return WHISPR_IPC_REPLY_OK;
+    }
+
+    if (strcmp(req->cmd, "enroll_speaker") == 0) {
+        const char *speaker = whispr_ipc_request_str_field(req, "speaker");
+        const char *name    = whispr_ipc_request_str_field(req, "name");
+        if (speaker == NULL || speaker[0] == '\0'
+            || name == NULL || name[0] == '\0') {
+            whispr_ipc_send_error(client, "invalid_argument",
+                                  "enroll_speaker 需要非空的 \"speaker\" 与 \"name\" 字段");
+            return WHISPR_IPC_REPLY_OK;
+        }
+        whispr_diarizer_t *d = session_ensure_diarizer(s);
+        if (d == NULL) {
+            whispr_ipc_send_error(client, "diarizer_unavailable",
+                                  "声纹模型不可用（~/.whispr/models/speaker/campplus_zh_en.onnx）");
+            return WHISPR_IPC_REPLY_OK;
+        }
+        char out_path[WHISPR_PATH_MAX];
+        out_path[0] = '\0';
+        whispr_error_t rc = whispr_diarizer_enroll(d, speaker, name,
+                                                   out_path, sizeof(out_path));
+        if (rc != WHISPR_OK) {
+            whispr_ipc_send_error(client,
+                                  rc == WHISPR_ERR_INVALID_ARG
+                                      ? "invalid_argument"
+                                      : whispr_error_str(rc),
+                                  rc == WHISPR_ERR_NOT_FOUND
+                                      ? "未找到匹配的说话人"
+                                      : "声纹注册失败（名字非法或写盘失败）");
+            return WHISPR_IPC_REPLY_OK;
+        }
+        yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+        if (doc != NULL) {
+            yyjson_mut_val *root = yyjson_mut_obj(doc);
+            yyjson_mut_doc_set_root(doc, root);
+            yyjson_mut_obj_add_str(doc, root, "ev", "speaker_enrolled");
+            yyjson_mut_obj_add_str(doc, root, "speaker", speaker);
+            yyjson_mut_obj_add_str(doc, root, "name", name);
+            yyjson_mut_obj_add_str(doc, root, "path", out_path);
+            (void)whispr_ipc_send_doc(client, doc);
+            yyjson_mut_doc_free(doc);
+        }
+        return WHISPR_IPC_REPLY_OK;
+    }
+
+    if (strcmp(req->cmd, "list_speakers") == 0) {
+        whispr_diarizer_t *d = session_ensure_diarizer(s);
+        if (d == NULL) {
+            whispr_ipc_send_error(client, "diarizer_unavailable",
+                                  "声纹模型不可用（~/.whispr/models/speaker/campplus_zh_en.onnx）");
+            return WHISPR_IPC_REPLY_OK;
+        }
+        whispr_diarizer_speaker_t items[WHISPR_DIARIZER_MAX_SPEAKERS];
+        size_t n = whispr_diarizer_list(d, items,
+                                        WHISPR_DIARIZER_MAX_SPEAKERS);
+        yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+        if (doc != NULL) {
+            yyjson_mut_val *root = yyjson_mut_obj(doc);
+            yyjson_mut_doc_set_root(doc, root);
+            yyjson_mut_obj_add_str(doc, root, "ev", "speakers");
+            yyjson_mut_val *arr = yyjson_mut_arr(doc);
+            for (size_t i = 0; i < n; i++) {
+                yyjson_mut_val *it = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_str(doc, it, "id", items[i].id);
+                yyjson_mut_obj_add_str(doc, it, "label", items[i].label);
+                yyjson_mut_obj_add_uint(doc, it, "count",
+                                        (uint64_t)items[i].count);
+                yyjson_mut_obj_add_bool(doc, it, "enrolled",
+                                        items[i].enrolled);
+                yyjson_mut_arr_append(arr, it);
+            }
+            yyjson_mut_obj_add_val(doc, root, "speakers", arr);
+            (void)whispr_ipc_send_doc(client, doc);
+            yyjson_mut_doc_free(doc);
+        }
+        return WHISPR_IPC_REPLY_OK;
+    }
+
     if (strcmp(req->cmd, "shutdown") == 0) {
         if (s->running) {
             session_stop(s);
@@ -1642,7 +1932,7 @@ static whispr_ipc_reply_t dispatch_request(whispr_ipc_server_t *srv,
     whispr_ipc_send_error(client, "unknown_command",
                           "未知命令；支持 hello / list_devices / list_audio_processes / ping / "
                           "shutdown / start / pause / resume / mute / stop / toggle / "
-                          "transcribe_file");
+                          "transcribe_file / rename_speaker / enroll_speaker / list_speakers");
     return WHISPR_IPC_REPLY_OK;
 }
 
