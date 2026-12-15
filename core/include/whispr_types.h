@@ -25,7 +25,7 @@ extern "C" {
 /* 默认值仅作兜底：优先用 CMake 传来的 -D（见 target_compile_definitions），
  * 升级时只改 CMakeLists.txt 的 project(VERSION) 一处即可，不会与头文件冲突。 */
 #ifndef WHISPR_VERSION
-#define WHISPR_VERSION           "0.1.0"
+#define WHISPR_VERSION           "0.3.0"
 #endif
 #ifndef WHISPR_PROTO_VERSION
 #define WHISPR_PROTO_VERSION     1     /* NDJSON 协议版本，握手时校验 */
@@ -222,6 +222,8 @@ typedef struct {
     char  hotwords_file[WHISPR_PATH_MAX];
 
     char  save_audio_path[WHISPR_PATH_MAX];  /* 非空则同步写 16 kHz WAV */
+    /* 是否启用 480 ms 真流式预览器（仅 firered 生效）；false 时立省 ~540 MB */
+    bool  streaming_preview;
     int   level_hz;                          /* 音量电平推送频率上限（默认 10） */
     int   idle_exit_seconds;                 /* 空闲自动退出秒数，0 = 不退出 */
 

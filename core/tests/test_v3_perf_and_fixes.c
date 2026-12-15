@@ -407,6 +407,33 @@ static void test_streaming_v3(void)
             whispr_stream_reset(dst);
             whispr_stream_destroy(dst);
         }
+
+        /* 5) 借用模式 set_denoiser：stream 不拥有/不销毁，ASan 验证无 double-free 与泄漏 */
+        whispr_denoiser_t *borrowed = whispr_denoiser_create(model, WHISPR_SAMPLE_RATE);
+        CHECK(borrowed != NULL);
+        whispr_stream_t *bst = whispr_stream_create(asr, &iface, &vcfg);
+        CHECK(bst != NULL);
+        if (borrowed != NULL && bst != NULL) {
+            whispr_stream_set_denoiser(bst, borrowed);
+            CHECK(whispr_stream_has_denoiser(bst));
+            enum { N = 1024 };
+            float buf[N];
+            for (int i = 0; i < N; i++) {
+                buf[i] = 0.05f * (float)sin(2.0 * M_PI * 300.0 * (double)i
+                                            / WHISPR_SAMPLE_RATE);
+            }
+            CHECK_EQ_INT(whispr_stream_feed(bst, buf, N), WHISPR_OK);
+            CHECK_EQ_INT(whispr_stream_flush(bst), WHISPR_OK);
+            whispr_stream_set_denoiser(bst, NULL);
+            CHECK(!whispr_stream_has_denoiser(bst));
+            whispr_stream_destroy(bst);
+            /* 外置对象仍存活：reset 后由调用方销毁 */
+            whispr_denoiser_reset(borrowed);
+            whispr_denoiser_destroy(borrowed);
+        } else {
+            whispr_stream_destroy(bst);
+            whispr_denoiser_destroy(borrowed);
+        }
     } else {
         printf("  skip 整批降噪：模型缺失\n");
     }
@@ -419,6 +446,10 @@ static void test_streaming_v3(void)
 int main(void)
 {
     printf("test_v3_perf_and_fixes\n");
+    whispr_config_t defaults;
+    whispr_config_defaults(&defaults);
+    CHECK(defaults.streaming_preview == true);
+    CHECK(strcmp(WHISPR_VERSION, "0.3.0") == 0);
     test_denoiser_v3();
     test_streaming_v3();
 

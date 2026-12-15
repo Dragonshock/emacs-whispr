@@ -192,6 +192,15 @@ whispr_error_t whispr_stream_feed_ex(whispr_stream_t *s, const float *samples,
  * 句柄由 stream 持有并在 destroy 时释放；失败返回错误且 stream 保持无降噪降级。
  */
 whispr_error_t whispr_stream_enable_denoiser(whispr_stream_t *s, const char *model_path);
+
+/*
+ * 挂载外部持有的 GTCRN 降噪器（借用指针，stream 不 destroy 它）。
+ * 调用方负责生命周期，并在每次新一轮会话前调用 whispr_denoiser_reset()。
+ * 传入 NULL 解除挂载；若此前挂载的是 enable_denoiser 创建的所有权实例，
+ * 则先按所有权规则销毁旧实例，避免泄漏。
+ */
+void whispr_stream_set_denoiser(whispr_stream_t *s, whispr_denoiser_t *denoiser);
+
 bool whispr_stream_has_denoiser(const whispr_stream_t *s);
 
 /*

@@ -108,6 +108,7 @@ void whispr_config_defaults(whispr_config_t *cfg)
     cfg->system_audio      = false;
     cfg->system_audio_pid  = 0;
     cfg->save_audio_path[0] = '\0';
+    cfg->streaming_preview = true;
     cfg->level_hz          = 10;
     cfg->idle_exit_seconds = 60;
 

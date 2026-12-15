@@ -36,6 +36,7 @@ struct whispr_stream {
     whispr_asr_engine_t *asr;
     whispr_vad_iface_t   vad;
     whispr_denoiser_t   *denoiser;   /* GTCRN VAD 侧链（可空 = 优雅降级） */
+    bool                 owns_denoiser; /* true = enable_denoiser 创建，由 stream 销毁 */
     float               *vad_denoise_buf; /* 预分配复用的整批降噪输出 */
     size_t               vad_denoise_cap;
 
@@ -207,8 +208,11 @@ void whispr_stream_destroy(whispr_stream_t *s)
         return;
     }
     whispr_la_destroy(&s->la);
-    whispr_denoiser_destroy(s->denoiser);
+    if (s->owns_denoiser) {
+        whispr_denoiser_destroy(s->denoiser);
+    }
     s->denoiser = NULL;
+    s->owns_denoiser = false;
     free(s->vad_denoise_buf);
     s->vad_denoise_buf = NULL;
     s->vad_denoise_cap = 0;
@@ -290,11 +294,28 @@ whispr_error_t whispr_stream_enable_denoiser(whispr_stream_t *s, const char *mod
         return WHISPR_ERR_MODEL_LOAD;
     }
     pthread_mutex_lock(&s->lock);
-    whispr_denoiser_destroy(s->denoiser);
-    s->denoiser = d;
+    if (s->owns_denoiser) {
+        whispr_denoiser_destroy(s->denoiser);
+    }
+    s->denoiser      = d;
+    s->owns_denoiser = true;
     pthread_mutex_unlock(&s->lock);
     STREAM_DEBUG("GTCRN 降噪 VAD 侧链已启用：%s", model_path);
     return WHISPR_OK;
+}
+
+void whispr_stream_set_denoiser(whispr_stream_t *s, whispr_denoiser_t *denoiser)
+{
+    if (s == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&s->lock);
+    if (s->owns_denoiser && s->denoiser != NULL && s->denoiser != denoiser) {
+        whispr_denoiser_destroy(s->denoiser);
+    }
+    s->denoiser      = denoiser;
+    s->owns_denoiser = false;
+    pthread_mutex_unlock(&s->lock);
 }
 
 bool whispr_stream_has_denoiser(const whispr_stream_t *s)

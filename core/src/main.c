@@ -40,6 +40,7 @@
 #include "asr_engine.h"
 #include "audio_capture.h"
 #include "audio_mic.h"
+#include "denoiser.h"
 #include "diarizer.h"
 #include "ipc_server.h"
 #include "miniaudio.h"
@@ -127,7 +128,8 @@ typedef struct {
      * 流式模型缺失时保持 NULL，优雅降级为只用 FireRedASR-2 定稿。
      */
     whispr_online_asr_t *online_preview;
-    whispr_vad_t        *vad;       /* 每会话 */
+    whispr_vad_t        *vad_cache;      /* 进程级复用 VAD，仅 unload/退出时销毁 */
+    whispr_denoiser_t   *denoiser_cache; /* 进程级复用 GTCRN，仅 unload/退出时销毁 */
     whispr_stream_t     *stream;    /* 每会话 */
     whispr_mic_t        *mic;       /* 每会话 */
     whispr_sys_audio_t  *sys;       /* 每会话：系统音频内录（可空） */
@@ -391,7 +393,8 @@ static const char *engine_load_hint(whispr_engine_t kind)
  */
 static whispr_online_asr_t *session_online_preview(whispr_session_t *s)
 {
-    if (s == NULL || s->cfg.engine != WHISPR_ENGINE_FIRERED) {
+    if (s == NULL || s->cfg.engine != WHISPR_ENGINE_FIRERED
+        || !s->cfg.streaming_preview) {
         return NULL;
     }
     if (s->online_preview != NULL
@@ -424,17 +427,62 @@ static whispr_online_asr_t *session_online_preview(whispr_session_t *s)
  * 会再试（用户可能刚跑完 fetch-models.sh），失败时绝不把一个半初始化的
  * 引擎指针存进缓存。
  */
+static void session_destroy_asr_slot(whispr_session_t *s, int idx)
+{
+    if (s->asr_cache[idx] != NULL) {
+        if (s->asr == s->asr_cache[idx]) {
+            s->asr = NULL;
+        }
+        whispr_asr_engine_destroy(&s->asr_cache[idx]);
+    }
+    s->asr_failed[idx] = false;
+}
+
+static void session_drop_online_preview(whispr_session_t *s)
+{
+    if (s->online_preview != NULL) {
+        whispr_online_asr_destroy(s->online_preview);
+        s->online_preview = NULL;
+    }
+    s->preview_hotwords_file[0] = '\0';
+}
+
+/*
+ * 单槽位主引擎缓存：同一时刻最多只驻留 1 个主引擎。
+ * 切引擎时先释放其它槽位（以及切离 firered 时的流式预览器），再加载新引擎，
+ * 避免多引擎热切导致内存峰值叠加。
+ */
 static whispr_error_t session_ensure_asr(whispr_session_t *s)
 {
     int idx = engine_index(s->cfg.engine);
 
     if (s->asr_cache[idx] != NULL) {
+        for (int i = 0; i < 3; i++) {
+            if (i != idx && s->asr_cache[i] != NULL) {
+                session_destroy_asr_slot(s, i);
+            }
+        }
+        if (s->cfg.engine != WHISPR_ENGINE_FIRERED
+            || !s->cfg.streaming_preview) {
+            session_drop_online_preview(s);
+        }
         s->asr = s->asr_cache[idx];
         /* 热词/语言可能变了：带 configure 的引擎就就地更新（不重载模型） */
         if (s->asr->configure != NULL) {
             (void)s->asr->configure(s->asr, &s->cfg);
         }
         return WHISPR_OK;
+    }
+
+    /* 加载新引擎前，先清掉其它槽位里已加载的旧主引擎，保证单槽位驻留 */
+    for (int i = 0; i < 3; i++) {
+        if (i != idx && s->asr_cache[i] != NULL) {
+            session_destroy_asr_slot(s, i);
+        }
+    }
+    if (s->cfg.engine != WHISPR_ENGINE_FIRERED
+        || !s->cfg.streaming_preview) {
+        session_drop_online_preview(s);
     }
 
     whispr_asr_engine_t *engine = whispr_asr_engine_create(s->cfg.engine);
@@ -513,19 +561,20 @@ static whispr_diarizer_t *session_ensure_diarizer(whispr_session_t *s)
 static void session_release_engines(whispr_session_t *s)
 {
     for (int i = 0; i < 3; i++) {
-        if (s->asr_cache[i] != NULL) {
-            whispr_asr_engine_destroy(&s->asr_cache[i]);
-        }
-        s->asr_failed[i] = false;
+        session_destroy_asr_slot(s, i);
     }
-    if (s->online_preview != NULL) {
-        whispr_online_asr_destroy(s->online_preview);
-        s->online_preview = NULL;
-    }
-    s->preview_hotwords_file[0] = '\0';
+    session_drop_online_preview(s);
     if (s->diarizer != NULL) {
         whispr_diarizer_destroy(s->diarizer);
         s->diarizer = NULL;
+    }
+    if (s->denoiser_cache != NULL) {
+        whispr_denoiser_destroy(s->denoiser_cache);
+        s->denoiser_cache = NULL;
+    }
+    if (s->vad_cache != NULL) {
+        whispr_vad_destroy(s->vad_cache);
+        s->vad_cache = NULL;
     }
     s->asr = NULL;
     s->cfg.hotwords_text[0] = '\0';
@@ -556,10 +605,8 @@ static void session_teardown_audio(whispr_session_t *s)
         whispr_stream_destroy(s->stream);
         s->stream = NULL;
     }
-    if (s->vad != NULL) {
-        whispr_vad_destroy(s->vad);
-        s->vad = NULL;
-    }
+    /* 注意：vad_cache / denoiser_cache 是进程级复用组件，
+     * 这里绝不销毁；只在 session_release_engines / unload_models 时释放。 */
     s->prev_speaker[0] = '\0';
     s->mic_muted      = false;
     s->sys_muted      = false;
@@ -600,7 +647,7 @@ static void print_usage(FILE *out)
             "\n"
             "命令: hello / list_devices / list_audio_processes / ping / shutdown / start /\n"
             "      pause / resume / mute / stop / toggle / transcribe_file /\n"
-            "      rename_speaker / enroll_speaker / list_speakers\n"
+            "      unload_models / rename_speaker / enroll_speaker / list_speakers\n"
             "单行 NDJSON 上限 256 KiB；每条命令必须在同一行内。\n"
             "环境变量 WHISPR_DEBUG=1 打开 stderr 排障日志。\n",
             WHISPR_VERSION, WHISPR_DEFAULT_SOCKET);
@@ -805,6 +852,7 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
     yyjson_mut_obj_add_bool(doc, root, "diarizer",
                             s->diarizer != NULL || session_diarizer_available(s));
     yyjson_mut_obj_add_bool(doc, root, "model_loaded", s->asr != NULL);
+    yyjson_mut_obj_add_bool(doc, root, "streaming_preview", s->cfg.streaming_preview);
     yyjson_mut_obj_add_str(doc, root, "engine",
                            s->asr != NULL ? s->asr->name
                                           : engine_name(s->cfg.engine));
@@ -1190,6 +1238,15 @@ static void apply_start_options(whispr_session_t *s, const whispr_ipc_request_t 
 
     const yyjson_val *field = NULL;
 
+    /* 默认开启流式预览；显式传 false 时关闭。关闭后已加载的
+     * online_preview 由 session_ensure_asr 在旧 stream 销毁之后统一释放。 */
+    field = whispr_ipc_request_field(req, "streaming_preview");
+    if (yyjson_is_bool(field)) {
+        s->cfg.streaming_preview = yyjson_get_bool(field);
+    } else {
+        s->cfg.streaming_preview = true;
+    }
+
     /* system_audio: true / false / 目标 App PID（>0 时定向捕获单个进程）。
      * 每次都显式重置，避免上一次会议的设置泄漏到这一次听写。 */
     field = whispr_ipc_request_field(req, "system_audio");
@@ -1285,16 +1342,24 @@ static void session_enable_denoiser(whispr_session_t *s, whispr_stream_t *stream
     if (s == NULL || stream == NULL) {
         return;
     }
-    char raw[WHISPR_PATH_MAX];
-    char path[WHISPR_PATH_MAX];
-    snprintf(raw, sizeof(raw), "%s/denoiser/gtcrn_simple.onnx", s->cfg.models_dir);
-    if (whispr_expand_path(raw, path, sizeof(path)) != WHISPR_OK) {
-        return;
+    if (s->denoiser_cache == NULL) {
+        char raw[WHISPR_PATH_MAX];
+        char path[WHISPR_PATH_MAX];
+        snprintf(raw, sizeof(raw), "%s/denoiser/gtcrn_simple.onnx", s->cfg.models_dir);
+        if (whispr_expand_path(raw, path, sizeof(path)) != WHISPR_OK) {
+            return;
+        }
+        if (access(path, R_OK) != 0) {
+            return;
+        }
+        s->denoiser_cache = whispr_denoiser_create(path, WHISPR_SAMPLE_RATE);
+        if (s->denoiser_cache == NULL) {
+            return;
+        }
     }
-    if (access(path, R_OK) != 0) {
-        return;
-    }
-    (void)whispr_stream_enable_denoiser(stream, path);
+    whispr_denoiser_reset(s->denoiser_cache);
+    /* 借用指针：生命周期归 session 的 denoiser_cache 所有 */
+    whispr_stream_set_denoiser(stream, s->denoiser_cache);
 }
 
 /*
@@ -1318,11 +1383,14 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
         return WHISPR_ERR_PERM_MIC;
     }
 
+    /* 先停麦并销毁旧 stream/mixer（join 消费线程），再修改 cfg：
+     * apply_start_options 与后续的 session_ensure_asr 都可能释放
+     * 仍被旧 stream / mic 线程借用的 online_preview 等资源。 */
+    session_teardown_audio(s);
+
     if (req != NULL) {
         apply_start_options(s, req);
     }
-
-    session_teardown_audio(s);
 
     /* V2-4：每场会话重置临时簇并重新加载持久化注册声纹。模型缺失时静默降级。 */
     if (session_ensure_diarizer(s) != NULL) {
@@ -1335,14 +1403,18 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
         return rc;
     }
 
-    /* VAD：每次开录都新建，避免带上上一次的语音/静音计数 */
-    s->vad = whispr_vad_create(&s->cfg.vad, s->cfg.vad_model_path, WHISPR_SAMPLE_RATE);
-    if (s->vad == NULL) {
-        *detail = "Silero VAD 加载失败（~/.whispr/models/silero_vad.onnx）";
-        return WHISPR_ERR_MODEL_LOAD;
+    /* VAD：进程级复用，每次使用前 clear 掉上一次的语音/静音状态 */
+    if (s->vad_cache == NULL) {
+        s->vad_cache = whispr_vad_create(&s->cfg.vad, s->cfg.vad_model_path,
+                                         WHISPR_SAMPLE_RATE);
+        if (s->vad_cache == NULL) {
+            *detail = "Silero VAD 加载失败（~/.whispr/models/silero_vad.onnx）";
+            return WHISPR_ERR_MODEL_LOAD;
+        }
     }
+    whispr_vad_clear(s->vad_cache);
 
-    whispr_vad_iface_t iface = whispr_vad_iface(s->vad);
+    whispr_vad_iface_t iface = whispr_vad_iface(s->vad_cache);
     s->stream = whispr_stream_create(s->asr, &iface, &s->cfg.vad);
     if (s->stream == NULL) {
         session_teardown_audio(s);
@@ -1350,7 +1422,7 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
         return WHISPR_ERR_OOM;
     }
     whispr_stream_set_event_fn(s->stream, on_stream_event, s);
-    if (s->cfg.engine == WHISPR_ENGINE_FIRERED) {
+    if (s->cfg.engine == WHISPR_ENGINE_FIRERED && s->cfg.streaming_preview) {
         whispr_online_asr_t *preview = session_online_preview(s);
         if (preview != NULL) {
             whispr_stream_set_online_preview(s->stream, preview);
@@ -1466,6 +1538,8 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
         yyjson_mut_obj_add_bool(doc, root, "paused", false);
         yyjson_mut_obj_add_bool(doc, root, "denoiser",
                                 whispr_stream_has_denoiser(s->stream));
+        yyjson_mut_obj_add_bool(doc, root, "streaming_preview",
+                                s->cfg.streaming_preview);
         yyjson_mut_obj_add_bool(doc, root, "diarizer", s->diarizer != NULL);
         yyjson_mut_obj_add_bool(doc, root, "system_audio", s->mixer != NULL);
         yyjson_mut_obj_add_str(doc, root, "audio",
@@ -1534,18 +1608,20 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
         return WHISPR_IPC_REPLY_OK;
     }
 
-    whispr_vad_t *vad = whispr_vad_create(&s->cfg.vad, s->cfg.vad_model_path,
-                                          WHISPR_SAMPLE_RATE);
-    if (vad == NULL) {
-        whispr_ipc_send_error(client, whispr_error_str(WHISPR_ERR_MODEL_LOAD),
-                              "Silero VAD 加载失败（~/.whispr/models/silero_vad.onnx）");
-        return WHISPR_IPC_REPLY_OK;
+    if (s->vad_cache == NULL) {
+        s->vad_cache = whispr_vad_create(&s->cfg.vad, s->cfg.vad_model_path,
+                                         WHISPR_SAMPLE_RATE);
+        if (s->vad_cache == NULL) {
+            whispr_ipc_send_error(client, whispr_error_str(WHISPR_ERR_MODEL_LOAD),
+                                  "Silero VAD 加载失败（~/.whispr/models/silero_vad.onnx）");
+            return WHISPR_IPC_REPLY_OK;
+        }
     }
-    whispr_vad_iface_t iface = whispr_vad_iface(vad);
+    whispr_vad_clear(s->vad_cache);
+    whispr_vad_iface_t iface = whispr_vad_iface(s->vad_cache);
 
     whispr_stream_t *stream = whispr_stream_create(s->asr, &iface, &s->cfg.vad);
     if (stream == NULL) {
-        whispr_vad_destroy(vad);
         whispr_ipc_send_error(client, whispr_error_str(WHISPR_ERR_OOM), "内存不足");
         return WHISPR_IPC_REPLY_OK;
     }
@@ -1566,7 +1642,6 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
     ma_result mr = ma_decoder_init_file(path, &dcfg, &decoder);
     if (mr != MA_SUCCESS) {
         whispr_stream_destroy(stream);
-        whispr_vad_destroy(vad);
         whispr_ipc_send_error(client, whispr_error_str(WHISPR_ERR_NOT_FOUND),
                               "无法解码该音频文件（支持 WAV / MP3 / FLAC）");
         return WHISPR_IPC_REPLY_OK;
@@ -1580,7 +1655,6 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
     if (chunk == NULL) {
         ma_decoder_uninit(&decoder);
         whispr_stream_destroy(stream);
-        whispr_vad_destroy(vad);
         whispr_ipc_send_error(client, whispr_error_str(WHISPR_ERR_OOM), "内存不足");
         return WHISPR_IPC_REPLY_OK;
     }
@@ -1607,7 +1681,6 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
     free(chunk);
     ma_decoder_uninit(&decoder);
     whispr_stream_destroy(stream);
-    whispr_vad_destroy(vad);
 
     /* 事件是投递到队列的，这里在主线程立即排一次，保证 transcribe_file
      * 返回前客户端已经拿到全部 final（stdio 场景尤其重要）。 */
@@ -1916,6 +1989,17 @@ static whispr_ipc_reply_t dispatch_request(whispr_ipc_server_t *srv,
         return WHISPR_IPC_REPLY_OK;
     }
 
+    if (strcmp(req->cmd, "unload_models") == 0) {
+        if (s->running) {
+            whispr_ipc_send_error(client, "busy",
+                                  "麦克风采集正在进行中，先 stop 再 unload_models");
+            return WHISPR_IPC_REPLY_OK;
+        }
+        session_release_engines(s);
+        emit_status(s, "models_unloaded");
+        return WHISPR_IPC_REPLY_OK;
+    }
+
     if (strcmp(req->cmd, "shutdown") == 0) {
         if (s->running) {
             session_stop(s);
@@ -1936,7 +2020,8 @@ static whispr_ipc_reply_t dispatch_request(whispr_ipc_server_t *srv,
     whispr_ipc_send_error(client, "unknown_command",
                           "未知命令；支持 hello / list_devices / list_audio_processes / ping / "
                           "shutdown / start / pause / resume / mute / stop / toggle / "
-                          "transcribe_file / rename_speaker / enroll_speaker / list_speakers");
+                          "transcribe_file / unload_models / rename_speaker / "
+                          "enroll_speaker / list_speakers");
     return WHISPR_IPC_REPLY_OK;
 }
 
