@@ -690,13 +690,18 @@
                 (should (> (length text) 2))
                 (should (string-match-p "[^[:ascii:]]" text))   ; 中文
                 (should (string-match-p "\\`- \\[00:" text))    ; 带时间戳的段落
-                (should (string-match-p "\\[我\\]" text)))      ; 说话人标签
+                ;; V2：核心可输出 me / spk1…；显示为 [我] 或 [发言人 N]
+                (should (string-match-p
+                         "\\[\\(?:我\\|对方\\|发言人 [0-9]+\\|spk[0-9]+\\)\\]"
+                         text)))
               (goto-char (point-min))
               (let ((start (get-text-property (point) 'whispr-start)))
                 (should (numberp start))
                 (should (>= start 0.0)))
               (should (numberp (get-text-property (point) 'whispr-end)))
-              (should (equal (get-text-property (point) 'whispr-speaker) "me"))
+              (let ((speaker (get-text-property (point) 'whispr-speaker)))
+                (should (and (stringp speaker)
+                             (not (string-empty-p speaker)))))
               (should (integerp (get-text-property (point) 'whispr-seg-id)))
               (should (equal (get-text-property (point) 'whispr-audio) zh)))
 

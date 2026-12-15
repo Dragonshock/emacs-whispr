@@ -333,6 +333,48 @@ TEXT 是正文；SEQ-ID 缺省自动递增（从 1 开始），START / END 是�
                       (list speaker segment-id)))
     t))
 
+(defun whispr-storage-rename-speaker (session-id old-speaker new-speaker)
+  "把 SESSION-ID 下所有说话人为 OLD-SPEAKER 的段落改名为 NEW-SPEAKER。
+
+同时刷新 `sessions.updated_at'，返回受影响的段落数（没有匹配时为 0）。"
+  (let ((db (whispr-storage--db)))
+    (if (and (stringp old-speaker)
+             (not (string-empty-p old-speaker))
+             (stringp new-speaker)
+             (not (string-empty-p new-speaker))
+             (not (equal old-speaker new-speaker)))
+        (let ((changed (sqlite-execute
+                        db
+                        "UPDATE segments SET speaker = ? WHERE session_id = ? AND speaker = ?"
+                        (list new-speaker session-id old-speaker))))
+          (sqlite-execute db
+                          "UPDATE sessions SET updated_at = ? WHERE id = ?"
+                          (list (whispr-storage--now) session-id))
+          changed)
+      0)))
+
+(defun whispr-storage-update-segment-text (session-id seq-id new-text)
+  "按 SESSION-ID 与 SEQ-ID 更新段落正文为 NEW-TEXT，并同步维护 FTS 索引。
+
+先删旧 rowid 的 FTS 行再按新正文重新插入，保证全文检索立即可查到纠错后
+的新词；会话 `updated_at' 也一并刷新。找到并更新返回 t，找不到返回 nil。"
+  (let* ((db (whispr-storage--db))
+         (row (car (sqlite-select
+                    db
+                    "SELECT id FROM segments WHERE session_id = ? AND seq_id = ?"
+                    (list session-id seq-id)))))
+    (when row
+      (let ((segment-id (car row))
+            (text (or new-text "")))
+        (sqlite-execute db "UPDATE segments SET text = ? WHERE id = ?"
+                        (list text segment-id))
+        (whispr-storage--fts-delete db segment-id)
+        (whispr-storage--fts-index db segment-id text)
+        (sqlite-execute db
+                        "UPDATE sessions SET updated_at = ? WHERE id = ?"
+                        (list (whispr-storage--now) session-id))
+        t))))
+
 (defconst whispr-storage--summary-columns
   '((meeting . "summary_meeting")
     (brief . "summary_brief")
@@ -664,6 +706,7 @@ TEXT 是正文；SEQ-ID 缺省自动递增（从 1 开始），START / END 是�
      'whispr-end (plist-get segment :end)
      'whispr-speaker (plist-get segment :speaker)
      'whispr-seg-id (plist-get segment :id)
+     'whispr-seq-id (plist-get segment :seq-id)
      'whispr-audio audio)))
 
 (defun whispr-storage--session-buffer (session)

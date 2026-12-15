@@ -124,7 +124,10 @@ nil 表示自动探测：优先仓库内 `build/whisper-core`（开发时的最�
     ("resume" . ("status" "resumed"))
     ("mute" . ("status" "muted"))
     ("stop" . ("status" "stopped"))
-    ("transcribe_file" . ("status" "transcribe_done")))
+    ("transcribe_file" . ("status" "transcribe_done"))
+    ("rename_speaker" . "speaker_renamed")
+    ("enroll_speaker" . "speaker_enrolled")
+    ("list_speakers" . "speakers"))
   "同步请求和回复事件的对应关系。")
 
 (defconst whispr-ipc--stream-events

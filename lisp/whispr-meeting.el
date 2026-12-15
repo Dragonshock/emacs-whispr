@@ -29,6 +29,12 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'whispr-buffer)
+(require 'whispr-ipc)
+
+(declare-function whispr-storage-rename-speaker "whispr-storage"
+                  (session-id old-speaker new-speaker))
+(defvar whispr-storage--session-id)
+(defvar whispr-language)
 
 (defgroup whispr-meeting nil
   "会议实时转写缓冲区。"
@@ -38,7 +44,8 @@
 (defcustom whispr-meeting-engine "sensevoice"
   "会议模式默认使用的 ASR 引擎。"
   :type '(choice (const :tag "SenseVoice" "sensevoice")
-                 (const :tag "Whisper" "whisper"))
+                 (const :tag "Whisper" "whisper")
+                 (const :tag "FireRedASR-2 + 480ms 流式预览（V2 推荐）" "firered"))
   :group 'whispr-meeting)
 
 (defcustom whispr-meeting-audio-directory (expand-file-name "~/.whispr/audio")
@@ -98,6 +105,7 @@
     (define-key map (kbd "C-c C-m") 'whispr-toggle-mute)
     (define-key map (kbd "C-c C-y") 'whispr-toggle-system-audio-mute)
     (define-key map (kbd "C-c C-o") 'whispr-meeting-play-at-point)
+    (define-key map (kbd "C-c C-r") 'whispr-meeting-rename-speaker)
     (define-key map (kbd "C-c C-g") 'whispr-summary-generate)
     (define-key map (kbd "C-c C-k") 'whispr-summary-abort)
     (define-key map (kbd "C-c C-e") 'whispr-export)
@@ -107,8 +115,9 @@
   "`whispr-meeting-mode' 的按键映射。
 
 C-c C-p 暂停/继续、C-c C-s 停止、C-c C-m 麦克风静音、C-c C-y 电脑系统
-音频静音、C-c C-g 生成 AI 会议纪要、C-c C-k 中断流式生成、C-c C-e 导出、
-C-c C-h 打开历史库、RET / C-c C-o 回放光标所在句的原声（再按一次停止）。")
+音频静音、C-c C-r 给说话人改名并可选注册声纹、C-c C-g 生成 AI 会议纪要、
+C-c C-k 中断流式生成、C-c C-e 导出、C-c C-h 打开历史库、RET / C-c C-o
+回放光标所在句的原声（再按一次停止）。")
 
 (declare-function whispr-pause-or-resume "whispr" ())
 (declare-function whispr-stop "whispr" ())
@@ -152,14 +161,26 @@ nil 表示当前时间。目录不存在时自动创建。"
                               (format-time-string "%Y%m%d_%H%M%S" time))
                       dir)))
 
-(defun whispr-meeting--insert-header (engine audio)
+(defun whispr-meeting--default-language (&optional language)
+  "确定写入 `#+LANGUAGE:' 的语言：LANGUAGE > `whispr-language' > \"zh\"。"
+  (let ((lang (or language
+                  (and (boundp 'whispr-language)
+                       (symbol-value 'whispr-language))
+                  "zh")))
+    (if (and (stringp lang) (not (string-empty-p (string-trim lang))))
+        (string-trim lang)
+      "zh")))
+
+(defun whispr-meeting--insert-header (engine audio &optional language)
   "插入会议缓冲区头；返回插入锚点的位置。
 
-ENGINE 与 AUDIO 写进 `#+ENGINE:' / `#+AUDIO:'。锚点落在
+ENGINE、AUDIO 与 LANGUAGE 分别写进 `#+ENGINE:' / `#+AUDIO:' /
+`#+LANGUAGE:'（LANGUAGE 缺省取 `whispr-language' 或 \"zh\"）。锚点落在
 `* 转写正文' 换行之后、`* AI 会议纪要' 之前。"
   (let ((stamp (whispr-meeting--timestamp)))
     (insert (format "#+TITLE: %s\n" (format whispr-meeting-title-format stamp)))
     (insert (format "#+ENGINE: %s\n" (or engine whispr-meeting-engine)))
+    (insert (format "#+LANGUAGE: %s\n" (whispr-meeting--default-language language)))
     (insert (format "#+AUDIO: %s\n" (or audio "")))
     (insert (format "#+DATE: %s\n" (whispr-meeting--iso-timestamp)))
     (insert "\n")
@@ -169,13 +190,13 @@ ENGINE 与 AUDIO 写进 `#+ENGINE:' / `#+AUDIO:'。锚点落在
       anchor)))
 
 ;;;###autoload
-(defun whispr-meeting-create (&optional engine audio)
+(defun whispr-meeting-create (&optional engine audio language)
   "创建并返回会议转写缓冲区（不启动采集）。
 
 缓冲区名为 `*Whispr: MM-DD HH:MM*'，自带 `#+TITLE:' / `#+ENGINE:' /
-`#+AUDIO:' / `#+DATE:' 元信息头、`* 转写正文' 与 `* AI 会议纪要'。
-插入锚点固定在正文标题下方：后续 partial / final 都从那里开始写，
-写多少都不会越过 `* AI 会议纪要'。"
+`#+LANGUAGE:' / `#+AUDIO:' / `#+DATE:' 元信息头、`* 转写正文' 与
+`* AI 会议纪要'。插入锚点固定在正文标题下方：后续 partial / final 都从
+那里开始写，写多少都不会越过 `* AI 会议纪要'。"
   (let ((buffer (generate-new-buffer
                  (format "*Whispr: %s*" (whispr-meeting--timestamp)))))
     (with-current-buffer buffer
@@ -186,12 +207,89 @@ ENGINE 与 AUDIO 写进 `#+ENGINE:' / `#+AUDIO:'。锚点落在
         (setq-local whispr--audio-path audio)
         (let ((anchor (whispr-meeting--insert-header
                        (or engine whispr-meeting-engine)
-                       audio)))
+                       audio language)))
           ;; 锚点 = 正文标题换行之后、纪要标题之前
           (whispr-buffer-setup anchor)))
       (goto-char (point-min))
       (setq whispr-meeting--buffer buffer))
     buffer))
+
+;;;; ------------------------------ 说话人改名与声纹注册 ------------------------------
+
+(defun whispr-meeting--buffer-speakers (&optional buffer)
+  "返回 BUFFER（默认当前）里出现过的说话人原始值列表（去重保序）。"
+  (with-current-buffer (or buffer (current-buffer))
+    (let ((speakers nil))
+      (save-excursion
+        (goto-char (point-min))
+        (while (not (eobp))
+          (let ((speaker (get-text-property (line-beginning-position)
+                                            'whispr-speaker)))
+            (when (and (stringp speaker)
+                       (not (string-empty-p speaker)))
+              (cl-pushnew speaker speakers :test #'equal)))
+          (forward-line 1)))
+      (nreverse speakers))))
+
+(defun whispr-meeting--read-speaker-at-point ()
+  "交互读取要改名的说话人：优先光标处属性，否则从已有说话人中补全。"
+  (let ((speaker (get-text-property (point) 'whispr-speaker)))
+    (if (and (stringp speaker) (not (string-empty-p speaker)))
+        speaker
+      (let ((speakers (whispr-meeting--buffer-speakers)))
+        (unless speakers
+          (user-error "whispr：当前缓冲区里还没有带说话人的转写段落"))
+        (completing-read "要改名的说话人: " speakers nil t nil nil
+                         (car speakers))))))
+
+;;;###autoload
+(defun whispr-meeting-rename-speaker (old-speaker new-speaker &optional enroll)
+  "把当前会议里的说话人 OLD-SPEAKER 改名为 NEW-SPEAKER。
+
+交互（C-c C-r）自动取光标处 `whispr-speaker' 或从已有说话人补全，读取新
+名字并询问是否同时注册声纹。程序调用可传 `(OLD NEW &optional ENROLL)'。
+
+依次完成：① 刷新当前缓冲区的标签与 `whispr-speaker' 属性；② 若当前缓冲
+区已关联 SQLite 会话则同步更新数据库；③ 若 IPC 已连接则发送
+`rename_speaker`；④ 若用户确认或 ENROLL 非 nil，再发送 `enroll_speaker'
+把声纹保存到 `~/.whispr/voiceprints/'。返回缓冲区内更新的段落数。"
+  (interactive
+   (let* ((old (whispr-meeting--read-speaker-at-point))
+          (label (or (whispr-buffer-speaker-label old) old))
+          (new (string-trim
+                (read-string (format "把「%s」改名为: " label)))))
+     (unless (not (string-empty-p new))
+       (user-error "whispr：新说话人名不能为空"))
+     (list old new
+           (yes-or-no-p (format "同时把「%s」的声纹保存到 ~/.whispr/voiceprints/？"
+                                new)))))
+  (let* ((old (and (stringp old-speaker) (string-trim old-speaker)))
+         (new (and (stringp new-speaker) (string-trim new-speaker)))
+         (buffer (current-buffer))
+         (session-id (and (boundp 'whispr-storage--session-id)
+                          whispr-storage--session-id))
+         (renamed 0)
+         (db-renamed 0))
+    (unless (and old (not (string-empty-p old)))
+      (user-error "whispr：要改名的说话人不能为空"))
+    (unless (and new (not (string-empty-p new)))
+      (user-error "whispr：新说话人名不能为空"))
+    (unless (equal old new)
+      (setq renamed (whispr-buffer-rename-speaker buffer old new))
+      (when (and session-id (fboundp 'whispr-storage-rename-speaker))
+        (setq db-renamed (whispr-storage-rename-speaker session-id old new)))
+      (when (whispr-ipc-connected-p)
+        (whispr-ipc-call "rename_speaker"
+                         (list :from old :to new))))
+    (when enroll
+      (when (whispr-ipc-connected-p)
+        (whispr-ipc-call "enroll_speaker"
+                         (list :speaker new :name new))))
+    (message "whispr：已将「%s」改名为「%s」（缓冲区 %d 段%s%s）"
+             old new renamed
+             (if session-id (format "，数据库 %s 段" db-renamed) "")
+             (if enroll "，已加上声纹注册" ""))
+    renamed))
 
 ;;;; ------------------------------ 原声回放 ------------------------------
 
@@ -371,16 +469,19 @@ END 停在下一个顶层标题（`* ' 开头）之前；`** ' 子标题不算�
   "解析 [BEG, END) 里的转写行，返回段落 plist 列表。
 
 时间优先用文字上的 `whispr-start' / `whispr-end' 属性（精确到小数秒），
-没有属性时才从 `HH:MM:SS' 标签反推（历史数据 / 手工编辑过的行）。"
-  (let ((segments nil)
-        (seq 0))
+没有属性时才从 `HH:MM:SS' 标签反推（历史数据 / 手工编辑过的行）。
+
+段落序号优先保留文字上的 `whispr-seq-id' 属性 —— 核心的 final `:id'
+从 0 起且会在噪声/幻觉被丢弃时跳号，缓冲区与 SQLite 必须使用同一序号，
+否则微批纠错回写会错位。属性缺失、非法或与前面的段落重复时，再分配一个
+不与任何已保留序号冲突的正整数。"
+  (let ((raw nil))
     (save-excursion
       (goto-char beg)
       (let ((case-fold-search nil))
         (while (and (< (point) end) (not (eobp)))
           (let ((line-beg (point)))
             (when (looking-at whispr-meeting--segment-regexp)
-              (setq seq (1+ seq))
               (let* ((h (string-to-number (match-string 1)))
                      (m (string-to-number (match-string 2)))
                      (s (string-to-number (match-string 3)))
@@ -388,22 +489,47 @@ END 停在下一个顶层标题（`* ' 开头）之前；`** ' 子标题不算�
                      (prop-start (get-text-property line-beg 'whispr-start))
                      (prop-end (get-text-property line-beg 'whispr-end))
                      (prop-speaker (get-text-property line-beg 'whispr-speaker))
+                     (prop-seq (get-text-property line-beg 'whispr-seq-id))
                      (text (string-trim
                             (replace-regexp-in-string
                              "[ \t\n\r]+" " "
                              (substring-no-properties (match-string 5))))))
                 (unless (string-empty-p text)
-                  (push (list :seq-id seq
-                              :start (if (numberp prop-start)
-                                         (float prop-start)
-                                       (float (+ (* h 3600) (* m 60) s)))
-                              :end (and (numberp prop-end) (float prop-end))
-                              :speaker (or (and (stringp prop-speaker) prop-speaker)
-                                           (whispr-meeting--speaker-from-label label))
-                              :text text)
-                        segments)))))
+                  (push (list (and (integerp prop-seq)
+                                   (>= prop-seq 0)
+                                   prop-seq)
+                              (list :start (if (numberp prop-start)
+                                               (float prop-start)
+                                             (float (+ (* h 3600) (* m 60) s)))
+                                    :end (and (numberp prop-end) (float prop-end))
+                                    :speaker (or (and (stringp prop-speaker)
+                                                      prop-speaker)
+                                                 (whispr-meeting--speaker-from-label
+                                                  label))
+                                    :text text))
+                        raw)))))
           (forward-line 1))))
-    (nreverse segments)))
+    (let* ((raw (nreverse raw))
+           (reserved (make-hash-table :test #'eql))
+           (used (make-hash-table :test #'eql))
+           (fallback 0)
+           (segments nil))
+      ;; 先登记所有合法显式序号，保证自动分配的兜底序号不会抢占它们。
+      (dolist (entry raw)
+        (when (car entry)
+          (puthash (car entry) t reserved)))
+      (dolist (entry raw)
+        (let* ((requested (car entry))
+               (seq (if (and requested (not (gethash requested used)))
+                        requested
+                      (progn
+                        (while (or (gethash (1+ fallback) used)
+                                   (gethash (1+ fallback) reserved))
+                          (setq fallback (1+ fallback)))
+                        (setq fallback (1+ fallback))))))
+          (puthash seq t used)
+          (push (append (list :seq-id seq) (cadr entry)) segments)))
+      (nreverse segments))))
 
 (defun whispr-meeting--summary-kind (label)
   "把 `** 会议纪要' 这类小标题翻成类型符号；不认识的标题返回 nil。"

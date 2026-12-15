@@ -30,13 +30,15 @@
 (require 'whispr-meeting)
 (require 'whispr-storage)
 (require 'whispr-summary)
+(require 'whispr-refine)
 
 ;;;; ============================== 用户可调项 ==============================
 
 (defcustom whispr-engine "sensevoice"
   "start 时使用的 ASR 引擎。"
   :type '(choice (const :tag "SenseVoice（默认，中英混说）" "sensevoice")
-                 (const :tag "Whisper（M3 起可用）" "whisper"))
+                 (const :tag "Whisper（M3 起可用）" "whisper")
+                 (const :tag "FireRedASR-2 + 480ms 流式预览（V2 推荐）" "firered"))
   :group 'whispr)
 
 (defcustom whispr-language "auto"
@@ -61,6 +63,57 @@ Whisper 引擎会把它拼成一句自然语言放进 `initial_prompt'（例如
                  (string :tag "逗号分隔的字符串")
                  (repeat :tag "词表" string))
   :group 'whispr)
+
+(defcustom whispr-hotwords-file (expand-file-name "~/.whispr/hotwords.txt")
+  "统一热词表文件路径（默认 `~/.whispr/hotwords.txt'）。
+
+文件按 UTF-8 读取：忽略 `#` 注释与空行，支持逗号、顿号、换行分隔，
+自动与 `whispr-hotwords' 合并去重；启动时既作为合并后的 `:hotwords'
+下发给所有引擎，也把文件路径透传为核心真流式预览的 `:hotwords_file'。"
+  :type 'file
+  :group 'whispr)
+
+(defun whispr--split-hotwords (value)
+  "把 VALUE（字符串或字符串列表）按逗号/顿号/换行拆成去空白的词列表。"
+  (cond
+   ((null value) nil)
+   ((stringp value)
+    (delq nil
+          (mapcar (lambda (part)
+                    (let ((part (string-trim part)))
+                      (unless (string-empty-p part) part)))
+                  (split-string value "[,，、\r\n]+" t))))
+   ((listp value)
+    (apply #'append (mapcar #'whispr--split-hotwords value)))
+   (t nil)))
+
+(defun whispr--read-hotwords-file (file)
+  "读取 FILE 里的热词；忽略 `#` 注释与空行，支持逗号/顿号/换行分隔。"
+  (when (and (stringp file) (not (string-empty-p file)))
+    (let ((path (expand-file-name file)))
+      (when (and (file-readable-p path) (not (file-directory-p path)))
+        (condition-case nil
+            (with-temp-buffer
+              (let ((coding-system-for-read 'utf-8))
+                (insert-file-contents path))
+              (let ((content (replace-regexp-in-string "#[^\n\r]*" ""
+                                                       (buffer-string))))
+                (whispr--split-hotwords content)))
+          (error nil))))))
+
+(defun whispr-collect-hotwords ()
+  "合并 `whispr-hotwords' 与 `whispr-hotwords-file' 并去重，返回词列表。
+
+保留首次出现的顺序；文件里的 `#` 注释与空行被忽略，支持逗号、顿号、
+换行分隔（不会按空格拆，因此「GLM 5.4」这类含空格术语保持完整）。"
+  (let ((seen (make-hash-table :test 'equal))
+        (result nil))
+    (dolist (word (append (whispr--split-hotwords whispr-hotwords)
+                          (whispr--read-hotwords-file whispr-hotwords-file)))
+      (unless (gethash word seen)
+        (puthash word t seen)
+        (setq result (cons word result))))
+    (nreverse result)))
 
 (defcustom whispr-start-timeout 30.0
   "等待 `start' 回复（含首次加载模型）的最长秒数。"
@@ -170,16 +223,28 @@ TRANSPORT 为 nil 时用 `whispr-ipc-transport'；不过非交互（`emacs
 
 MODE 为 `meeting' 且 `whispr-meeting-system-audio' 非 nil 时请求系统
 音频内录（混音在核心 mixer 里完成）。"
-  (append (list :engine whispr-engine :lang whispr-language
-                :system_audio (if (and (eq mode 'meeting)
-                                       whispr-meeting-system-audio)
-                                  t :false))
-          (when whispr-hotwords
-            (list :hotwords whispr-hotwords))
-          (when (and whispr-mic-uid (not (string-empty-p whispr-mic-uid)))
-            (list :mic_uid whispr-mic-uid))
-          (when audio
-            (list :save_audio_path audio))))
+  (let* ((hotwords (whispr-collect-hotwords))
+         (hotwords-file (and (stringp whispr-hotwords-file)
+                             (not (string-empty-p whispr-hotwords-file))
+                             (expand-file-name whispr-hotwords-file)))
+         (hotwords-file (and hotwords-file
+                             (file-readable-p hotwords-file)
+                             (not (file-directory-p hotwords-file))
+                             hotwords-file)))
+    (append (list :engine whispr-engine :lang whispr-language
+                  :system_audio (if (and (eq mode 'meeting)
+                                         whispr-meeting-system-audio)
+                                    t :false))
+            (when hotwords
+              ;; `json-serialize' 只把 vector 序列化为 JSON 数组，
+              ;; Lisp 列表会被当成 alist/plist 而报错。
+              (list :hotwords (vconcat hotwords)))
+            (when hotwords-file
+              (list :hotwords_file hotwords-file))
+            (when (and whispr-mic-uid (not (string-empty-p whispr-mic-uid)))
+              (list :mic_uid whispr-mic-uid))
+            (when audio
+              (list :save_audio_path audio)))))
 
 (defun whispr--next-audio-path (mode)
   "按 MODE 决定这次会话的原声路径；不保存原声时返回 nil。
@@ -213,9 +278,12 @@ MODE 为 `meeting' 且 `whispr-meeting-system-audio' 非 nil 时请求系统
     (whispr-buffer-update-partial buffer (or text ""))))
 
 (defun whispr--on-final (event)
-  "把定稿事件 EVENT 写进会话缓冲区。"
+  "把定稿事件 EVENT 写进会话缓冲区；会议模式按需加入微批纠错队列。"
   (when-let* ((buffer (whispr--session-buffer)))
-    (whispr-buffer-append-final buffer event)))
+    (whispr-buffer-append-final buffer event)
+    (when (and whispr-live-refine
+               (eq (whispr--sget :mode) 'meeting))
+      (whispr-refine-enqueue event buffer))))
 
 (defun whispr--handle-status (event)
   "处理核心的 status 事件 EVENT。"
@@ -289,6 +357,8 @@ MODE 为 `meeting' 且 `whispr-meeting-system-audio' 非 nil 时请求系统
 NOTE 非空时在 minibuffer 里额外说一句。可以重复调用。"
   (let ((buffer (whispr--session-buffer))
         (mode (whispr--sget :mode)))
+    (when (fboundp 'whispr-refine-flush)
+      (whispr-refine-flush))
     (when buffer
       (whispr-buffer-clear-partial buffer)
       (whispr-buffer-teardown buffer))
@@ -394,7 +464,7 @@ C-c C-h 打开历史库。"
   (when (whispr--session-active-p)
     (user-error "whispr：已有转写在进行中，先 M-x whispr-stop"))
   (let* ((audio (whispr--next-audio-path 'meeting))
-         (buffer (whispr-meeting-create whispr-engine audio)))
+         (buffer (whispr-meeting-create whispr-engine audio whispr-language)))
     (pop-to-buffer buffer)
     (whispr--begin-session 'meeting buffer audio)
     (message "whispr：会议转写已开始（C-c C-p 暂停 / C-c C-m 麦克风 / C-c C-y 系统音频 / C-c C-s 停止）")))
@@ -410,6 +480,8 @@ C-c C-h 打开历史库。"
     (let* ((mode (whispr--sget :mode))
            (reply (and (whispr-ipc-connected-p)
                        (whispr-ipc-call "stop" nil whispr-command-timeout))))
+      (when (fboundp 'whispr-refine-flush)
+        (whispr-refine-flush))
       (unless (and reply (equal (plist-get reply :ev) "status"))
         (whispr--end-session)
         (message "whispr：停止请求未确认（%s），已在本地收尾"
@@ -426,6 +498,8 @@ C-c C-h 打开历史库。"
   (let ((paused (not (whispr--sget :paused))))
     (whispr--sput :paused paused)
     (whispr--apply-capture-state)
+    (when (and paused (fboundp 'whispr-refine-flush))
+      (whispr-refine-flush))
     (message "whispr：%s" (if paused "已暂停（当前句已定稿）" "已继续"))))
 
 ;;;###autoload
@@ -720,7 +794,8 @@ FORMAT 为 nil 时交互选择；OUTPUT 为 nil 时交互选择路径（默认�
 
 PLIST 形如 (:sensevoice t :whisper nil)；没有任何为真的条目时返回「无」。"
   (let ((names (delq nil (list (when (plist-get plist :sensevoice) "sensevoice")
-                              (when (plist-get plist :whisper) "whisper")))))
+                              (when (plist-get plist :whisper) "whisper")
+                              (when (plist-get plist :firered) "firered")))))
     (if names (string-join names ", ") "无")))
 
 (defun whispr-doctor--system-audio-line (status)
@@ -832,7 +907,8 @@ PROCS 来自 `list_devices` 的 `audio_processes'（Helper 只下发正在发声
           (when loaded
             (insert (format "  %-18s: %s\n" "已加载模型"
                             (whispr-doctor--engine-list loaded))))
-          (when (or (plist-get failed :sensevoice) (plist-get failed :whisper))
+          (when (or (plist-get failed :sensevoice) (plist-get failed :whisper)
+                    (plist-get failed :firered))
             (insert (format "  %-18s: %s（跑 scripts/fetch-models.sh）\n"
                             "加载失败"
                             (whispr-doctor--engine-list failed)))))
@@ -870,6 +946,56 @@ PROCS 来自 `list_devices` 的 `audio_processes'（Helper 只下发正在发声
                       (or (executable-find whispr-llm-curl-program)
                           "缺失（AI 纪要不可用）")))
       (insert "\n")
+
+      ;; V2：FireRedASR-2 + 流式预览 + 降噪 + 声纹 + 热词表 + 实时纠错
+      (let* ((firered-dir (expand-file-name "~/.whispr/models/firered-asr2"))
+             (streaming-dir (expand-file-name "~/.whispr/models/streaming-zh-en"))
+             (denoiser (expand-file-name
+                        "~/.whispr/models/denoiser/gtcrn_simple.onnx"))
+             (speaker-model (expand-file-name
+                             "~/.whispr/models/speaker/campplus_zh_en.onnx"))
+             (voiceprint-dir (expand-file-name "~/.whispr/voiceprints"))
+             (voiceprints (if (file-directory-p voiceprint-dir)
+                              (length (directory-files voiceprint-dir nil
+                                                       "\\.vec\\'"))
+                            0))
+             (hotword-file (and (stringp whispr-hotwords-file)
+                                (expand-file-name whispr-hotwords-file)))
+             (hotwords (whispr-collect-hotwords)))
+        (insert "V2 流水线\n")
+        (insert (format "  %-18s: %s（会议 %s）\n"
+                        "默认引擎" whispr-engine whispr-meeting-engine))
+        (insert (format "  %-18s: %s（%s）\n" "FireRedASR-2"
+                        (if (file-directory-p firered-dir) "就绪" "缺失")
+                        firered-dir))
+        (insert (format "  %-18s: %s（%s）\n" "480ms 流式预览"
+                        (if (file-directory-p streaming-dir) "就绪" "缺失")
+                        streaming-dir))
+        (insert (format "  %-18s: %s（%s）\n" "GTCRN 降噪"
+                        (if (file-readable-p denoiser) "就绪" "缺失")
+                        denoiser))
+        (insert (format "  %-18s: %s（模型 %s，已注册声纹 %d 个）\n"
+                        "CAM++ 声纹"
+                        (if (file-readable-p speaker-model) "就绪" "缺失")
+                        speaker-model voiceprints))
+        (insert (format "  %-18s: %s（%d 个词）\n"
+                        "热词表"
+                        (if (and hotword-file (file-readable-p hotword-file))
+                            hotword-file
+                          (format "%s（未创建/不可读）"
+                                  (or hotword-file "未配置")))
+                        (length hotwords)))
+        (insert (format "  %-24s: %s\n"
+                        "实时微批纠错 (whispr-live-refine)"
+                        (if whispr-live-refine
+                            (format "开启（每 %d 段 / 空闲 %.1f 秒，模型 %s）"
+                                    whispr-live-refine-batch-size
+                                    whispr-live-refine-idle-seconds
+                                    (or whispr-llm-model
+                                        (whispr-summary--default-model
+                                         whispr-llm-api-format)))
+                          "关闭（设 whispr-live-refine 为 t 开启）")))
+        (insert "\n"))
 
       ;; 只在真的需要用户动手时才给提示
       (let ((permissions (and transport (plist-get hello :permissions))))

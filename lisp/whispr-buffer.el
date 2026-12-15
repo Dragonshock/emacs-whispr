@@ -92,7 +92,9 @@
   "核心上报的 speaker 标识到中文标签的映射。
 
 M2-B 起核心用 `me' / `system' 区分本机麦克风与电脑系统音频；`other' /
-`them' 等旧值继续兼容。")
+`them' 等旧值继续兼容。V2 的 `spk1' / `spk2' … 在
+`whispr-buffer-speaker-label' 里动态映射为「发言人 N」，其余自定义人名
+（如「张总」「Alice」）原样显示。")
 
 ;; ---- 每个转写缓冲区的局部状态 ----
 
@@ -326,12 +328,18 @@ buffer point，`save-excursion' 退出时会把光标还原，所以跟随要等
 ;;;; ------------------------------ 定稿文字的排版 ------------------------------
 
 (defun whispr-buffer-speaker-label (speaker)
-  "把核心的 SPEAKER（me / other / ...）翻成中文标签；未知值原样返回。"
+  "把核心的 SPEAKER（me / spk1 / 张总 / ...）翻成显示标签。
+
+`me' -> 我，`system' / `other' -> 对方，`spk1' / `spk2' … -> 发言人 1 /
+发言人 2 …；任意自定义人名（如「张总」「Alice」）原样返回。"
   (cond
    ((null speaker) nil)
    ((and (stringp speaker) (string-empty-p speaker)) nil)
    ((assoc speaker whispr-buffer-speaker-labels)
     (cdr (assoc speaker whispr-buffer-speaker-labels)))
+   ((and (stringp speaker)
+         (string-match "\\`spk\\([0-9]+\\)\\'" speaker))
+    (format "发言人 %s" (match-string 1 speaker)))
    ((stringp speaker) speaker)
    (t nil)))
 
@@ -425,6 +433,8 @@ EVENT 是 `whispr-ipc' 的 final 事件 plist（:text :start :end :speaker :id�
                               'whispr-end (plist-get event :end)
                               'whispr-speaker (plist-get event :speaker)
                               'whispr-seg-id (plist-get event :id)
+                              'whispr-seq-id (or (plist-get event :id)
+                                                 (plist-get event :seq))
                               'whispr-audio audio))
           ;; 写入点推进到刚写下的文字之后。
           (whispr-buffer--set-partial-region (point) (point))
@@ -432,6 +442,118 @@ EVENT 是 `whispr-ipc' 的 final 事件 plist（:text :start :end :speaker :id�
                 end (point))))
       (whispr-buffer--maybe-follow follow end))
     nil))
+
+;;;; ------------------------------ 原地改名 / 正文替换 ------------------------------
+
+(defun whispr-buffer--window-points (buffer)
+  "记录显示 BUFFER 的窗口及其 window-point，供后台写入后原样恢复。"
+  (mapcar (lambda (win) (cons win (window-point win)))
+          (get-buffer-window-list buffer nil t)))
+
+(defun whispr-buffer--restore-window-points (points)
+  "恢复 `whispr-buffer--window-points' 记下的窗口光标。"
+  (dolist (pair points)
+    (let ((win (car pair))
+          (pos (cdr pair)))
+      (when (and (window-live-p win) (integer-or-marker-p pos))
+        (set-window-point
+         win
+         (with-current-buffer (window-buffer win)
+           (min (if (markerp pos) (marker-position pos) pos)
+                (point-max))))))))
+
+(defun whispr-buffer-rename-speaker (buffer old-speaker new-speaker)
+  "把 BUFFER 中所有说话人为 OLD-SPEAKER 的段落改名为 NEW-SPEAKER。
+
+批量替换段落前缀 `[...]' 标签并同步更新 `whispr-speaker' 属性，返回更新
+的段落数。严格遵守三条红线：不污染撤销栈（`buffer-undo-list' 为 t）、
+不抢光标（`save-excursion' + 恢复 window-point）、保留所有文本属性
+（`inhibit-read-only' 为 t，只改标签文字与 `whispr-speaker' 属性）。"
+  (let ((renamed 0))
+    (when (and (buffer-live-p buffer)
+               (stringp old-speaker)
+               (not (string-empty-p old-speaker))
+               (stringp new-speaker)
+               (not (string-empty-p new-speaker))
+               (not (equal old-speaker new-speaker)))
+      (with-current-buffer buffer
+        (let ((window-points (whispr-buffer--window-points buffer))
+              (original-point (point))
+              (new-label (or (whispr-buffer-speaker-label new-speaker)
+                             new-speaker)))
+          (save-excursion
+            (let ((inhibit-read-only t)
+                  (buffer-undo-list t))
+              (goto-char (point-min))
+              (while (< (point) (point-max))
+                (let ((line-beg (line-beginning-position)))
+                  (when (equal (get-text-property line-beg 'whispr-speaker)
+                               old-speaker)
+                    (save-excursion
+                      (goto-char line-beg)
+                      (when (looking-at
+                             "^- \\[[0-9]+:[0-9]+:[0-9]+\\] \\(\\[[^]\n]+\\]\\) ")
+                        (let ((label-beg (match-beginning 1))
+                              (label-end (match-end 1))
+                              (props (text-properties-at (match-beginning 1))))
+                          (goto-char label-beg)
+                          (delete-region label-beg label-end)
+                          (insert (apply #'propertize
+                                         (concat "[" new-label "]")
+                                         props)))))
+                    (goto-char line-beg)
+                    (put-text-property
+                     line-beg (min (point-max) (1+ (line-end-position)))
+                     'whispr-speaker new-speaker)
+                    (setq renamed (1+ renamed)))
+                  (goto-char line-beg)
+                  (forward-line 1)))))
+          (goto-char (min original-point (point-max)))
+          (whispr-buffer--restore-window-points window-points))))
+    renamed))
+
+(defun whispr-buffer-replace-segment-text (buffer seq-id new-text)
+  "按 `whispr-seq-id' 在 BUFFER 中定位 SEQ-ID 的段落并原地替换为 NEW-TEXT。
+
+保留 `- [MM:SS] [说话人] ' 前缀与尾部换行，保留所有文本属性；返回 t，找不到
+或参数非法返回 nil。不污染撤销栈、不抢光标。"
+  (when (and (buffer-live-p buffer)
+             seq-id
+             (stringp new-text))
+    (with-current-buffer buffer
+      (let ((window-points (whispr-buffer--window-points buffer))
+            (original-point (point))
+            (found nil))
+        (save-excursion
+          (let ((inhibit-read-only t)
+                (buffer-undo-list t))
+            (goto-char (point-min))
+            (while (and (not found) (< (point) (point-max)))
+              (let ((line-beg (line-beginning-position))
+                    (line-end (line-end-position)))
+                (when (equal (get-text-property line-beg 'whispr-seq-id) seq-id)
+                  (save-excursion
+                    (goto-char line-beg)
+                    (when (looking-at
+                           "^- \\[[0-9]+:[0-9]+:[0-9]+\\]\\(?: \\[[^]\n]+\\]\\)? ")
+                      (let* ((body-beg (match-end 0))
+                             (body-end line-end)
+                             (props (if (< body-beg body-end)
+                                        (text-properties-at body-beg)
+                                      (text-properties-at line-beg))))
+                        (delete-region body-beg body-end)
+                        (goto-char body-beg)
+                        (insert (apply #'propertize new-text props))
+                        (put-text-property line-beg (line-end-position)
+                                           'whispr-seq-id seq-id)
+                        (setq found t)))))
+                (unless found
+                  (goto-char line-beg)
+                  (forward-line 1))))))
+        (goto-char (min original-point (point-max)))
+        (whispr-buffer--restore-window-points window-points)
+        found))))
+
 
 ;;;; ------------------------------ mode-line 电平条 ------------------------------
 
