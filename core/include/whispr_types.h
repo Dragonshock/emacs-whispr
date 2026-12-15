@@ -217,8 +217,8 @@ typedef struct {
      * 日志记录（CTC 没有 prompt 接口），后处理词表将统一从这里取。
      */
     char  hotwords_text[WHISPR_TEXT_MAX];
-    /* 可选：sherpa-onnx 流式热词表文件路径；非空时真流式引擎改用
-     * modified_beam_search + hotwords_file + hotwords_score=1.5f。 */
+    /* 可选：sherpa-onnx 流式热词表文件路径。V3-1 起真流式预览引擎固定
+     * greedy_search 并忽略本字段（保留字段以兼容既有请求/配置）。 */
     char  hotwords_file[WHISPR_PATH_MAX];
 
     char  save_audio_path[WHISPR_PATH_MAX];  /* 非空则同步写 16 kHz WAV */

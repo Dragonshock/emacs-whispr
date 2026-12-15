@@ -307,7 +307,7 @@ static bool fr_is_acronym(const char *w, size_t len)
     static const char *const kAcronyms[] = {
         "ai", "api", "llm", "cpu", "gpu", "ram", "sql", "ipc", "ui", "url",
         "http", "https", "json", "wav", "mp3", "sdk", "cli", "vad", "asr",
-        "glm", "usa", "us", "uk", "un", "nato", "eu", "ok", "id", "it",
+        "glm", "usa", "uk", "un", "nato", "eu", "ok",
         NULL
     };
     if (len < 2 || len > 8) {

@@ -114,7 +114,7 @@ void whispr_config_defaults(whispr_config_t *cfg)
     cfg->vad.vad_threshold     = 0.5f;
     cfg->vad.vad_min_silence_ms = 500;
     cfg->vad.vad_min_speech_ms  = 250;
-    cfg->vad.vad_max_speech_ms  = 15000;
+    cfg->vad.vad_max_speech_ms  = 12000;
     cfg->vad.window_ms          = 1250;
     cfg->vad.keep_tail_words    = true;
 }

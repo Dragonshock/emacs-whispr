@@ -42,12 +42,20 @@ int whispr_denoiser_sample_rate(const whispr_denoiser_t *d);
  *  - 返回更短：尾部补 0；
  *  - 返回更长：只取前 n 个；
  *  - sherpa 内部要求 256 样点对齐：内部按 256 向上零填充后运行，再截回 n。
+ *  - 每次调用自动拼接最近 256 样点左上下文并从输出中裁剪掉，消除块边界。
+ *  - 输入 RMS < 0.0025 时跳过模型，直接将原始样点透传到 out。
  * 返回 WHISPR_OK / WHISPR_ERR_INVALID_ARG / WHISPR_ERR_OOM / WHISPR_ERR_ENGINE。
  * 注意：非线程安全（与 streaming 的单一消费线程约束一致）。
  */
 whispr_error_t whispr_denoiser_process(whispr_denoiser_t *d,
                                        const float *samples, size_t n,
                                        float *out, size_t out_cap);
+
+/*
+ * 清空内部 256 样点左上下文历史（新一轮会话/重置时调用）。
+ * 不重新加载模型；传入 NULL 安全无操作。
+ */
+void whispr_denoiser_reset(whispr_denoiser_t *d);
 
 #ifdef __cplusplus
 } /* extern "C" */

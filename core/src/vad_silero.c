@@ -53,7 +53,7 @@ whispr_vad_t *whispr_vad_create(const whispr_vad_config_t *cfg,
         defaults.vad_threshold      = 0.5f;
         defaults.vad_min_silence_ms = 500;
         defaults.vad_min_speech_ms  = 250;
-        defaults.vad_max_speech_ms  = 15000;
+        defaults.vad_max_speech_ms  = 12000;
         cfg = &defaults;
     }
 
@@ -67,11 +67,11 @@ whispr_vad_t *whispr_vad_create(const whispr_vad_config_t *cfg,
     vcfg.silero_vad.window_size          = WHISPR_VAD_WINDOW_SAMPLES;
     /*
      * sherpa 的 max_speech_duration 只是"超过后临时抬高阈值鼓励切分"，
-     * 并不是硬切。真正的 15 秒硬上限由 streaming.c 用累计样点数强制断句，
+     * 并不是硬切。真正的 12 秒硬上限由 streaming.c 用累计样点数强制断句，
      * 这里给一个更宽松的值（2 倍），避免两套机制互相打架。
      */
     vcfg.silero_vad.max_speech_duration  = (float)(cfg->vad_max_speech_ms > 0
-                                                   ? cfg->vad_max_speech_ms : 15000)
+                                                   ? cfg->vad_max_speech_ms : 12000)
                                            * 2.0f / 1000.0f;
     vcfg.sample_rate = sample_rate;
     vcfg.num_threads = 1;

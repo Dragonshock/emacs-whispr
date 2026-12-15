@@ -396,8 +396,8 @@ static whispr_online_asr_t *session_online_preview(whispr_session_t *s)
     }
     if (s->online_preview != NULL
         && strcmp(s->preview_hotwords_file, s->cfg.hotwords_file) != 0) {
-        /* 热词文件配置变了：重建预览器让 modified_beam_search 热词生效。
-         * 调用点都在旧 stream 已销毁之后（无并发解码）。 */
+        /* 热词文件配置变了：重建预览器（V3-1 起预览固定 greedy_search，
+         * 仅保持配置快照一致；调用点都在旧 stream 已销毁之后）。 */
         whispr_online_asr_destroy(s->online_preview);
         s->online_preview = NULL;
         s->preview_hotwords_file[0] = '\0';
@@ -1103,8 +1103,8 @@ static bool request_hotwords_cleared(const whispr_ipc_request_t *req)
 
 /*
  * 可选 hotwords_file：显式传入优先；否则若 ~/.whispr/hotwords.txt 存在且
- * hotwords 未被显式清空，自动把它透传给真流式预览引擎（modified_beam_search
- * + hotwords_file）。
+ * hotwords 未被显式清空，自动填入配置。V3-1 起真流式预览引擎固定
+ * greedy_search，不再加载该热词文件（字段保留兼容）。
  */
 static void session_apply_hotwords_file(whispr_session_t *s,
                                         const whispr_ipc_request_t *req)

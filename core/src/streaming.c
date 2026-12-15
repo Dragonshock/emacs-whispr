@@ -9,8 +9,9 @@
  *
  * 句子结束的判定（三种，任一满足就 final）：
  *   1) 静音时长 >= vad_min_silence_ms        -> 自然句末
- *   2) 句子时长 >= vad_max_speech_ms (15 s)  -> 硬上限，防长句无限增长
- *   3) 外部 flush（pause / stop / EOF）
+ *   2) 句子时长 >= 8 s 后静音阈值收紧到 200 ms -> 软断句，避免拖到硬上限
+ *   3) 句子时长 >= vad_max_speech_ms (默认 12 s) -> 硬上限，防长句无限增长
+ *   4) 外部 flush（pause / stop / EOF）
  *
  * 句子的首尾用的是**样点索引**而不是块边界，所以 start/end 不会因为
  * 320/512/1600 样点这类块大小差异而漂移。
@@ -35,6 +36,8 @@ struct whispr_stream {
     whispr_asr_engine_t *asr;
     whispr_vad_iface_t   vad;
     whispr_denoiser_t   *denoiser;   /* GTCRN VAD 侧链（可空 = 优雅降级） */
+    float               *vad_denoise_buf; /* 预分配复用的整批降噪输出 */
+    size_t               vad_denoise_cap;
 
     /* 可选真流式预览器（借用，不拥有）。非空时语音中的 partial 直接由它
      * 增量产出，离线 s->asr 只在句末 final 跑一次完整原始句。 */
@@ -105,7 +108,7 @@ whispr_stream_t *whispr_stream_create(whispr_asr_engine_t *asr,
         defaults.vad_threshold      = 0.5f;
         defaults.vad_min_silence_ms = 500;
         defaults.vad_min_speech_ms  = 250;
-        defaults.vad_max_speech_ms  = 15000;
+        defaults.vad_max_speech_ms  = 12000;
         cfg = &defaults;
     }
 
@@ -144,7 +147,7 @@ whispr_stream_t *whispr_stream_create(whispr_asr_engine_t *asr,
 
     int min_silence_ms = cfg->vad_min_silence_ms > 0 ? cfg->vad_min_silence_ms : 500;
     int min_speech_ms  = cfg->vad_min_speech_ms  > 0 ? cfg->vad_min_speech_ms  : 250;
-    int max_speech_ms  = cfg->vad_max_speech_ms  > 0 ? cfg->vad_max_speech_ms  : 15000;
+    int max_speech_ms  = cfg->vad_max_speech_ms  > 0 ? cfg->vad_max_speech_ms  : 12000;
 
     /*
      * whisper 的单次整窗解码成本随窗口长度线性增长（large-v3-turbo-q8_0 在
@@ -181,6 +184,17 @@ whispr_stream_t *whispr_stream_create(whispr_asr_engine_t *asr,
         free(s);
         return NULL;
     }
+
+    /* 降噪侧链整批输出缓冲：预分配 4 个 VAD 窗口（常见 100 ms 块够用），
+     * 更大批次按需扩容但跨 feed 复用，热路径不反复分配。 */
+    s->vad_denoise_cap = 4 * WHISPR_VAD_WINDOW_SAMPLES;
+    s->vad_denoise_buf = (float *)malloc(s->vad_denoise_cap * sizeof(float));
+    if (s->vad_denoise_buf == NULL) {
+        free(s->utt);
+        pthread_mutex_destroy(&s->lock);
+        free(s);
+        return NULL;
+    }
     s->utt_len   = 0;
     s->utt_start = 0;
     s->cum       = 0;
@@ -195,6 +209,9 @@ void whispr_stream_destroy(whispr_stream_t *s)
     whispr_la_destroy(&s->la);
     whispr_denoiser_destroy(s->denoiser);
     s->denoiser = NULL;
+    free(s->vad_denoise_buf);
+    s->vad_denoise_buf = NULL;
+    s->vad_denoise_cap = 0;
     free(s->utt);
     if (s->lock_inited) {
         pthread_mutex_destroy(&s->lock);
@@ -348,6 +365,9 @@ static void stream_reset_utterance(whispr_stream_t *s)
     s->last_preview_text[0]  = '\0';
     if (s->online_preview != NULL) {
         whispr_online_asr_reset(s->online_preview);
+    }
+    if (s->denoiser != NULL) {
+        whispr_denoiser_reset(s->denoiser);
     }
     whispr_la_reset(s->la);
 }
@@ -567,10 +587,19 @@ static whispr_error_t stream_maybe_emit(whispr_stream_t *s, bool defer_partial)
     }
     uint64_t silence = s->cum - voiced_end;
 
-    if (s->min_silence_samples > 0 && silence >= s->min_silence_samples) {
+    uint64_t speech_dur = s->cum - s->utt_start;
+    size_t silence_threshold = s->min_silence_samples;
+    if (speech_dur >= (uint64_t)ms_to_samples(WHISPR_STREAM_SOFT_BREAK_MS, s->sample_rate)
+        && silence_threshold > (size_t)ms_to_samples(WHISPR_STREAM_SOFT_SILENCE_MS,
+                                                      s->sample_rate)) {
+        /* 8 秒以后的长句把静音阈值收紧到 200 ms，遇到短暂停就软断句 */
+        silence_threshold = (size_t)ms_to_samples(WHISPR_STREAM_SOFT_SILENCE_MS,
+                                                   s->sample_rate);
+    }
+    if (silence_threshold > 0 && silence >= silence_threshold) {
         return stream_finalize(s, voiced_end);
     }
-    if (s->max_speech_samples > 0 && (s->cum - s->utt_start) >= s->max_speech_samples) {
+    if (s->max_speech_samples > 0 && speech_dur >= s->max_speech_samples) {
         return stream_finalize(s, s->cum);
     }
 
@@ -612,6 +641,25 @@ static whispr_error_t stream_maybe_emit(whispr_stream_t *s, bool defer_partial)
     return WHISPR_OK;
 }
 
+static bool stream_reserve_denoise(whispr_stream_t *s, size_t need)
+{
+    if (need <= s->vad_denoise_cap) {
+        return true;
+    }
+    size_t cap = s->vad_denoise_cap != 0 ? s->vad_denoise_cap
+                                         : 4 * WHISPR_VAD_WINDOW_SAMPLES;
+    while (cap < need) {
+        cap *= 2;
+    }
+    float *grown = (float *)realloc(s->vad_denoise_buf, cap * sizeof(float));
+    if (grown == NULL) {
+        return false;
+    }
+    s->vad_denoise_buf = grown;
+    s->vad_denoise_cap = cap;
+    return true;
+}
+
 static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *samples,
                                          size_t n, bool defer_partial)
 {
@@ -619,21 +667,31 @@ static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *sample
         return WHISPR_OK;
     }
 
+    /* 降噪侧链：整批输入一次送进 GTCRN（内部有 256 样点左上下文），
+     * 输出写入预分配复用缓冲，再按 VAD 窗口切片喂给 Silero。 */
+    const float *denoised_base = NULL;
+    if (s->denoiser != NULL) {
+        if (!stream_reserve_denoise(s, n)) {
+            return WHISPR_ERR_OOM;
+        }
+        if (whispr_denoiser_process(s->denoiser, samples, n,
+                                    s->vad_denoise_buf, n) == WHISPR_OK) {
+            denoised_base = s->vad_denoise_buf;
+        }
+    }
+
     const size_t window = WHISPR_VAD_WINDOW_SAMPLES;
     whispr_error_t last_rc = WHISPR_OK;
+    size_t offset = 0;
 
     while (n > 0) {
         size_t take = n < window ? n : window;
 
         /* VAD 侧链：只把降噪后的块送给 VAD；原始 samples 保持不动，
          * 随后原样追加到 s->utt 交给 ASR / 未来声纹（绝不破坏音色）。 */
-        const float *vad_samples = samples;
-        float denoised_block[WHISPR_VAD_WINDOW_SAMPLES];
-        if (s->denoiser != NULL && take <= WHISPR_VAD_WINDOW_SAMPLES
-            && whispr_denoiser_process(s->denoiser, samples, take,
-                                       denoised_block, WHISPR_VAD_WINDOW_SAMPLES) == WHISPR_OK) {
-            vad_samples = denoised_block;
-        }
+        const float *vad_samples = denoised_base != NULL
+                                       ? denoised_base + offset
+                                       : samples;
         s->vad.accept(s->vad.ctx, vad_samples, take);
         if (!stream_append(s, samples, take)) {
             return WHISPR_ERR_OOM;
@@ -688,6 +746,7 @@ static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *sample
 
         samples += take;
         n       -= take;
+        offset  += take;
 
         /* 每个 VAD 窗口检查一次：既控制延迟，也保证缓冲不会越过上限 */
         whispr_error_t rc = stream_maybe_emit(s, defer_partial);

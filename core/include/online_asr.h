@@ -13,9 +13,8 @@
  *   - *joiner*.onnx
  *   - tokens.txt
  *
- * cfg->hotwords_file 非空且为可读普通文件时启用 modified_beam_search +
- * hotwords_file + hotwords_score=1.5f；文件缺失/不可读或热词路径创建失败时
- * 安全回退 greedy_search（绝不因此初始化失败）。
+ * V3-1 起固定使用 greedy_search（忽略 cfg->hotwords_file：热词表不再影响
+ * 真流式预览引擎，既降低解码延迟也避免热词文件解析异常）。
  */
 #ifndef WHISPR_ONLINE_ASR_H
 #define WHISPR_ONLINE_ASR_H

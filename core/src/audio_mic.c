@@ -149,7 +149,7 @@ static void mic_emit_level(whispr_mic_t *mic, float level)
 static void *mic_thread_main(void *arg)
 {
     whispr_mic_t *mic = (whispr_mic_t *)arg;
-    struct timespec nap = { 0, 4 * 1000 * 1000 };   /* 4 ms */
+    struct timespec nap = { 0, 12 * 1000 * 1000 };  /* 12 ms：降低空闲轮询唤醒频率 */
 
     while (!atomic_load_explicit(&mic->stop, memory_order_acquire)) {
         size_t got = whispr_ringbuf_read(mic->ring, mic->scratch, mic->scratch_cap);

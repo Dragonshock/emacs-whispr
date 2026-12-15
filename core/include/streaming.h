@@ -24,8 +24,8 @@
  *      （whispr_suppress_hallucinations），空串不推送。
  *
  * 不变量：
- *   - 峰值内存有界：当前句最多 max_speech_ms（默认 15 s）+ pre-roll，
- *     超过就强制断句，绝不无限增长。
+ *   - 峰值内存有界：当前句最多 max_speech_ms（默认 12 s）+ pre-roll，
+ *     超过就强制断句，绝不无限增长；8 s 后遇 200 ms 静音软断句。
  *   - 结构体创建后热路径零分配（句子缓冲按需扩容到上限一次；
  *     Local Agreement 的单元表也预分配）。
  *   - 所有时间戳都由 cum（累计喂入样点数）推导，不使用 wall clock，
@@ -109,6 +109,13 @@ typedef void (*whispr_stream_event_fn)(void *ctx, const whispr_stream_event_t *e
  * （final 送的是整段样点），只是把长独白切成 8 s 一段。
  */
 #define WHISPR_STREAM_WHISPER_MAX_SPEECH_MS 8000
+
+/*
+ * 软断句：句子讲满 8 s 之后，把句末静音判定阈值收紧到 200 ms。
+ * 这样长句会在自然的短暂停顿处切开，而不必等到 500 ms 静音或 12 s 硬上限。
+ */
+#define WHISPR_STREAM_SOFT_BREAK_MS   8000
+#define WHISPR_STREAM_SOFT_SILENCE_MS 200
 
 typedef struct whispr_stream whispr_stream_t;
 
