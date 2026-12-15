@@ -136,6 +136,7 @@ endif()
 # 注意：.c 源文件只能出现在 add_library()/add_executable()/target_sources()
 # 里，绝不能塞进 target_link_libraries() —— 后者会把 .c 当成“库”直接交给
 # 链接器，既不编译也没有 -I/-w 选项（M0-A R1 的单测构建缺陷即源于此）。
+# 包含 V2-2 真流式预览引擎 core/src/engine_streaming_zh_en.c（随 glob 自动纳入）
 file(GLOB WHISPR_CORE_SOURCES CONFIGURE_DEPENDS
      ${WHISPR_ROOT}/core/src/*.c
      ${WHISPR_ROOT}/core/src/*.cpp
@@ -289,7 +290,7 @@ target_link_libraries(whisper-core PRIVATE
 # add_executable()，其余实现（whispr_types.c / yyjson.c / 未来的音频层）
 # 全部通过链接 whispr_core 静态库获得，包含路径与编译宏也随之继承。
 if(WHISPR_BUILD_TESTS AND EXISTS ${WHISPR_ROOT}/core/tests)
-    # test_v2_denoiser_and_whisper.c 等新增测试由 test_*.c glob 自动纳入
+    # test_v2_denoiser_and_whisper.c / test_v2_streaming_online.c 等由 glob 自动纳入
     file(GLOB WHISPR_TEST_SOURCES CONFIGURE_DEPENDS ${WHISPR_ROOT}/core/tests/test_*.c)
     foreach(_test_src ${WHISPR_TEST_SOURCES})
         get_filename_component(_test_name ${_test_src} NAME_WE)

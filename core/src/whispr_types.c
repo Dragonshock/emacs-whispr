@@ -102,6 +102,7 @@ void whispr_config_defaults(whispr_config_t *cfg)
     copy_str(cfg->whisper_model_path, sizeof(cfg->whisper_model_path),
              "~/.whispr/models/whisper/ggml-large-v3-turbo-q8_0.bin");
     cfg->hotwords_text[0] = '\0';
+    cfg->hotwords_file[0] = '\0';
 
     cfg->mic_uid[0]        = '\0';  /* 空 = 系统默认输入设备 */
     cfg->system_audio      = false;
