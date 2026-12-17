@@ -92,6 +92,8 @@ cmake --build build
 
 Produces `build/whisper-core`. `whisper.cpp` is statically linked with embedded Metal shaders, so the installed `.app` has no dependency on the build directory.
 
+> **Ninja is required for the `apple` engine.** CMake only implements Swift fully for the Ninja generator; with another generator (e.g. Unix Makefiles) the build automatically disables the `apple` engine (`WHISPR_HAS_APPLE_SPEECH=0`), prints a readable warning and keeps everything else working. Use `-G Ninja` to enable it.
+
 ### 4. Package & Sign `WhisperCore.app`
 
 ```bash
@@ -265,7 +267,18 @@ ctest --test-dir build --output-on-failure
 cmake -B build-asan -G Ninja -DWHISPR_ENABLE_ASAN=ON
 cmake --build build-asan
 ctest --test-dir build-asan --output-on-failure
+
+# V4 far-field recall gate (blueprint §4.1): reproducible script with the
+# single canonical statistic
+bash scripts/gate-v4-farfield.sh --runs 2
 ```
+
+**Far-field gate statistic (single definition, used by `scripts/gate-v4-farfield.sh`)**:
+
+- one *final* = one `{"ev":"final"}` event in the core's NDJSON stream;
+- one **valid final** = text length ≥ 4 characters **and** (after trimming) the text is not exactly one of `嗯 / 嗯嗯 / 好的 / 好 / 对 / 啊 / 哦 / 嗯，好的 / 嗯，好的。 / 嗯好的 / 嗯好的。 / 嗯，好吧 / 那个 / 呃`;
+- one **pumping artifact** = text containing the substring `嗯，好的` or `嗯好的` (must be 0);
+- every case runs twice and the **worst run** is reported.
 
 ---
 
@@ -274,7 +287,8 @@ ctest --test-dir build-asan --output-on-failure
 ```
 emacs-whispr/
 ├── CMakeLists.txt
-├── scripts/            fetch-deps.sh / fetch-models.sh / install-helper.sh
+├── scripts/            fetch-deps.sh / fetch-models.sh / install-helper.sh /
+│                       gate-v4-farfield.sh + .py (far-field recall gate)
 ├── core/               Pure C/C++/ObjC core (audio, VAD, ASR, diarizer, IPC, mixer)
 ├── lisp/
 │   ├── whispr.el           Entry point & interactive commands

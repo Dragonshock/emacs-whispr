@@ -128,6 +128,7 @@ void whispr_farfield_dsp_reset(whispr_farfield_dsp_t *dsp)
     dsp->hpf_z2 = 0.0;
     dsp->vad_noise_floor = WHISPR_FARFIELD_NOISE_FLOOR_INIT;
     dsp->vad_gain        = 1.0f;
+    dsp->zcr_high_run    = 0;
 }
 
 void whispr_farfield_hpf_process(whispr_farfield_dsp_t *dsp, float *samples, size_t n)
@@ -207,17 +208,39 @@ static void noise_track_update(whispr_farfield_dsp_t *dsp, float rms, float zcr,
         update = true;
         tau    = WHISPR_FARFIELD_NOISE_FALL_SEC;
     } else if (rms < nf * WHISPR_FARFIELD_NOISE_TRACK_RATIO) {
-        /* 不高于底噪 4 倍：允许上爬。噪声样块（谱平坦、高过零率）走快速
-         * 时间常数，让底噪在 1~2 s 内收敛到真实环境电平；语音/乐音样块
-         * 走 12 s 慢上爬，不会被误当成底噪而关掉唤醒增益。 */
+        /*
+         * 不高于底噪 4 倍：允许上爬。噪声样块（谱平坦、高过零率）走快速
+         * 时间常数，让底噪在 1~2 s 内收敛到真实环境电平；语音/乐音样块走
+         * 12 s 慢上爬，不会被误当成底噪而关掉唤醒增益。
+         *
+         * 快上爬需要**连续 3 块**都是噪声样：耳语、气声、强擦音（/s/、/ʃ/）
+         * 的单块过零率同样很高，若一块就切快 tau，1.5 s 内就能把底噪抬到
+         * 语音电平、把唤醒增益关掉。
+         */
+        const bool zcr_high = zcr >= WHISPR_FARFIELD_NOISE_ZCR_GATE;
+        if (zcr_high) {
+            if (dsp->zcr_high_run < WHISPR_FARFIELD_NOISE_ZCR_RUN) {
+                dsp->zcr_high_run++;
+            }
+        } else {
+            dsp->zcr_high_run = 0;
+        }
         update = true;
-        tau    = (zcr >= WHISPR_FARFIELD_NOISE_ZCR_GATE)
+        tau    = (dsp->zcr_high_run >= WHISPR_FARFIELD_NOISE_ZCR_RUN)
                      ? WHISPR_FARFIELD_NOISE_RISE_FAST_SEC
                      : WHISPR_FARFIELD_NOISE_RISE_SEC;
     }
     /* 明显高于底噪（就是语音）：不更新，否则说 2 秒话就把底噪抬到语音电平 */
     if (update) {
-        nf += (rms - nf) * block_coeff(n, tau, sr);
+        float next = nf + (rms - nf) * block_coeff(n, tau, sr);
+        if (next > nf) {
+            /* 单块上爬幅度封顶：连续语音里的擦音块不能一次把底噪抬上去 */
+            const float cap = nf + nf * WHISPR_FARFIELD_NOISE_RISE_MAX_FRAC;
+            if (next > cap) {
+                next = cap;
+            }
+        }
+        nf = next;
         nf = clampf(nf, WHISPR_FARFIELD_NOISE_FLOOR_MIN,
                     WHISPR_FARFIELD_NOISE_FLOOR_MAX);
         if (!isfinite(nf)) {
@@ -474,19 +497,13 @@ static void normalize_core(const float *in, float *out, size_t n,
      * 块级判定：如果本句绝大多数帧都压在底噪门限之下，说明这一整段就是
      * “噪声里夹着一点人声”的糊块（VAD 硬切出来的 8~12 s 大段常见）。
      * 对这种块做整体音量均衡只会把底噪一起抬到 ASR 面前，解码立刻退化成
-     * 反复的“嗯，好的”。整段不放大，交回原始动态范围。
-     * （V4-1 旧接口 noise_rms = 0 时不触发，行为逐比特不变。）
+     * 反复的“嗯，好的”。这类块整段不放大，交回原始动态范围。
+     *
+     * 注意：**这里刻意没有“整句按底噪早退”** —— 底噪 ≥ -41 dBFS 是真实会议室
+     * 的常态，早退会让远场均衡在真实场景里整体失效。是否均衡只由下面的
+     * 逐帧 SNR 门 / 增益天花板 / 噪声主导块判定决定。
+     * （V4-1 旧接口 noise_rms = 0 时全部不触发，行为逐比特不变。）
      */
-    if (noise_rms >= WHISPR_FARFIELD_VAD_QUIET_FLOOR) {
-        /* 响房间（底噪已达 -38 dBFS）：均衡改变不了 SNR，只会把底噪一起抬到
-         * ASR 面前（实测会让 FireRed 对 12 s 大块直接返回空文本，或退化成
-         * 反复的“嗯，好的”）。这类房间原样送音频，什么也不做。 */
-        if (out != in) {
-            memmove(out, in, n * sizeof(float));
-        }
-        gain_arrays_free(&ga);
-        return;
-    }
     if (rel_gate > 0.0f && m > 0) {
         size_t gated = 0;
         for (size_t i = 0; i < m; i++) {
@@ -494,7 +511,12 @@ static void normalize_core(const float *in, float *out, size_t n,
                 gated++;
             }
         }
-        if (gated >= m * 7 / 10 || gated * 10 >= m * 7) {   /* >= 70% 帧在底噪下 */
+        /* >= 60% 的帧在底噪门限以下即视为“噪声主导块”，整段不放大。
+         * 60%（而不是 70%）的依据：V4-5 R3 实测那个 8.64 s 的糊块正好落在
+         * 64%（37/58 帧）—— 它被 1.8x 均衡后 FireRed 就吐“嗯，好的”；跳过
+         * 后同一段解码成正常句子。真正的人声句子里超过一个百分点的帧都远高于
+         * 底噪，不会被这个门槛误伤（V4-1 单测路径 noise_rms=0，完全不触发）。 */
+        if (gated * 10 >= m * 6) {
             if (out != in) {
                 memmove(out, in, n * sizeof(float));
             }

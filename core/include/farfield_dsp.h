@@ -85,6 +85,12 @@ extern "C" {
 /* 噪声样块的过零率门限（每样点符号翻转次数）。语音典型 0.02~0.12，
  * 白噪/空调噪声典型 0.25~0.5。 */
 #define WHISPR_FARFIELD_NOISE_ZCR_GATE     0.15f
+/* 走快上爬前必须连续多少块都是噪声样 */
+#define WHISPR_FARFIELD_NOISE_ZCR_RUN       3
+/* 单块底噪上爬的幅度上限（相对当前 nf）。连续语音里的大擦音块会瞬间把
+ * rms 抬到 3~4 倍底噪，若放任 fast tau 在 1.5 s 内把 nf 提到该电平，唤醒
+ * 增益就被自己关掉了；这里限制每块最多抬高当前值的 15%。 */
+#define WHISPR_FARFIELD_NOISE_RISE_MAX_FRAC 0.15f
 /* 底噪上爬的“相似度”门限：不高于底噪 N 倍的块才参与上爬。
  *
  * V4-5 实测：1.15 是死锁 —— 真实会议室底噪 ≈0.013 RMS，而跟踪器初值只有
@@ -140,6 +146,9 @@ typedef struct {
     /* --- Stage-A: VAD 侧链慢速唤醒预增益 --- */
     float  vad_noise_floor;         /* 非对称最小底噪跟踪值 */
     float  vad_gain;                /* 当前平滑增益，恒在 [1, 4] */
+    /* 连续“高过零率（噪声样块）”计数：只有连续 N 块都噪声样才允许走快上爬，
+     * 避免耳语/强擦音（/s/、/ʃ/、气声）被单块误判成环境噪声。 */
+    int    zcr_high_run;
 } whispr_farfield_dsp_t;
 
 /*

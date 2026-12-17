@@ -99,6 +99,11 @@ cmake --build build
 产物是 `build/whisper-core`。whisper.cpp 以静态库编入并内嵌 Metal 着色器，
 所以最终 `.app` 不依赖构建目录，脱离源码树也能用 GPU。
 
+> **`apple` 引擎需要 Ninja 生成器。** CMake 只对 Ninja 完整支持 Swift；换成
+> 别的生成器（例如 Unix Makefiles）时会自动关闭 `apple` 引擎
+> （`WHISPR_HAS_APPLE_SPEECH=0`）、打印一句可读的提示，其余功能照常可用。
+> 想启用就加 `-G Ninja`。
+
 ### 4. 组装并签名 `WhisperCore.app`
 
 ```bash
@@ -391,16 +396,28 @@ ctest --test-dir build --output-on-failure
 cmake -B build-asan -G Ninja -DWHISPR_ENABLE_ASAN=ON
 cmake --build build-asan
 ctest --test-dir build-asan --output-on-failure
+
+# V4 远场召回门禁（蓝图 §4.1）：可复现脚本，统计口径唯一
+bash scripts/gate-v4-farfield.sh --runs 2
 ```
 
 ---
+
+**远场门禁统计口径（唯一口径，`scripts/gate-v4-farfield.sh` 就用这一套）**：
+
+- 一次 *final* = 核心 NDJSON 流里一条 `{"ev":"final"}` 事件；
+- 一条 **有效 final** = 文本长度 ≥ 4 个字符，且去掉首尾空白后**不恰好等于**
+  `嗯 / 嗯嗯 / 好的 / 好 / 对 / 啊 / 哦 / 嗯，好的 / 嗯，好的。 / 嗯好的 / 嗯好的。 / 嗯，好吧 / 那个 / 呃` 之一；
+- 一条 **抽吸伪影** = 文本里含子串「嗯，好的」或「嗯好的」（门禁要求为 0）；
+- 每条用例跑两次，上报**最差一次**。
 
 ## 九、目录结构
 
 ```
 code-root/emacs-whispr/
 ├── CMakeLists.txt
-├── scripts/            fetch-deps.sh / fetch-models.sh / install-helper.sh
+├── scripts/            fetch-deps.sh / fetch-models.sh / install-helper.sh /
+│                       gate-v4-farfield.sh（远场召回门禁）/ gate-v4-farfield.py
 ├── core/               纯 C/C++/ObjC 核心（音频、VAD、ASR、IPC、混音）
 ├── lisp/
 │   ├── whispr.el           入口与命令

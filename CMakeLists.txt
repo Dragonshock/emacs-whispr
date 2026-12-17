@@ -169,7 +169,29 @@ if(WHISPR_ENABLE_APPLE_SPEECH AND APPLE)
     # SDK 版本主号（"27.3" -> "27"）：>= 26 才有 SpeechAnalyzer Swift 接口
     string(REGEX MATCH "^[0-9]+" _whispr_sdk_major "${_whispr_sdk_version}")
 
-    if(WHISPR_SWIFTC AND _whispr_sdk_major GREATER_EQUAL 26)
+    # CMake 的 Swift 支持只完整实现了 Ninja 生成器（其它生成器上
+    # `enable_language(Swift)` 会抛出没有上下文的
+    # "CMAKE_Swift_COMPILER not set, after EnableLanguage"）。
+    # 这里提前拦下来给一句可读的话，并自动降级到 stub，不让用户对着
+    # 那句内部报错发呆。
+    set(_whispr_swift_generator_ok FALSE)
+    if(CMAKE_GENERATOR MATCHES "Ninja")
+        set(_whispr_swift_generator_ok TRUE)
+    endif()
+
+    if(WHISPR_SWIFTC AND _whispr_sdk_major GREATER_EQUAL 26
+       AND NOT _whispr_swift_generator_ok)
+        message(WARNING
+            "Apple SpeechAnalyzer 需要 Swift 编译器，而 CMake 的 Swift 支持只完整支持 Ninja 生成器：\n"
+            "  当前生成器 : ${CMAKE_GENERATOR}\n"
+            "  处理方式   : 自动关闭 apple 引擎（WHISPR_HAS_APPLE_SPEECH=0），其余功能不受影响。\n"
+            "  想启用它   : 删掉现有构建目录后用 Ninja 重新配置，例如\n"
+            "               cmake -S . -B build -G Ninja\n"
+            "               cmake --build build")
+    endif()
+
+    if(WHISPR_SWIFTC AND _whispr_sdk_major GREATER_EQUAL 26
+       AND _whispr_swift_generator_ok)
         enable_language(Swift)
         set(WHISPR_HAS_APPLE_SPEECH 1)
 
@@ -184,6 +206,8 @@ if(WHISPR_ENABLE_APPLE_SPEECH AND APPLE)
         endif()
 
         message(STATUS "Apple SpeechAnalyzer : ON（swiftc=${_whispr_xcrun_swiftc}, SDK=${_whispr_sdk_version}）")
+    elseif(WHISPR_SWIFTC AND _whispr_sdk_major GREATER_EQUAL 26)
+        message(STATUS "Apple SpeechAnalyzer : OFF（生成器 ${CMAKE_GENERATOR} 不支持 Swift，请用 -G Ninja）")
     else()
         message(STATUS "Apple SpeechAnalyzer : OFF（swiftc=${WHISPR_SWIFTC}, SDK=${_whispr_sdk_version} < 26）")
     endif()
