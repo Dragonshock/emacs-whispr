@@ -2133,3 +2133,401 @@ const char *whispr_vp_mic_detail(const whispr_vp_mic_t *vp)
 {
     return vp != NULL ? vp->detail : "";
 }
+
+/* ==========================================================================
+ * V4：硬件监控串行队列与边沿告警状态机
+ *
+ *   1. whispr_hw_warn_eval()  —— 纯 C 状态机（无平台依赖，CTest 可 100%
+ *                                离线确定性验证全部边界）
+ *   2. whispr_mac_hw_monitor_* —— 自建串行队列 com.emacs-whispr.hw_monitor，
+ *                                500 ms dispatch_source_t 定时器（开流 +250 ms
+ *                                首检）+ AVCaptureDevice 麦克风模式 KVO
+ *
+ * 为什么必须用独立串行队列：whisper-core 主线程驻留在纯 C kevent() 循环里，
+ * 从不驱动 CFRunLoopGetMain()。任何依赖主 RunLoop 的 NSTimer / KVO 回调都
+ * 永远不会被调度，所以监控全部跑在自己的 dispatch 队列上。
+ * ========================================================================== */
+
+static void hw_warn_fill(whispr_hw_warning_t *out, const char *code, bool active,
+                         const char *severity, const char *msg)
+{
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    snprintf(out->code, sizeof(out->code), "%s", code != NULL ? code : "");
+    out->active   = active;
+    out->severity = severity != NULL ? severity : "warn";
+    out->msg      = msg != NULL ? msg : "";
+}
+
+bool whispr_hw_warn_eval(whispr_hw_warn_state_t *state,
+                         const whispr_hw_warn_input_t *in,
+                         whispr_hw_warning_t *out)
+{
+    if (state == NULL || in == NULL) {
+        return false;
+    }
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+
+    /* ---- 1. 合盖内置麦硬件断麦（最高优先级）----
+     * 只有「内置麦 + 合盖 + 全零 >= 300 ms」才成立。用户在合盖桌面模式下
+     * 用外接 USB / Studio Display / 蓝牙麦且音频正常（zero < 300 ms）时
+     * 这一支永远进不来，于是 0 误报。 */
+    const bool cut_candidate = !in->paused_or_muted
+                               && in->clamshell_closed
+                               && in->transport == WHISPR_TRANSPORT_BUILT_IN
+                               && in->zero_run_ms >= 300;
+
+    if (cut_candidate) {
+        if (!state->clamshell_mic_cut) {
+            const bool upgraded = state->hardware_zero_stream;
+            state->clamshell_mic_cut = true;
+            /* 已经从 hardware_zero_stream 告警过的会话在这里平滑升级：
+             * 清除低级别锁存，绝不双报 / 不重复风暴。 */
+            state->hardware_zero_stream = false;
+            hw_warn_fill(out, "clamshell_mic_cut", true, "error",
+                         upgraded
+                             ? "合盖后内置麦克风被硬件切断（已由全零断流升级为合盖断麦）："
+                               "请开盖，或在合盖桌面模式下改用外接麦克风"
+                             : "合盖后内置麦克风被硬件切断（Apple Silicon 霍尔传感器"
+                               "在硬件层断开内置麦）：请开盖，或改用外接麦克风");
+            return true;
+        }
+    } else if (!state->clamshell_mic_cut && !in->paused_or_muted
+               && in->zero_run_ms >= 2000) {
+        /* ---- 2. 物理麦克风全零断流 ---- */
+        if (!state->hardware_zero_stream) {
+            state->hardware_zero_stream = true;
+            hw_warn_fill(out, "hardware_zero_stream", true, "warn",
+                         "麦克风连续 2 秒只推送精确全零（设备句柄不报错，但物理流已断）");
+            return true;
+        }
+    }
+
+    /* ---- 3. 音频流恢复：连续 >= 200 ms 真实非零音频 ---- */
+    if ((state->clamshell_mic_cut || state->hardware_zero_stream)
+        && !in->paused_or_muted
+        && in->valid_run_ms >= 200) {
+        state->clamshell_mic_cut    = false;
+        state->hardware_zero_stream = false;
+        hw_warn_fill(out, "mic_stream_recovered", false, "info",
+                     "麦克风音频流已恢复（连续 200 ms 真实非零信号）");
+        return true;
+    }
+
+    /* ---- 4. 系统「语音突显」误开（仅会议模式）----
+     * 听写模式（is_meeting == false）永不触发：近讲波束成形对贴麦听写是
+     * 有益的，对 3~4 米外的同事才是灾难。 */
+    const bool voice_isolation =
+        in->is_meeting && in->mic_mode == WHISPR_MIC_MODE_VOICE_ISOLATION;
+    if (voice_isolation && !state->voice_isolation) {
+        state->voice_isolation = true;
+        hw_warn_fill(out, "voice_isolation_active", true, "warn",
+                     "系统麦克风模式为「语音突显」：近讲波束成形会抹掉 1.5 米外"
+                     "同事的人声，请到控制中心切回「宽谱」或「标准」");
+        return true;
+    }
+    if (!voice_isolation && state->voice_isolation) {
+        state->voice_isolation = false;
+        hw_warn_fill(out, "voice_isolation_active", false, "warn",
+                     "系统麦克风模式已切回标准/宽谱");
+        return true;
+    }
+
+    return false;
+}
+
+/* ---------------------------- 监控器实现 ---------------------------- */
+
+struct whispr_hw_monitor {
+    /* dispatch / ObjC 对象一律 CFBridgingRetain 手动持有一份 +1，stop 时配对释放 */
+    void *queue;    /* dispatch_queue_t */
+    void *timer;    /* dispatch_source_t */
+    void *kvo;      /* WhisprHwKvo * */
+    whispr_hw_monitor_config_t cfg;
+    whispr_hw_warn_state_t     state;
+    _Atomic bool meeting;
+    _Atomic bool stopped;
+};
+
+static void hw_monitor_tick(struct whispr_hw_monitor *m);
+
+/* 队列特定键：stop 在监控队列自身线程上被调用时用它避免 dispatch_sync 自死锁 */
+static const char kHwMonitorQueueKey = 0;
+
+@interface WhisprHwKvo : NSObject
+{
+  @public
+    /* 保护 mon 字段本身：回调线程与 stop() 共享这把锁 */
+    pthread_mutex_t lock;
+}
+@property (nonatomic, assign) struct whispr_hw_monitor *mon;
+@end
+
+@implementation WhisprHwKvo
+- (instancetype)init
+{
+    self = [super init];
+    if (self != nil) {
+        pthread_mutex_init(&lock, NULL);
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    pthread_mutex_destroy(&lock);
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context
+{
+    (void)keyPath;
+    (void)object;
+    (void)change;
+    (void)context;
+    /* 整段持锁：stop() 在同一把锁里清 mon，因此这里读到的 m 一定还没被释放，
+     * 且 dispatch_async 一定发生在 stop 的 dispatch_sync 排空之前。 */
+    struct whispr_hw_monitor *m = NULL;
+    pthread_mutex_lock(&self->lock);
+    m = self.mon;
+    if (m == NULL || atomic_load_explicit(&m->stopped, memory_order_acquire)) {
+        pthread_mutex_unlock(&self->lock);
+        return;
+    }
+    dispatch_queue_t q = (__bridge dispatch_queue_t)m->queue;
+    if (q == NULL) {
+        pthread_mutex_unlock(&self->lock);
+        return;
+    }
+    /* KVO 可能在任意线程触发，一律把实际判定切回监控队列串行执行 */
+    dispatch_async(q, ^{
+        hw_monitor_tick(m);
+    });
+    pthread_mutex_unlock(&self->lock);
+}
+@end
+
+static void hw_monitor_tick(struct whispr_hw_monitor *m)
+{
+    if (m == NULL || atomic_load_explicit(&m->stopped, memory_order_acquire)) {
+        return;
+    }
+    @autoreleasepool {
+        whispr_hw_warn_input_t in;
+        memset(&in, 0, sizeof(in));
+
+        bool closed = false;
+        (void)whispr_mac_clamshell_state(&closed);   /* 无盖机型保持 false */
+        in.clamshell_closed = closed;
+        in.transport = (m->cfg.transport != NULL)
+                           ? m->cfg.transport(m->cfg.ctx)
+                           : WHISPR_TRANSPORT_UNKNOWN;
+        in.zero_run_ms = (m->cfg.zero_run_ms != NULL)
+                             ? m->cfg.zero_run_ms(m->cfg.ctx)
+                             : 0;
+        in.valid_run_ms = (m->cfg.valid_run_ms != NULL)
+                              ? m->cfg.valid_run_ms(m->cfg.ctx)
+                              : 0;
+        in.paused_or_muted = (m->cfg.paused_or_muted != NULL)
+                                 ? m->cfg.paused_or_muted(m->cfg.ctx)
+                                 : false;
+        in.mic_mode = whispr_mac_active_mic_mode();
+        in.is_meeting = atomic_load_explicit(&m->meeting, memory_order_acquire);
+
+        whispr_hw_warning_t w;
+        if (whispr_hw_warn_eval(&m->state, &in, &w) && w.code[0] != '\0'
+            && m->cfg.on_warning != NULL) {
+            m->cfg.on_warning(m->cfg.ctx, &w);
+        }
+    }
+}
+
+whispr_hw_monitor_t *whispr_mac_hw_monitor_start(const whispr_hw_monitor_config_t *cfg)
+{
+    if (cfg == NULL || cfg->on_warning == NULL) {
+        return NULL;
+    }
+
+    struct whispr_hw_monitor *m =
+        (struct whispr_hw_monitor *)calloc(1, sizeof(*m));
+    if (m == NULL) {
+        return NULL;
+    }
+    m->cfg = *cfg;
+    if (m->cfg.interval_ms <= 0) {
+        m->cfg.interval_ms = 500;
+    }
+    if (m->cfg.first_check_ms <= 0) {
+        m->cfg.first_check_ms = 250;
+    }
+    memset(&m->state, 0, sizeof(m->state));
+    atomic_init(&m->stopped, false);
+    atomic_init(&m->meeting, cfg->is_meeting);
+
+    @autoreleasepool {
+        dispatch_queue_t q = dispatch_queue_create("com.emacs-whispr.hw_monitor",
+                                                    DISPATCH_QUEUE_SERIAL);
+        if (q == NULL) {
+            free(m);
+            return NULL;
+        }
+        dispatch_queue_set_specific(q, &kHwMonitorQueueKey,
+                                    (void *)&kHwMonitorQueueKey, NULL);
+        m->queue = (void *)CFBridgingRetain(q);
+
+        /* KVO：观察 AVCaptureDevice 的 activeMicrophoneMode。类级 KVO 不是
+         * 所有系统都保证支持，注册失败时静默退化为 500 ms 轮询（照样能在
+         * 1 s 内发现切换），绝不让一个可选优化把录音打断。 */
+        WhisprHwKvo *obs = [[WhisprHwKvo alloc] init];
+        pthread_mutex_lock(&obs->lock);
+        obs.mon = m;
+        pthread_mutex_unlock(&obs->lock);
+        @try {
+            [AVCaptureDevice addObserver:obs
+                              forKeyPath:@"activeMicrophoneMode"
+                                 options:NSKeyValueObservingOptionNew
+                                 context:NULL];
+            m->kvo = (void *)CFBridgingRetain(obs);
+        } @catch (NSException *e) {
+            fprintf(stderr,
+                    "whisper-core: 麦克风模式 KVO 注册失败（%s），降级为 500ms 轮询\n",
+                    e.reason != nil ? e.reason.UTF8String : "unknown");
+        }
+
+        dispatch_source_t timer =
+            dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+        if (timer == NULL) {
+            if (m->kvo != NULL) {
+                WhisprHwKvo *failed = (__bridge WhisprHwKvo *)m->kvo;
+                /* 必须先持锁清 mon 再 removeObserver：与 stop 同一套顺序 */
+                pthread_mutex_lock(&failed->lock);
+                failed.mon = NULL;
+                pthread_mutex_unlock(&failed->lock);
+                @try {
+                    [AVCaptureDevice removeObserver:failed
+                                         forKeyPath:@"activeMicrophoneMode"];
+                } @catch (NSException *e) {
+                    (void)e;   /* 注册本身失败 / 已被系统移除：静默忽略 */
+                }
+                CFBridgingRelease(m->kvo);
+                m->kvo = NULL;
+            }
+            CFBridgingRelease(m->queue);
+            m->queue = NULL;
+            free(m);
+            return NULL;
+        }
+
+        const uint64_t interval_ns = (uint64_t)m->cfg.interval_ms * NSEC_PER_MSEC;
+        const uint64_t first_ns    = (uint64_t)m->cfg.first_check_ms * NSEC_PER_MSEC;
+        dispatch_source_set_timer(timer,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)first_ns),
+                                  interval_ns,
+                                  50ull * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(timer, ^{
+            hw_monitor_tick(m);
+        });
+        m->timer = (void *)CFBridgingRetain(timer);
+        dispatch_resume(timer);
+    }
+
+    return m;
+}
+
+/* 释放监控器全部 +1 引用后 free。正常路径在 stop() 排空后直接调用；
+ * 若 stop 发生在监控队列自身线程上，则推迟到队列末尾的块里调用。 */
+static void hw_monitor_release(struct whispr_hw_monitor *m)
+{
+    if (m == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        if (m->timer != NULL) {
+            CFBridgingRelease(m->timer);
+            m->timer = NULL;
+        }
+        if (m->kvo != NULL) {
+            CFBridgingRelease(m->kvo);
+            m->kvo = NULL;
+        }
+        if (m->queue != NULL) {
+            CFBridgingRelease(m->queue);
+            m->queue = NULL;
+        }
+    }
+    free(m);
+}
+
+void whispr_mac_hw_monitor_stop(whispr_hw_monitor_t *m)
+{
+    if (m == NULL) {
+        return;
+    }
+    /* 幂等：重复 stop（含 start 失败清理路径）只生效一次 */
+    if (atomic_exchange_explicit(&m->stopped, true, memory_order_acq_rel)) {
+        return;
+    }
+
+    @autoreleasepool {
+        /* 1) 先注销 KVO：之后不会再有新回调被投递到监控队列。
+         *    清 mon 必须与 observeValueForKeyPath: 的「读 mon + dispatch_async」
+         *    互斥，否则这里 dispatch_sync 排空 / free 之后，一个还在飞的 KVO
+         *    回调会解引用已释放的 m（TOCTOU UAF）。 */
+        if (m->kvo != NULL) {
+            WhisprHwKvo *obs = (__bridge WhisprHwKvo *)m->kvo;
+            pthread_mutex_lock(&obs->lock);
+            obs.mon = NULL;
+            pthread_mutex_unlock(&obs->lock);
+            @try {
+                [AVCaptureDevice removeObserver:obs
+                                     forKeyPath:@"activeMicrophoneMode"];
+            } @catch (NSException *e) {
+                (void)e;   /* 没注册成功 / 已被系统移除：静默忽略 */
+            }
+        }
+
+        /* 2) 取消定时器（先取消，事件处理块不再产生新的在飞任务） */
+        dispatch_queue_t q = (m->queue != NULL) ? (__bridge dispatch_queue_t)m->queue
+                                                : NULL;
+        if (m->timer != NULL) {
+            dispatch_source_cancel((__bridge dispatch_source_t)m->timer);
+        }
+
+        /* 3) 排空在飞回调。若当前就在监控队列上（回调里触发 stop），
+         *    同步等待自己必然死锁 —— 用 queue-specific 判定后把释放推迟。 */
+        bool on_monitor_queue =
+            (q != NULL
+             && dispatch_get_specific(&kHwMonitorQueueKey) == (void *)&kHwMonitorQueueKey);
+        if (q != NULL && !on_monitor_queue) {
+            dispatch_sync(q, ^{
+                /* 空块：只要返回，队列上已排队的 tick 就都执行完了 */
+            });
+        }
+
+        if (on_monitor_queue) {
+            /* 自己就在监控队列上：本函数返回后队列里可能还有排队的 tick / KVO
+             * 块，它们虽然会因 stopped 直接返回，但仍要先看到 m 有效 —— 把释放
+             * 推迟到队列末尾执行（dispatch_async 已持有 queue 引用）。 */
+            dispatch_async(q, ^{
+                hw_monitor_release(m);
+            });
+            return;
+        }
+    }
+    hw_monitor_release(m);
+}
+
+void whispr_mac_hw_monitor_set_meeting(whispr_hw_monitor_t *m, bool is_meeting)
+{
+    if (m == NULL) {
+        return;
+    }
+    atomic_store_explicit(&((struct whispr_hw_monitor *)m)->meeting, is_meeting,
+                          memory_order_release);
+}

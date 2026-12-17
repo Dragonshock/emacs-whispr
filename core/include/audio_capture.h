@@ -347,6 +347,108 @@ uint64_t whispr_vp_mic_overflow_samples(const whispr_vp_mic_t *vp);
 /* 最近一次 start 失败的可读原因（成功时为空串）。 */
 const char *whispr_vp_mic_detail(const whispr_vp_mic_t *vp);
 
+/* ============ V4：硬件健康监控边沿告警状态机（纯 C） ============ */
+
+/*
+ * 告警边沿状态机。为什么要把这一小块单独抽成纯 C：
+ *
+ *   合盖断麦 / 全零断流 / 语音突显 的全部边界条件都必须在 CI 里 100% 确定地
+ *   重复验证，而不能靠“真合上一台笔记本”去碰运气。因此输入只是一份纯数据
+ *   快照，输出是“本次调用是否产生一条边沿事件”，单一职责、无平台依赖。
+ *
+ * 四条边的优先级（从高到低）：
+ *   1. clamshell_mic_cut  (error)  内置麦 + 合盖 + 全零 >= 300 ms
+ *   2. hardware_zero_stream (warn) 全零 >= 2000 ms（未升级为合盖）
+ *   3. mic_stream_recovered (info) 连续真实音频 >= 200 ms -> 清除上面两条
+ *   4. voice_isolation_active (warn) 会议模式 + 系统「语音突显」
+ *
+ * 全部严格边沿触发：同一告警状态只报一次 active=true，恢复只报一次
+ * active=false，绝不会每 500 ms 刷屏。pause / mute 期间断流类告警完全
+ * 不参与判定（用户主动静音不是硬件故障）。
+ */
+
+#define WHISPR_HW_WARN_CODE_MAX 40
+
+typedef struct {
+    bool               clamshell_closed;   /* IOKit AppleClamshellState */
+    whispr_transport_t transport;          /* 当前采集设备传输类型 */
+    uint64_t           zero_run_ms;         /* 连续原始全零毫秒数 */
+    uint64_t           valid_run_ms;        /* 连续真实非零毫秒数 */
+    whispr_mic_mode_t  mic_mode;           /* AVCaptureDevice activeMicrophoneMode */
+    bool               is_meeting;          /* meeting_mode != dictation */
+    bool               paused_or_muted;     /* 用户暂停或热静音 */
+} whispr_hw_warn_input_t;
+
+/* 已锁存的告警状态（跨 500 ms 轮询存活，由调用方持有） */
+typedef struct {
+    bool clamshell_mic_cut;
+    bool hardware_zero_stream;
+    bool voice_isolation;
+} whispr_hw_warn_state_t;
+
+typedef struct {
+    char        code[WHISPR_HW_WARN_CODE_MAX];  /* "clamshell_mic_cut" 等 */
+    bool        active;
+    const char *severity;                       /* "error" / "warn" / "info" */
+    const char *msg;                            /* 静态字符串，可直接序列化 */
+} whispr_hw_warning_t;
+
+/*
+ * 推进一次状态机。
+ * 返回 true 表示本次产生了一条边沿事件（out 已被填好），false 表示无变化。
+ * 每次调用最多返回一条事件；同一轮内有多个边沿时按上述优先级排序，
+ * 剩下的会在下一次调用时继续输出（500 ms 后），不会丢。
+ * out 可为 NULL（只推进状态不取事件，用于不关心的场景）。
+ */
+bool whispr_hw_warn_eval(whispr_hw_warn_state_t *state,
+                         const whispr_hw_warn_input_t *in,
+                         whispr_hw_warning_t *out);
+
+/* ---------------- 独立串行队列监控器（audio_sys_mac.m 实现） ---------------- */
+
+typedef struct whispr_hw_monitor whispr_hw_monitor_t;
+
+typedef uint64_t  (*whispr_hw_u64_fn)(void *ctx);
+typedef whispr_transport_t (*whispr_hw_transport_fn)(void *ctx);
+typedef bool      (*whispr_hw_bool_fn)(void *ctx);
+typedef void      (*whispr_hw_warning_fn)(void *ctx, const whispr_hw_warning_t *w);
+
+typedef struct {
+    /* 快照读取回调（在 com.emacs-whispr.hw_monitor 串行队列上调用）：
+     * 实现方必须只做原子读 —— 绝不阻塞、不加锁等待业务线程。 */
+    whispr_hw_u64_fn       zero_run_ms;
+    whispr_hw_u64_fn       valid_run_ms;
+    whispr_hw_transport_fn transport;
+    whispr_hw_bool_fn      paused_or_muted;
+    whispr_hw_warning_fn   on_warning;
+    void                  *ctx;
+    bool                   is_meeting;      /* 会议模式才报 voice_isolation */
+    int                    interval_ms;     /* 轮询间隔，0 = 500 */
+    int                    first_check_ms;  /* 开流后首检延迟，0 = 250 */
+} whispr_hw_monitor_config_t;
+
+/*
+ * 启动硬件监控：自建串行队列 `com.emacs-whispr.hw_monitor`，挂载
+ * dispatch_source_t 定时器（默认 500 ms，开流 +250 ms 首检）与
+ * AVCaptureDevice 麦克风模式 KVO。所有回调都在该队列上串行执行，
+ * 绝不碰主线程 CFRunLoop（whisper-core 主线程驻留在 kevent 循环里）。
+ *
+ * 返回 NULL 表示创建失败（不影响录音，只是没有硬件告警）。
+ */
+whispr_hw_monitor_t *whispr_mac_hw_monitor_start(const whispr_hw_monitor_config_t *cfg);
+
+/*
+ * 停止并释放监控器：注销 KVO、取消定时器，并通过 dispatch_sync（带
+ * dispatch_get_specific 防自死锁）排空在飞回调后才释放句柄。返回后保证
+ * 不会再有任何回调进入调用方 ctx（通常就是即将销毁的 session）。
+ *
+ * NULL 安全；返回后指针失效，调用方必须自己置空，不得对同一指针重复 stop。
+ */
+void whispr_mac_hw_monitor_stop(whispr_hw_monitor_t *m);
+
+/* 会中切换场景（听写 <-> 会议）时调整语音突显告警是否生效；线程安全。 */
+void whispr_mac_hw_monitor_set_meeting(whispr_hw_monitor_t *m, bool is_meeting);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

@@ -42,6 +42,7 @@
 #include "audio_mic.h"
 #include "denoiser.h"
 #include "diarizer.h"
+#include "farfield_dsp.h"
 #include "ipc_server.h"
 #include "miniaudio.h"
 #include "mixer.h"
@@ -154,6 +155,11 @@ typedef struct {
     bool    sys_muted;              /* 用户热静音系统音频 */
     bool    running;                /* 麦克风流是否开着 */
     bool    paused;
+
+    /* ---- V4：防休眠守护、硬件监控、当前生效的远场开关 ---- */
+    whispr_power_guard_t *power_guard;   /* pause 释放 / resume 重获 / teardown 最后释放 */
+    whispr_hw_monitor_t  *hw_monitor;    /* 自建串行队列：500 ms 定时器 + KVO */
+    bool                  farfield_active; /* 本次会话实际生效的 farfield_agc */
 } whispr_session_t;
 
 static whispr_session_t g_session;
@@ -343,6 +349,78 @@ static void on_stream_event(void *ctx, const whispr_stream_event_t *ev)
     yyjson_mut_obj_add_strcpy(doc, root, "speaker", speaker);
     yyjson_mut_obj_add_bool(doc, root, "final", is_final);
     yyjson_mut_obj_add_str(doc, root, "text", ev->text);
+    post_doc(s, doc);
+    yyjson_mut_doc_free(doc);
+}
+
+/* ============================== 硬件告警回调 ============================== */
+
+/* 下面四个快照读取器都在 com.emacs-whispr.hw_monitor 串行队列上被调用，
+ * 只做原子读（whispr_mic_* 内部全是 _Atomic），绝不加锁、绝不阻塞。 */
+static uint64_t hw_snapshot_zero_ms(void *ctx)
+{
+    whispr_session_t *s = (whispr_session_t *)ctx;
+    return s != NULL ? whispr_mic_zero_run_ms(s->mic) : 0;
+}
+
+static uint64_t hw_snapshot_valid_ms(void *ctx)
+{
+    whispr_session_t *s = (whispr_session_t *)ctx;
+    return s != NULL ? whispr_mic_valid_run_ms(s->mic) : 0;
+}
+
+static whispr_transport_t hw_snapshot_transport(void *ctx)
+{
+    whispr_session_t *s = (whispr_session_t *)ctx;
+    return s != NULL ? whispr_mic_transport(s->mic) : WHISPR_TRANSPORT_UNKNOWN;
+}
+
+static bool hw_snapshot_paused_or_muted(void *ctx)
+{
+    whispr_session_t *s = (whispr_session_t *)ctx;
+    if (s == NULL) {
+        return true;
+    }
+    /* 暂停 / 热静音 / 未开流：全部视为“用户主动不出声”，不报硬件断流。 */
+    return s->paused || s->mic_muted || !s->running;
+}
+
+/*
+ * 边沿告警投递：标准 {"ev":"warning","code":...,"active":...,"severity":...,"msg":...}。
+ * 恢复事件（active == false）额外带 "clears" 告知客户端清哪几条告警。
+ * 跑在 hw_monitor 队列上，但 whispr_ipc_post_doc 是线程安全的（互斥队列 +
+ * self-pipe 唤醒），绝不在监控队列上直接写 socket。
+ */
+static void on_hw_warning(void *ctx, const whispr_hw_warning_t *w)
+{
+    whispr_session_t *s = (whispr_session_t *)ctx;
+    if (s == NULL || w == NULL || w->code[0] == '\0') {
+        return;
+    }
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (doc == NULL) {
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "ev", "warning");
+    yyjson_mut_obj_add_strcpy(doc, root, "code", w->code);
+    yyjson_mut_obj_add_bool(doc, root, "active", w->active);
+    yyjson_mut_obj_add_str(doc, root, "severity",
+                           w->severity != NULL ? w->severity : "warn");
+    yyjson_mut_obj_add_str(doc, root, "msg", w->msg != NULL ? w->msg : "");
+
+    /* 只有「音频流恢复」才清两条断流告警。其它恢复事件（例如
+     * voice_isolation_active 的 false 是「麦克风模式切回标准」）不带 clears，
+     * 否则客户端会把仍然活跃的合盖断麦 / 全零断流告警误清掉。 */
+    if (!w->active && strcmp(w->code, "mic_stream_recovered") == 0) {
+        yyjson_mut_val *clears = yyjson_mut_arr(doc);
+        yyjson_mut_arr_add_str(doc, clears, "clamshell_mic_cut");
+        yyjson_mut_arr_add_str(doc, clears, "hardware_zero_stream");
+        yyjson_mut_obj_add_val(doc, root, "clears", clears);
+    }
+
     post_doc(s, doc);
     yyjson_mut_doc_free(doc);
 }
@@ -583,6 +661,16 @@ static void session_release_engines(whispr_session_t *s)
 
 static void session_teardown_audio(whispr_session_t *s)
 {
+    /*
+     * 第一步：先停硬件监控并排空它的在飞回调。hw_monitor 的快照回调会读
+     * s->mic 的原子计数器，所以必须在销毁 mic 之前先断开，绝不允许
+     * “监控回调读已释放 mic”的 UAF。
+     */
+    if (s->hw_monitor != NULL) {
+        whispr_mac_hw_monitor_stop(s->hw_monitor);
+        s->hw_monitor = NULL;
+    }
+
     if (s->mic != NULL) {
         whispr_mic_stop(s->mic);
         whispr_mic_destroy(s->mic);
@@ -617,6 +705,15 @@ static void session_teardown_audio(whispr_session_t *s)
     if (s->srv != NULL) {
         whispr_ipc_server_set_busy(s->srv, false);
     }
+
+    /* 最后一步：释放防休眠 / 防 App Nap 守护（幂等）。放到最后是为了让
+     * 前面所有可能耗时的清理（join 消费线程、回填 WAV header）都不被
+     * 系统空闲休眠打断。 */
+    if (s->power_guard != NULL) {
+        whispr_mac_power_guard_release(s->power_guard);
+        s->power_guard = NULL;
+    }
+    s->farfield_active = false;
 }
 
 /* ============================== 命令行参数 ============================== */
@@ -859,6 +956,20 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
 
     add_permissions(doc, root);
     add_system_audio_status(doc, root, s);
+
+    /* ---- V4 增量硬件/场景诊断字段（proto 1 向后兼容，纯新增） ---- */
+    bool clamshell_closed = false;
+    bool has_clamshell    = whispr_mac_clamshell_state(&clamshell_closed);
+    yyjson_mut_obj_add_str(doc, root, "mic_mode",
+                           whispr_mic_mode_str(whispr_mac_active_mic_mode()));
+    yyjson_mut_obj_add_str(doc, root, "preferred_mic_mode",
+                           whispr_mic_mode_str(whispr_mac_preferred_mic_mode()));
+    yyjson_mut_obj_add_bool(doc, root, "clamshell_closed", clamshell_closed);
+    yyjson_mut_obj_add_bool(doc, root, "has_clamshell", has_clamshell);
+    yyjson_mut_obj_add_bool(doc, root, "farfield_agc", s->farfield_active);
+    yyjson_mut_obj_add_bool(doc, root, "voice_processing", s->cfg.voice_processing);
+    yyjson_mut_obj_add_bool(doc, root, "realtime_safe_sink_node",
+                            whispr_mac_has_realtime_safe_sink_node());
 
     if (whispr_ipc_send_doc(client, doc) != WHISPR_OK) {
         /* 连接已坏，调用方会在事件循环里回收 */
@@ -1189,10 +1300,38 @@ static void session_apply_hotwords_file(whispr_session_t *s,
     }
 }
 
+/* 把 V4 的三态远场设置收敛成本次会话实际生效的布尔值 */
+static bool session_effective_farfield(const whispr_config_t *cfg)
+{
+    if (cfg == NULL) {
+        return false;
+    }
+    switch (cfg->farfield_agc) {
+    case WHISPR_FARFIELD_ON:
+        return true;
+    case WHISPR_FARFIELD_OFF:
+        return false;
+    case WHISPR_FARFIELD_AUTO:
+    default:
+        /* auto：仅线下圆桌远场默认开；听写/线上默认关，保证 V3 行为零偏移 */
+        return cfg->meeting_mode == WHISPR_MEETING_OFFLINE;
+    }
+}
+
 /* 从请求里取可选字段覆盖 cfg（只影响后续的 start） */
 static void apply_start_options(whispr_session_t *s, const whispr_ipc_request_t *req)
 {
     const char *value = NULL;
+
+    /*
+     * V4：单次会话选项硬复位。start 开头无条件回到默认值，防止上一次
+     * 线下会议（offline + 远场）或者 system_audio 设置泄漏到下一次
+     * whispr-dictate。与 V3 一致的字段（engine/lang/hotwords 等）不在此列。
+     */
+    s->cfg.meeting_mode     = WHISPR_MEETING_DICTATION;
+    s->cfg.farfield_agc     = WHISPR_FARFIELD_AUTO;
+    s->cfg.voice_processing = false;
+    s->farfield_active      = false;
 
     /* 这两个开关是“每次 start 显式决定”的：请求里没带就回到关闭，
      * 避免上一次会议的原声路径 / 系统内录设置泄漏到下一次听写。 */
@@ -1307,6 +1446,68 @@ static void apply_start_options(whispr_session_t *s, const whispr_ipc_request_t 
             s->cfg.vad.vad_max_speech_ms = (int)v;
         }
     }
+
+    /*
+     * ---- V4：会议场景（meeting_mode）----
+     * 必须先于 farfield 推导，因为它决定 auto 的语义。system_audio 已经
+     * 在上面解析完，因此缺省推导可以放心用 system_audio ? online : dictation。
+     */
+    bool mode_given = false;
+    value = whispr_ipc_request_str_field(req, "meeting_mode");
+    if (value != NULL) {
+        if (strcmp(value, "dictation") == 0) {
+            s->cfg.meeting_mode = WHISPR_MEETING_DICTATION;
+            mode_given = true;
+        } else if (strcmp(value, "offline") == 0) {
+            s->cfg.meeting_mode = WHISPR_MEETING_OFFLINE;
+            mode_given = true;
+        } else if (strcmp(value, "online") == 0) {
+            s->cfg.meeting_mode = WHISPR_MEETING_ONLINE;
+            mode_given = true;
+        }
+    }
+    if (!mode_given) {
+        s->cfg.meeting_mode = (s->cfg.system_audio || s->cfg.system_audio_pid > 0)
+                                  ? WHISPR_MEETING_ONLINE
+                                  : WHISPR_MEETING_DICTATION;
+    }
+
+    /*
+     * 线下圆桌硬短路：强制 system_audio = false。
+     * session_start 因此绝不会创建 CATapDescription / 私有 AggregateDevice /
+     * mixer，也不会触发系统音频录制权限与菜单栏紫点；会议 WAV 由 audio_mic
+     * 直录单麦（高通后）流写入磁盘，说话人全交给 CAM++ 公平聚类。
+     */
+    if (s->cfg.meeting_mode == WHISPR_MEETING_OFFLINE) {
+        s->cfg.system_audio     = false;
+        s->cfg.system_audio_pid = 0;
+    }
+
+    /* farfield_agc：bool 或 "auto"（缺省 auto 仅在 offline 下生效） */
+    field = whispr_ipc_request_field(req, "farfield_agc");
+    if (yyjson_is_bool(field)) {
+        s->cfg.farfield_agc = yyjson_get_bool(field) ? WHISPR_FARFIELD_ON
+                                                     : WHISPR_FARFIELD_OFF;
+    } else if (yyjson_is_str(field)) {
+        const char *v = yyjson_get_str(field);
+        if (v != NULL && strcmp(v, "auto") == 0) {
+            s->cfg.farfield_agc = WHISPR_FARFIELD_AUTO;
+        } else if (v != NULL
+                   && (strcmp(v, "true") == 0 || strcmp(v, "on") == 0)) {
+            s->cfg.farfield_agc = WHISPR_FARFIELD_ON;
+        } else if (v != NULL
+                   && (strcmp(v, "false") == 0 || strcmp(v, "off") == 0)) {
+            s->cfg.farfield_agc = WHISPR_FARFIELD_OFF;
+        }
+    }
+
+    /* 可选 VoiceProcessingIO 采集后端（默认 false = 轻量 miniaudio AUHAL） */
+    field = whispr_ipc_request_field(req, "voice_processing");
+    if (yyjson_is_bool(field)) {
+        s->cfg.voice_processing = yyjson_get_bool(field);
+    }
+
+    s->farfield_active = session_effective_farfield(&s->cfg);
 }
 
 /*
@@ -1422,6 +1623,8 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
         return WHISPR_ERR_OOM;
     }
     whispr_stream_set_event_fn(s->stream, on_stream_event, s);
+    /* 本次会话生效的远场开关同步给滑窗调度器（VAD 预增益 + 句末均衡） */
+    whispr_stream_set_farfield_agc(s->stream, s->farfield_active);
     if (s->cfg.engine == WHISPR_ENGINE_FIRERED && s->cfg.streaming_preview) {
         whispr_online_asr_t *preview = session_online_preview(s);
         if (preview != NULL) {
@@ -1432,8 +1635,14 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
 
     /* ---- 可选：系统音频内录 + 双流弹性混音（M2-B） ----
      * 麦克风是主时钟，系统音频只被 mixer 弹性消费。
-     * 任一步失败都降级为纯麦克风（发出非致命 status），不把整场会议判死。 */
-    if (s->cfg.system_audio || s->cfg.system_audio_pid > 0) {
+     * 任一步失败都降级为纯麦克风（发出非致命 status），不把整场会议判死。
+     *
+     * 线下圆桌（offline）在这里**硬短路**：即使调用方误传了 system_audio，
+     * apply_start_options 已将其强制清零；这里再显式判一次，保证不进任何
+     * CATap / AggregateDevice / mixer 代码（菜单栏紫点与系统开销全部为 0）。 */
+    bool offline_roundtable = (s->cfg.meeting_mode == WHISPR_MEETING_OFFLINE);
+    if (!offline_roundtable
+        && (s->cfg.system_audio || s->cfg.system_audio_pid > 0)) {
         whispr_sys_audio_config_t scfg;
         memset(&scfg, 0, sizeof(scfg));
         scfg.target_pid = s->cfg.system_audio_pid;
@@ -1518,7 +1727,16 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
 
     s->running = true;
     s->paused  = false;
+    whispr_mic_set_farfield(s->mic, s->farfield_active);
+    whispr_mic_set_muted(s->mic, s->mic_muted);
     whispr_ipc_server_set_busy(s->srv, true);
+
+    /*
+     * 防休眠 / 防 App Nap 守护：录音期间阻止空闲休眠（长会议尤其重要）。
+     * 必须在发 started 之前拿到；之后 pause 释放 / resume 重获。
+     */
+    s->power_guard = whispr_mac_power_guard_acquire(
+        "emacs-whispr active audio recording");
 
     /* 一条信息量足够的 started 事件：设备名 + 原生采样率便于排查重采样 */
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -1548,8 +1766,35 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
                                    : s->cfg.save_audio_path);
         yyjson_mut_obj_add_bool(doc, root, "mic_muted", s->mic_muted);
         yyjson_mut_obj_add_bool(doc, root, "sys_muted", s->sys_muted);
+        /* V4 回显：实际的会议场景 / 远场 / 可选采集后端 / 系统麦克风模式 */
+        yyjson_mut_obj_add_str(doc, root, "meeting_mode",
+                               whispr_meeting_mode_str(s->cfg.meeting_mode));
+        yyjson_mut_obj_add_bool(doc, root, "farfield_agc", s->farfield_active);
+        yyjson_mut_obj_add_bool(doc, root, "voice_processing",
+                                s->cfg.voice_processing);
+        yyjson_mut_obj_add_str(doc, root, "mic_mode",
+                               whispr_mic_mode_str(whispr_mac_active_mic_mode()));
         post_doc(s, doc);
         yyjson_mut_doc_free(doc);
+    }
+
+    /*
+     * 硬件监控必须在 started 之后才启动：否则首条 warning 可能早于
+     * started 到达，被客户端初始化状态冲掉（blueprint 2.3 时序约束）。
+     */
+    if (s->srv != NULL) {
+        whispr_hw_monitor_config_t mcfg;
+        memset(&mcfg, 0, sizeof(mcfg));
+        mcfg.zero_run_ms      = hw_snapshot_zero_ms;
+        mcfg.valid_run_ms     = hw_snapshot_valid_ms;
+        mcfg.transport        = hw_snapshot_transport;
+        mcfg.paused_or_muted  = hw_snapshot_paused_or_muted;
+        mcfg.on_warning       = on_hw_warning;
+        mcfg.ctx              = s;
+        mcfg.is_meeting       = (s->cfg.meeting_mode != WHISPR_MEETING_DICTATION);
+        mcfg.interval_ms      = 500;
+        mcfg.first_check_ms   = 250;
+        s->hw_monitor = whispr_mac_hw_monitor_start(&mcfg);
     }
     return WHISPR_OK;
 }
@@ -1630,6 +1875,21 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
      * 不挂真流式预览器，避免离线转写时白跑一遍流式增量解码。 */
     session_enable_denoiser(s, stream);
 
+    /*
+     * V4：离线补救转写支持 "farfield_agc": true。
+     * 开启时与实时线下会议跑完全相同的两级 DSP：
+     *   - 解码循环里先对输入 PCM 跑 Stage-A 100 Hz 高通（切空调低频）；
+     *   - stream 内部再跑 VAD 侧链预增益与句末 Stage-B 高斯均衡。
+     */
+    const yyjson_val *ff_field = whispr_ipc_request_field(req, "farfield_agc");
+    bool tf_farfield = yyjson_is_bool(ff_field) && yyjson_get_bool(ff_field);
+    whispr_stream_set_farfield_agc(stream, tf_farfield);
+    whispr_farfield_dsp_t tf_dsp;
+    memset(&tf_dsp, 0, sizeof(tf_dsp));
+    if (tf_farfield) {
+        whispr_farfield_dsp_init(&tf_dsp, WHISPR_SAMPLE_RATE);
+    }
+
     /* 解码配置：直接要 16 kHz mono f32，miniaudio 内部用状态化转换器
      * （同样的抗混叠重采样）把 44.1/48 kHz 的下采样一次做对。 */
     ma_decoder_config dcfg = ma_decoder_config_init(ma_format_f32,
@@ -1668,6 +1928,9 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
         }
         /* 离线文件转写不需要中间 partial 预览：全部跳过，只保留句末 final，
          * 消除离线转写时多余的 6-7 次重复 partial 编码。 */
+        if (tf_farfield) {
+            whispr_farfield_hpf_process(&tf_dsp, chunk, (size_t)got);
+        }
         (void)whispr_stream_feed_ex(stream, chunk, (size_t)got, true);
         total_frames += got;
         if (mr != MA_SUCCESS && mr != MA_AT_END) {
@@ -1700,6 +1963,7 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
                                 (double)total_frames / (double)WHISPR_SAMPLE_RATE);
         yyjson_mut_obj_add_real(doc, root, "last_end",
                                 (double)last_end_ms / 1000.0);
+        yyjson_mut_obj_add_bool(doc, root, "farfield_agc", tf_farfield);
         (void)whispr_ipc_send_doc(client, doc);
         yyjson_mut_doc_free(doc);
     }
@@ -1791,6 +2055,11 @@ static whispr_ipc_reply_t dispatch_request(whispr_ipc_server_t *srv,
             whispr_mixer_set_mic_muted(s->mixer, s->mic_muted);
             whispr_mixer_set_sys_muted(s->mixer, s->sys_muted);
         }
+        /* 同步到采集层：热静音期间必须抑制全零看门狗，否则用户主动静音
+         * 会被误判为硬件断流。 */
+        if (s->mic != NULL) {
+            whispr_mic_set_muted(s->mic, s->mic_muted);
+        }
 
         yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
         if (doc != NULL) {
@@ -1827,6 +2096,14 @@ static whispr_ipc_reply_t dispatch_request(whispr_ipc_server_t *srv,
             (void)whispr_stream_flush(s->stream);
         }
         s->paused = true;
+        /* 暂停期间消费线程仍在读环并推进时间轴，但 mic_update_stream_health
+         * 看到 paused 就会把全零/非零计数清零，因此不会在恢复后拿旧计数误报。
+         *
+         * 暂停时临时释放防休眠守护，允许笔记本正常休眠；resume 重获。 */
+        if (s->power_guard != NULL) {
+            whispr_mac_power_guard_release(s->power_guard);
+            s->power_guard = NULL;
+        }
         emit_status(s, "paused");
         return WHISPR_IPC_REPLY_OK;
     }
@@ -1840,7 +2117,68 @@ static whispr_ipc_reply_t dispatch_request(whispr_ipc_server_t *srv,
             whispr_mic_set_paused(s->mic, false);
         }
         s->paused = false;
+        /* 重新拿回防休眠 / 防 App Nap（失败时 power_guard 为 NULL，仅少一道保护） */
+        if (s->power_guard == NULL) {
+            s->power_guard = whispr_mac_power_guard_acquire(
+                "emacs-whispr active audio recording");
+        }
         emit_status(s, "resumed");
+        return WHISPR_IPC_REPLY_OK;
+    }
+
+    /* 会中无损热切换远场增强：0 ms 原子生效，不重启设备、不断 WAV、
+     * 不重置时间轴。与 start 的 farfield_agc 共用同一套三态语义。 */
+    if (strcmp(req->cmd, "set_options") == 0) {
+        const yyjson_val *f = whispr_ipc_request_field(req, "farfield_agc");
+        bool changed = false;
+        bool auto_mode = false;
+        bool enabled = s->farfield_active;
+        if (yyjson_is_bool(f)) {
+            enabled = yyjson_get_bool(f);
+            changed = true;
+        } else if (yyjson_is_str(f)) {
+            const char *v = yyjson_get_str(f);
+            if (v != NULL && strcmp(v, "auto") == 0) {
+                /* 记下 auto：先写回三态，再按当前 cfg 推导实际生效值。若此时
+                 * 直接固化成 ON/OFF，后续再传 "auto" 就回不到自动推导了。 */
+                auto_mode = true;
+                changed = true;
+            } else if (v != NULL
+                       && (strcmp(v, "true") == 0 || strcmp(v, "on") == 0)) {
+                enabled = true;
+                changed = true;
+            } else if (v != NULL
+                       && (strcmp(v, "false") == 0 || strcmp(v, "off") == 0)) {
+                enabled = false;
+                changed = true;
+            }
+        }
+
+        if (changed) {
+            s->cfg.farfield_agc = auto_mode
+                                      ? WHISPR_FARFIELD_AUTO
+                                      : (enabled ? WHISPR_FARFIELD_ON
+                                                 : WHISPR_FARFIELD_OFF);
+            enabled = session_effective_farfield(&s->cfg);
+            s->farfield_active = enabled;
+            if (s->mic != NULL) {
+                whispr_mic_set_farfield(s->mic, enabled);
+            }
+            if (s->stream != NULL) {
+                whispr_stream_set_farfield_agc(s->stream, enabled);
+            }
+        }
+
+        yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+        if (doc != NULL) {
+            yyjson_mut_val *root = yyjson_mut_obj(doc);
+            yyjson_mut_doc_set_root(doc, root);
+            yyjson_mut_obj_add_str(doc, root, "ev", "status");
+            yyjson_mut_obj_add_str(doc, root, "state", "options_updated");
+            yyjson_mut_obj_add_bool(doc, root, "farfield_agc", s->farfield_active);
+            (void)whispr_ipc_send_doc(client, doc);
+            yyjson_mut_doc_free(doc);
+        }
         return WHISPR_IPC_REPLY_OK;
     }
 
@@ -2020,7 +2358,7 @@ static whispr_ipc_reply_t dispatch_request(whispr_ipc_server_t *srv,
     whispr_ipc_send_error(client, "unknown_command",
                           "未知命令；支持 hello / list_devices / list_audio_processes / ping / "
                           "shutdown / start / pause / resume / mute / stop / toggle / "
-                          "transcribe_file / unload_models / rename_speaker / "
+                          "set_options / transcribe_file / unload_models / rename_speaker / "
                           "enroll_speaker / list_speakers");
     return WHISPR_IPC_REPLY_OK;
 }

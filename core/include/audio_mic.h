@@ -62,6 +62,10 @@ void whispr_mic_destroy(whispr_mic_t *mic);
  *   NOT_DETERMINED      -> 继续（由 TCC 在真正取流时弹框），并返回 OK
  * 设备打不开返回 WHISPR_ERR_AUDIO_OPEN / WHISPR_ERR_AUDIO_DEVICE
  * （uid 不存在 -> DEVICE，便于客户端提示"设备已拔出"）。
+ *
+ * cfg->voice_processing == true 时优先走 V4 的 AVAudioEngine +
+ * VoiceProcessingIO 后端（whispr_vp_mic_*，外放免提回声消除），启动失败会自动
+ * 安全回退到 miniaudio AUHAL 并打印一次原因（录音绝不因可选后端失败而中断）。
  */
 whispr_error_t whispr_mic_start(whispr_mic_t *mic,
                                 whispr_mic_block_fn on_block,
@@ -95,6 +99,49 @@ const char *whispr_mic_device_name(const whispr_mic_t *mic);
 
 /* 硬件原生采样率（未打开时 0）。用于排障：16000 表示没有发生重采样。 */
 uint32_t whispr_mic_native_sample_rate(const whispr_mic_t *mic);
+
+/* ================== V4：远场增强 / 静音 / 物理流健康 ================== */
+
+/*
+ * 远场增强热开关（默认 false）。0 ms 原子生效，只影响下游 streaming 的
+ * Stage-A VAD 预增益与 Stage-B 句末均衡；100 Hz 高通由 hpf_enabled 独立控制
+ * （听写模式也要开，防喷麦与空调低频）。不重启设备、不断 WAV、不重置时间轴。
+ *
+ * 可安全地从 IPC 线程调用：它只做一次原子存储，不触碰任何属于消费线程的
+ * DSP 状态（高通状态跨模式连续，重置只会制造瞬态爆音）。
+ */
+void whispr_mic_set_farfield(whispr_mic_t *mic, bool enabled);
+
+/*
+ * 热静音标记（默认 false）。它只用于**抑制全零看门狗的误报**：用户主动
+ * 静音期间上游会喂零样本，若继续计时就会被误判成硬件断流。音频交付与
+ * 时间轴推进仍由调用方的 on_block 决定（main.c 负责喂等长零样本）。
+ */
+void whispr_mic_set_muted(whispr_mic_t *mic, bool muted);
+
+/* Stage-A 100 Hz 二阶 Butterworth 高通开关（默认 true，听写/会议都开）。 */
+void whispr_mic_set_hpf(whispr_mic_t *mic, bool enabled);
+
+/*
+ * 物理流健康读数（原子快照，供 hw_monitor 的 500 ms 定时器读取）：
+ *
+ *   zero_run_ms   连续「原始 PCM 全零」（|x| <= 1e-7f，高通**之前**统计）的
+ *                 毫秒数。遇到任何真实非零信号就停止累加。
+ *   valid_run_ms  连续「真实非零信号」的毫秒数。只有累计 >= 200 ms 才会把
+ *                 zero_run_ms 清零（200 ms 迟滞），防止单个毛刺把断流告警
+ *                 反复闪烁清掉。
+ *
+ * pause / mute 期间两个计数器都清零（用户主动静音绝不报硬件故障）。
+ */
+uint64_t whispr_mic_zero_run_ms(const whispr_mic_t *mic);
+uint64_t whispr_mic_valid_run_ms(const whispr_mic_t *mic);
+
+/*
+ * 当前采集设备的物理传输类型。只有 WHISPR_TRANSPORT_BUILT_IN 的内置麦在
+ * 合盖时会被 Apple Silicon 的霍尔传感器硬件切断；外接 USB / 蓝牙 / 显示器麦
+ * 合盖照常工作，hw_monitor 据此实现 0 误报。
+ */
+whispr_transport_t whispr_mic_transport(const whispr_mic_t *mic);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -19,9 +19,12 @@
 #include "streaming.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "farfield_dsp.h"
 
 /* 排障日志：只有 WHISPR_DEBUG=1 时输出。绝不放在音频回调线程上。 */
 #define STREAM_DEBUG(...)                                                       \
@@ -39,6 +42,18 @@ struct whispr_stream {
     bool                 owns_denoiser; /* true = enable_denoiser 创建，由 stream 销毁 */
     float               *vad_denoise_buf; /* 预分配复用的整批降噪输出 */
     size_t               vad_denoise_cap;
+
+    /* ---- V4：两级远场 DSP（默认关闭，保证既有行为零偏移） ---- */
+    _Atomic bool          farfield_agc;
+    /* 打开远场时的一次性重置请求：由 IPC 线程置位，消费线程在
+     * stream_feed_locked() 内执行真正的 whispr_farfield_dsp_reset()。
+     * farfield_dsp 的状态只由消费线程独占读写，避免跨线程数据竞争。 */
+    _Atomic bool          farfield_reset_pending;
+    whispr_farfield_dsp_t farfield_dsp;   /* Stage-A VAD 预增益状态（跨句连续） */
+    float                *vad_pregain_buf;/* 预分配复用的预增益侧链副本 */
+    size_t               vad_pregain_cap;
+    float                *asr_norm_buf;   /* Stage-B 句末均衡输出（按需复用） */
+    size_t               asr_norm_cap;
 
     /* 可选真流式预览器（借用，不拥有）。非空时语音中的 partial 直接由它
      * 增量产出，离线 s->asr 只在句末 final 跑一次完整原始句。 */
@@ -121,6 +136,9 @@ whispr_stream_t *whispr_stream_create(whispr_asr_engine_t *asr,
     s->asr         = asr;
     s->vad         = *vad;
     s->sample_rate = WHISPR_SAMPLE_RATE;
+    atomic_init(&s->farfield_agc, false);
+    atomic_init(&s->farfield_reset_pending, false);
+    whispr_farfield_dsp_init(&s->farfield_dsp, s->sample_rate);
 
     /* 引擎自己声明流式策略：whisper = 滑窗 + Local Agreement，sensevoice = VAD 切句 */
     s->sliding_window     = (asr->sliding_window);
@@ -216,6 +234,12 @@ void whispr_stream_destroy(whispr_stream_t *s)
     free(s->vad_denoise_buf);
     s->vad_denoise_buf = NULL;
     s->vad_denoise_cap = 0;
+    free(s->vad_pregain_buf);
+    s->vad_pregain_buf = NULL;
+    s->vad_pregain_cap = 0;
+    free(s->asr_norm_buf);
+    s->asr_norm_buf = NULL;
+    s->asr_norm_cap = 0;
     free(s->utt);
     if (s->lock_inited) {
         pthread_mutex_destroy(&s->lock);
@@ -321,6 +345,34 @@ void whispr_stream_set_denoiser(whispr_stream_t *s, whispr_denoiser_t *denoiser)
 bool whispr_stream_has_denoiser(const whispr_stream_t *s)
 {
     return s != NULL && s->denoiser != NULL;
+}
+
+void whispr_stream_set_farfield_agc(whispr_stream_t *s, bool enabled)
+{
+    if (s == NULL) {
+        return;
+    }
+    /* 先置重置标记，再原子发布开关：消费线程只要看到 farfield_agc == true，
+     * 就必然也能看到该标记（recovery 语义），从而在 feed 内先 reset 再用。 */
+    bool prev = atomic_load_explicit(&s->farfield_agc, memory_order_acquire);
+    if (enabled && !prev) {
+        /* 刚打开时从干净的底噪跟踪 / 增益开始，不让上一段的增益余量
+         * 淋到新打开的第一句上。reset 本体放到消费线程做（见
+         * stream_feed_locked），因为 farfield_dsp 的状态由它独占。 */
+        atomic_store_explicit(&s->farfield_reset_pending, true,
+                              memory_order_release);
+        atomic_store_explicit(&s->farfield_agc, true, memory_order_release);
+        return;
+    }
+    atomic_store_explicit(&s->farfield_agc, enabled, memory_order_release);
+}
+
+bool whispr_stream_farfield_agc(const whispr_stream_t *s)
+{
+    if (s == NULL) {
+        return false;
+    }
+    return atomic_load_explicit(&s->farfield_agc, memory_order_acquire);
 }
 
 size_t whispr_stream_pending_samples(const whispr_stream_t *s)
@@ -438,6 +490,9 @@ static void stream_emit(whispr_stream_t *s, whispr_stream_kind_t kind,
     }
 }
 
+/* 定义在文件下方（缓冲管理段）；提前声明因为 stream_run_asr 要用 */
+static bool stream_reserve_norm(whispr_stream_t *s, size_t need);
+
 /*
  * 跑一次 ASR。
  *   voiced_samples 真正属于这句话的样点数（决定 end_ms）
@@ -454,7 +509,32 @@ static whispr_error_t stream_run_asr(whispr_stream_t *s,
     whispr_asr_result_t res;
     whispr_asr_result_init(&res);
 
-    whispr_error_t rc = s->asr->transcribe(s->asr, s->utt, audio_samples,
+    /*
+     * Stage-B（仅句末定稿且远场开关打开）：对整句跑 150 ms × 11 抽头对称
+     * 高斯窗动态音量均衡。
+     *
+     * 关键不变量：s->utt 永远保持原始洁净内容（已录 WAV / 声纹回放 / 离线
+     * 重转写都靠它），均衡结果写进独立的 s->asr_norm_buf；句首 ASR 静音垫
+     * 区域保持 0.0f，只均衡真实语音段。均衡后的缓冲同时作为 FINAL 事件的
+     * audio_samples，让 CAM++ 拿到与 ASR 完全一致的清晰远场人声。
+     */
+    const float *asr_audio = s->utt;
+    if (kind == WHISPR_STREAM_FINAL
+        && atomic_load_explicit(&s->farfield_agc, memory_order_acquire)
+        && audio_samples > s->head_pad_samples) {
+        if (stream_reserve_norm(s, audio_samples)) {
+            float *dst = s->asr_norm_buf;
+            if (s->head_pad_samples > 0) {
+                memset(dst, 0, s->head_pad_samples * sizeof(float));
+            }
+            whispr_farfield_normalize_utterance(
+                s->utt + s->head_pad_samples, dst + s->head_pad_samples,
+                audio_samples - s->head_pad_samples, s->sample_rate);
+            asr_audio = dst;
+        }
+    }
+
+    whispr_error_t rc = s->asr->transcribe(s->asr, asr_audio, audio_samples,
                                            s->sample_rate, &res);
 
     STREAM_DEBUG("%s start=%llu voiced=%zu audio=%zu rc=%d raw=%s",
@@ -467,10 +547,10 @@ static whispr_error_t stream_run_asr(whispr_stream_t *s,
         char clean[WHISPR_ASR_TEXT_MAX];
         size_t cl = whispr_suppress_hallucinations(res.text, clean, sizeof(clean));
         if (cl > 0) {
-            /* FINAL 借用原始 s->utt（未降噪、未改动）；partial 恒 NULL/0。
-             * 指针仅在回调期间有效，回调返回后句缓冲会被 reset/复用。 */
+            /* FINAL 借用原始 s->utt（未降噪、未改动；开启远场时则是均衡后的
+             * asr_norm_buf）；partial 恒 NULL/0。指针仅在回调期间有效。 */
             const float *ev_audio =
-                (kind == WHISPR_STREAM_FINAL) ? s->utt : NULL;
+                (kind == WHISPR_STREAM_FINAL) ? asr_audio : NULL;
             size_t ev_audio_len =
                 (kind == WHISPR_STREAM_FINAL) ? audio_samples : 0;
             stream_emit(s, kind, clean, cl, start_abs,
@@ -681,6 +761,45 @@ static bool stream_reserve_denoise(whispr_stream_t *s, size_t need)
     return true;
 }
 
+/* VAD 侧链预增益副本缓冲：一次 feed 一次扩容，之后零分配 */
+static bool stream_reserve_pregain(whispr_stream_t *s, size_t need)
+{
+    if (need <= s->vad_pregain_cap) {
+        return true;
+    }
+    size_t cap = s->vad_pregain_cap != 0 ? s->vad_pregain_cap
+                                         : 4 * WHISPR_VAD_WINDOW_SAMPLES;
+    while (cap < need) {
+        cap *= 2;
+    }
+    float *grown = (float *)realloc(s->vad_pregain_buf, cap * sizeof(float));
+    if (grown == NULL) {
+        return false;
+    }
+    s->vad_pregain_buf = grown;
+    s->vad_pregain_cap = cap;
+    return true;
+}
+
+/* Stage-B 句末均衡输出缓冲。只在句末使用一次，最大句长有界，扩容后复用。 */
+static bool stream_reserve_norm(whispr_stream_t *s, size_t need)
+{
+    if (need <= s->asr_norm_cap) {
+        return true;
+    }
+    size_t cap = s->asr_norm_cap != 0 ? s->asr_norm_cap : 4096;
+    while (cap < need) {
+        cap *= 2;
+    }
+    float *grown = (float *)realloc(s->asr_norm_buf, cap * sizeof(float));
+    if (grown == NULL) {
+        return false;
+    }
+    s->asr_norm_buf = grown;
+    s->asr_norm_cap = cap;
+    return true;
+}
+
 static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *samples,
                                          size_t n, bool defer_partial)
 {
@@ -688,16 +807,39 @@ static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *sample
         return WHISPR_OK;
     }
 
+    /*
+     * Stage-A 远场唤醒预增益（远场开关关闭时完全跳过，零行为偏移）。
+     *
+     * 顺序严格按 blueprint：“在喂给 GTCRN / Silero VAD 之前”先放大侧链副本，
+     * 于是无论有没有挂降噪器，Silero 拿到的都是被唤醒后的远场弱语音。
+     * in 只读：s->utt 永远拿到原始 samples，送入 ASR 的句缓冲绝不叠加快速
+     * 因果增益（防音节抽吸）。
+     */
+    const float *pregain_base = NULL;
+    if (atomic_load_explicit(&s->farfield_agc, memory_order_acquire)) {
+        /* 重置在本线程执行：farfield_dsp 只由消费线程（持有 s->lock）访问。 */
+        if (atomic_exchange_explicit(&s->farfield_reset_pending, false,
+                                     memory_order_acq_rel)) {
+            whispr_farfield_dsp_reset(&s->farfield_dsp);
+        }
+        if (stream_reserve_pregain(s, n)) {
+            whispr_farfield_vad_pregain(&s->farfield_dsp, samples,
+                                        s->vad_pregain_buf, n);
+            pregain_base = s->vad_pregain_buf;
+        }
+    }
+
     /* 降噪侧链：整批输入一次送进 GTCRN（内部有 256 样点左上下文），
      * 输出写入预分配复用缓冲，再按 VAD 窗口切片喂给 Silero。 */
-    const float *denoised_base = NULL;
+    const float *side_base = pregain_base;
     if (s->denoiser != NULL) {
         if (!stream_reserve_denoise(s, n)) {
             return WHISPR_ERR_OOM;
         }
-        if (whispr_denoiser_process(s->denoiser, samples, n,
+        const float *denoise_in = pregain_base != NULL ? pregain_base : samples;
+        if (whispr_denoiser_process(s->denoiser, denoise_in, n,
                                     s->vad_denoise_buf, n) == WHISPR_OK) {
-            denoised_base = s->vad_denoise_buf;
+            side_base = s->vad_denoise_buf;
         }
     }
 
@@ -708,10 +850,10 @@ static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *sample
     while (n > 0) {
         size_t take = n < window ? n : window;
 
-        /* VAD 侧链：只把降噪后的块送给 VAD；原始 samples 保持不动，
-         * 随后原样追加到 s->utt 交给 ASR / 未来声纹（绝不破坏音色）。 */
-        const float *vad_samples = denoised_base != NULL
-                                       ? denoised_base + offset
+        /* VAD 侧链：只把降噪/预增益后的块送给 VAD；原始 samples 保持不动，
+         * 随后原样追加到 s->utt 交给 ASR / 声纹（绝不破坏音色）。 */
+        const float *vad_samples = side_base != NULL
+                                       ? side_base + offset
                                        : samples;
         s->vad.accept(s->vad.ctx, vad_samples, take);
         if (!stream_append(s, samples, take)) {

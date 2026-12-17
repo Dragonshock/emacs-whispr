@@ -62,10 +62,13 @@ typedef struct {
     const char *text;           /* UTF-8，仅供回调期间使用 */
     size_t      text_len;
     /*
-     * 定稿句的原始未降噪 PCM（16 kHz mono float32）。
-     * 仅 WHISPR_STREAM_FINAL 回调期间非 NULL，指向 streaming 内部 s->utt
-     * （含 ASR 句首静音垫与句尾余量，长度 = audio_len 样点）；回调返回后
-     * 下一次 feed / flush 可能改写或 realloc，调用方不得保存该指针。
+     * 定稿句的 16 kHz mono float32 PCM。
+     * 仅 WHISPR_STREAM_FINAL 回调期间非 NULL，长度 = audio_len 样点：
+     *   - 远场增强关闭（默认）：指向 streaming 内部 s->utt（含 ASR 句首静音垫
+     *     与句尾余量，原始未降噪、未均衡）；
+     *   - 远场增强打开：指向内部 Stage-B 句末均衡缓冲（与送给 ASR 的是同一
+     *     份音频，声纹能拿到同样清晰均衡的远场人声），句首静音垫仍为 0.0f。
+     * 回调返回后下一次 feed / flush 可能改写或 realloc，调用方不得保存该指针。
      * WHISPR_STREAM_PARTIAL 恒为 NULL / 0。
      */
     const float *audio_samples;
@@ -202,6 +205,27 @@ whispr_error_t whispr_stream_enable_denoiser(whispr_stream_t *s, const char *mod
 void whispr_stream_set_denoiser(whispr_stream_t *s, whispr_denoiser_t *denoiser);
 
 bool whispr_stream_has_denoiser(const whispr_stream_t *s);
+
+/*
+ * 两级远场增强开关（默认 false，保证既有单测的样点偏移 0 变化）。
+ *
+ *   true 时：
+ *   - VAD 侧链（喂给 GTCRN / Silero 的副本）先过 Stage-A 慢速唤醒预增益，
+ *     把 3~4 米外的微弱人声平滑抬到 VAD 门限之上；s->utt 仍保存干净未抽吸的
+ *     原始输入 PCM（ASR / 声纹拿到的不被快速 AGC 破坏）；
+ *   - 句末定稿（WHISPR_STREAM_FINAL）在送 s->asr->transcribe 之前，对
+ *     s->utt[head_pad..] 跑 Stage-B 对称高斯窗动态音量均衡，并把均衡后的
+ *     缓冲同时交给 FINAL 回调（CAM++ 声纹也能拿到清晰均衡的远场人声）。
+ *
+ * 线程安全：内部是 _Atomic bool，0 ms 热切换；可在采集过程中随时开关，
+ * 不重启设备、不重置时间轴、不影响正在录制的 WAV。
+ *
+ * 实现细节：刚打开时的 DSP 状态清零不在调用线程里做，而是置一个
+ * _Atomic 重置标记，由消费线程在下一次 feed（持有 stream 锁）内执行，
+ * 因为 farfield_dsp 的内部状态只由消费线程独占读写。
+ */
+void whispr_stream_set_farfield_agc(whispr_stream_t *s, bool enabled);
+bool whispr_stream_farfield_agc(const whispr_stream_t *s);
 
 /*
  * 排空当前句：把已有语音作为 final 推出去（pause / stop / EOF 用）。
