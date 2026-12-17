@@ -359,6 +359,7 @@ static const char *resolve_speaker(whispr_session_t *s, bool is_final,
 typedef struct tf_diar_job {
     float    *audio;
     size_t    audio_len;
+    size_t    audio_cap;   /* 槽位音频缓冲容量（跨批复用，避免反复 realloc） */
     char      text[WHISPR_ASR_TEXT_MAX];
     uint64_t  seq;
     uint64_t  id;
@@ -366,7 +367,10 @@ typedef struct tf_diar_job {
     int64_t   end_ms;
 } tf_diar_job_t;
 
-#define TF_DIAR_QUEUE 8
+/* 队列容量。R2 时取 8，正好等于 60 s 门禁样本的定稿条数，没有任何余量：
+ * 长会议里连续短句（"嗯""对""好"）很容易一次涌进来十几条，一旦满就会触发
+ * 回退/背压。32 条给足余量（32 × ~4.2 KB 文本 + 按需分配的音频 = ~130 KB）。*/
+#define TF_DIAR_QUEUE 32
 
 struct tf_diar_worker {
     whispr_session_t *s;
@@ -437,24 +441,59 @@ static void *tf_diar_main(void *arg)
     return NULL;
 }
 
-/* 入队；返回 false 表示未入队（队列满 / OOM / 没启动），调用方走直通路径。 */
-static bool tf_diar_enqueue(tf_diar_worker_t *w, const whispr_stream_event_t *ev)
+/*
+ * 入队（**阻塞背压，没有直通回退**）。
+ *
+ * R2 版本在队列满时 return false，让消费线程内联算声纹 —— 那会带来三个真
+ * bug：与 worker 并发写 s->prev_speaker、并发使用非线程安全的 CAM++ 实例、
+ * 并且破坏 final 事件的 FIFO 顺序。离线路径没有任何实时约束，正确做法就是
+ * 阻塞等一个空槽：worker 只会出队不会入队，所以不会死锁，只是让消费线程
+ * （VAD + ANE）稍等 CAM++。
+ *
+ * 内存紧张时（realloc 失败）先等队列排空再重试，最后才退化为“无音频的 final”
+ * ——那种情况下队列必然是空的，worker 一定处于等待状态，因此这次内联调用
+ * resolve_speaker 不会与 worker 并发（顺序也不会乱）。
+ */
+static void tf_diar_enqueue(tf_diar_worker_t *w, const whispr_stream_event_t *ev)
 {
     if (w == NULL || ev == NULL || ev->audio_samples == NULL || ev->audio_len == 0) {
-        return false;
+        return;
     }
     pthread_mutex_lock(&w->mu);
-    if (w->count >= TF_DIAR_QUEUE) {
-        pthread_mutex_unlock(&w->mu);
-        return false;
+
+    /* 队列满 → 阻塞背压 */
+    while (w->count >= TF_DIAR_QUEUE) {
+        pthread_cond_wait(&w->not_full, &w->mu);
     }
+
     tf_diar_job_t *job = &w->jobs[w->tail];
-    float *grown = (float *)realloc(job->audio, ev->audio_len * sizeof(float));
-    if (grown == NULL) {
-        pthread_mutex_unlock(&w->mu);
-        return false;
+    if (job->audio_cap < ev->audio_len) {
+        float *grown = (float *)realloc(job->audio, ev->audio_len * sizeof(float));
+        /* 分配失败：等整个队列排空后再试（内存紧张时不再叠加新的音频副本） */
+        while (grown == NULL && w->count > 0) {
+            pthread_cond_wait(&w->not_full, &w->mu);
+            if (job->audio_cap >= ev->audio_len) {
+                grown = job->audio;
+            } else {
+                grown = (float *)realloc(job->audio, ev->audio_len * sizeof(float));
+            }
+        }
+        if (grown == NULL) {
+            /* 队列已空仍然拿不到内存：退化为“无音频的 final”，保住事件与顺序，
+             * 说话人走 mixer 推断（离线路径 s->mixer 为 NULL → "me"）。 */
+            pthread_mutex_unlock(&w->mu);
+            fprintf(stderr, "whisper-core: 声纹排队内存不足，本条打分为 me\n");
+            char speaker_buf[WHISPR_DIARIZER_LABEL_MAX];
+            const char *speaker = resolve_speaker(w->s, true, NULL, 0,
+                                                  ev->start_ms, ev->end_ms,
+                                                  speaker_buf, sizeof(speaker_buf));
+            post_stream_event(w->s, ev->seq, ev->id, ev->start_ms, ev->end_ms,
+                              ev->text, speaker, true);
+            return;
+        }
+        job->audio     = grown;
+        job->audio_cap = ev->audio_len;
     }
-    job->audio = grown;
     job->audio_len = ev->audio_len;
     memcpy(job->audio, ev->audio_samples, ev->audio_len * sizeof(float));
     snprintf(job->text, sizeof(job->text), "%s", ev->text);
@@ -466,13 +505,19 @@ static bool tf_diar_enqueue(tf_diar_worker_t *w, const whispr_stream_event_t *ev
     w->count++;
     pthread_cond_signal(&w->not_empty);
     pthread_mutex_unlock(&w->mu);
-    return true;
 }
+
+static void tf_diar_stop(whispr_session_t *s);
 
 static tf_diar_worker_t *tf_diar_start(whispr_session_t *s)
 {
     if (s == NULL) {
         return NULL;
+    }
+    /* 上一次 transcribe_file 若没走到 stop（异常路径 / 旧版本遗留），这里必须
+     * 先把旧 worker 收干净：否则它会永久滞留，还会继续往客户端投递事件。 */
+    if (s->tf_diar != NULL) {
+        tf_diar_stop(s);
     }
     tf_diar_worker_t *w = (tf_diar_worker_t *)calloc(1, sizeof(*w));
     if (w == NULL) {
@@ -526,12 +571,13 @@ static void on_stream_event(void *ctx, const whispr_stream_event_t *ev)
     bool is_final = (ev->kind == WHISPR_STREAM_FINAL);
 
     /* 离线转写：把「CAM++ 声纹 + final JSON」整体交给延迟声纹线程，
-     * 消费线程的 ANE 转写不必再等 CAM++（60 s 文件累计 ~0.43 s）。 */
+     * 消费线程的 ANE 转写不必再等 CAM++（60 s 文件累计 ~0.43 s）。
+     * 入队是阻塞背压，没有内联回退：声纹状态（s->prev_speaker / CAM++）只能
+     * 由 worker 单线程访问，否则会与消费线程并发写。 */
     if (is_final && s->tf_diar != NULL && ev->audio_samples != NULL
         && ev->audio_len > 0) {
-        if (tf_diar_enqueue(s->tf_diar, ev)) {
-            return;
-        }
+        tf_diar_enqueue(s->tf_diar, ev);
+        return;
     }
 
     char speaker_buf[WHISPR_DIARIZER_LABEL_MAX];
@@ -2093,6 +2139,7 @@ typedef struct {
     size_t             tail;             /* 生产者放 */
     size_t             count;
     bool               producer_done;
+    bool               abort;            /* 调用方放弃本次转写：生产者尽快退出 */
     whispr_error_t     producer_rc;
 
     pthread_mutex_t    mu;
@@ -2139,18 +2186,23 @@ static void *tf_producer_main(void *arg)
         /* 先等一个空槽（只在锁内读写 count），再在锁外写入自己的槽位：
          * 槽位 tail 此时既不属于消费者也不属于填充区，独占安全。 */
         pthread_mutex_lock(&p->mu);
-        while (p->count >= TF_QUEUE_SLOTS) {
+        while (p->count >= TF_QUEUE_SLOTS && !p->abort) {
             pthread_cond_wait(&p->not_full, &p->mu);
         }
         size_t slot = p->tail;
+        bool aborted = p->abort;
         pthread_mutex_unlock(&p->mu);
+        if (aborted) {
+            rc = WHISPR_OK;          /* 调用方主动取消：不是错误 */
+            goto done;
+        }
 
         tf_slot_t *sl = &p->slots[slot];
         memcpy(sl->raw, chunk, (size_t)got * sizeof(float));
-        if (whispr_stream_compute_side(p->stream, sl->raw, (size_t)got,
-                                       sl->side, TF_CHUNK_FRAMES) != WHISPR_OK) {
-            rc = WHISPR_ERR_ENGINE;
-            goto done;
+        rc = whispr_stream_compute_side(p->stream, sl->raw, (size_t)got,
+                                       sl->side, TF_CHUNK_FRAMES);
+        if (rc != WHISPR_OK) {
+            goto done;               /* 侧链 OOM / 降噪失败：如实上报，不冒充 EOF */
         }
         sl->len = (size_t)got;
 
@@ -2161,7 +2213,12 @@ static void *tf_producer_main(void *arg)
         pthread_mutex_unlock(&p->mu);
 
         if (mr != MA_SUCCESS && mr != MA_AT_END) {
-            break;
+            /* 中段硬读错误：绝不能当 EOF 处理 —— 那会把截断的文件伪装成
+             * “正常转写完成”，客户端拿到的定稿数无声变少。 */
+            rc = WHISPR_ERR_NOT_FOUND;
+            fprintf(stderr, "whisper-core: 音频解码中断（%d），已转写部分保留\n",
+                    (int)mr);
+            goto done;
         }
     }
 
@@ -2188,16 +2245,26 @@ done:
 static bool tf_pipe_pop(tf_pipe_t *p, const tf_slot_t **out)
 {
     pthread_mutex_lock(&p->mu);
-    while (p->count == 0 && !p->producer_done) {
+    while (p->count == 0 && !p->producer_done && !p->abort) {
         pthread_cond_wait(&p->not_empty, &p->mu);
     }
-    if (p->count == 0) {          /* 生产者已收尾且队列排空 */
+    if (p->count == 0) {          /* 生产者已收尾 / 被取消且队列排空 */
         pthread_mutex_unlock(&p->mu);
         return false;
     }
     *out = &p->slots[p->head];
     pthread_mutex_unlock(&p->mu);
     return true;
+}
+
+/* 调用方放弃本次转写：通知生产者尽快退出（它在等空槽时必须能醒过来） */
+static void tf_pipe_abort(tf_pipe_t *p)
+{
+    pthread_mutex_lock(&p->mu);
+    p->abort = true;
+    pthread_cond_broadcast(&p->not_full);
+    pthread_cond_broadcast(&p->not_empty);
+    pthread_mutex_unlock(&p->mu);
 }
 
 static void tf_pipe_release(tf_pipe_t *p)
@@ -2255,19 +2322,39 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
 
     apply_start_options(s, req);
 
+    /* ==================================================================
+     * 从这一行起，**任何失败都必须走 fail_tf 统一出口**。
+     *
+     * 只有在 tf_diar_start() 之后才会创建 worker 线程（CAM++ 非线程安全、
+     * 还持有 s->prev_speaker）；漏掉一次 tf_diar_stop 就会留下一个永久滞留在
+     * cond_wait 的线程，而下次 transcribe_file 覆盖 s->tf_diar 后，旧 worker
+     * 还会继续往客户端投递事件。统一出口保证：先 tf_diar_stop、再拆 stream、
+     * 最后释放队列与槽位。
+     * ================================================================== */
+    whispr_stream_t *stream = NULL;
+    tf_pipe_t pipe;                     /* 1.7 KB 栈上分配 */
+    memset(&pipe, 0, sizeof(pipe));
+    bool pipe_inited     = false;
+    bool producer_started = false;
+    bool producer_joined  = false;
+    pthread_t producer;
+    uint64_t total_frames = 0;
+    whispr_error_t fail_rc = WHISPR_OK;
+    const char *fail_hint = "内存不足";
+
     /* 离线转写也开启独立声纹会话（静音/纯单麦音频同样输出 spk1/spk2） */
     if (session_ensure_diarizer(s) != NULL) {
         (void)whispr_diarizer_reset_session(s->diarizer);
-        /* 声纹 + final JSON 交给独立线程：消费线程只留 VAD + ANE */
+        /* 声纹 + final JSON 交给独立线程：消费线程只留 VAD + ANE。
+         * tf_diar_start 内部会先 stop 任何残留 worker。 */
         (void)tf_diar_start(s);
     }
     TF_MARK("diarizer_init");
 
-    whispr_error_t rc = session_ensure_asr(s);
-    if (rc != WHISPR_OK) {
-        whispr_ipc_send_error(client, whispr_error_str(rc),
-                              engine_load_hint(s->cfg.engine));
-        return WHISPR_IPC_REPLY_OK;
+    fail_rc = session_ensure_asr(s);
+    if (fail_rc != WHISPR_OK) {
+        fail_hint = engine_load_hint(s->cfg.engine);
+        goto fail_tf;
     }
     TF_MARK("asr_init");
 
@@ -2275,19 +2362,19 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
         s->vad_cache = whispr_vad_create(&s->cfg.vad, s->cfg.vad_model_path,
                                          WHISPR_SAMPLE_RATE);
         if (s->vad_cache == NULL) {
-            whispr_ipc_send_error(client, whispr_error_str(WHISPR_ERR_MODEL_LOAD),
-                                  "Silero VAD 加载失败（~/.whispr/models/silero_vad.onnx）");
-            return WHISPR_IPC_REPLY_OK;
+            fail_rc   = WHISPR_ERR_MODEL_LOAD;
+            fail_hint = "Silero VAD 加载失败（~/.whispr/models/silero_vad.onnx）";
+            goto fail_tf;
         }
     }
     whispr_vad_clear(s->vad_cache);
     whispr_vad_iface_t iface = whispr_vad_iface(s->vad_cache);
     TF_MARK("vad_init");
 
-    whispr_stream_t *stream = whispr_stream_create(s->asr, &iface, &s->cfg.vad);
+    stream = whispr_stream_create(s->asr, &iface, &s->cfg.vad);
     if (stream == NULL) {
-        whispr_ipc_send_error(client, whispr_error_str(WHISPR_ERR_OOM), "内存不足");
-        return WHISPR_IPC_REPLY_OK;
+        fail_rc = WHISPR_ERR_OOM;
+        goto fail_tf;
     }
     whispr_stream_set_event_fn(stream, on_stream_event, s);
     /* transcribe_file 明确 defer_partial=true，只需要高精度句末定稿；
@@ -2323,40 +2410,28 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
     TF_MARK("decode_open");
 
     /* ---- 生产者/消费者流水线：解码+GTCRN 侧链 与 ANE 转写并行 ---- */
-    tf_pipe_t pipe;      /* 1.7 KB 栈上分配：调用方 join 生产者后才返回 */
-    memset(&pipe, 0, sizeof(pipe));
     pipe.stream   = stream;
     pipe.path     = path;
     pipe.farfield = tf_farfield;
     pipe.dcfg     = dcfg;
 
-    bool pipe_ok = true;
-    for (size_t i = 0; i < TF_QUEUE_SLOTS && pipe_ok; i++) {
+    for (size_t i = 0; i < TF_QUEUE_SLOTS; i++) {
         pipe.slots[i].raw  = (float *)malloc(TF_CHUNK_FRAMES * sizeof(float));
         pipe.slots[i].side = (float *)malloc(TF_CHUNK_FRAMES * sizeof(float));
         if (pipe.slots[i].raw == NULL || pipe.slots[i].side == NULL) {
-            pipe_ok = false;
+            fail_rc = WHISPR_ERR_OOM;
+            goto fail_tf;
         }
-    }
-    if (!pipe_ok) {
-        for (size_t i = 0; i < TF_QUEUE_SLOTS; i++) {
-            free(pipe.slots[i].raw);
-            free(pipe.slots[i].side);
-        }
-        whispr_stream_destroy(stream);
-        whispr_ipc_send_error(client, whispr_error_str(WHISPR_ERR_OOM), "内存不足");
-        return WHISPR_IPC_REPLY_OK;
     }
 
     pthread_mutex_init(&pipe.mu, NULL);
     pthread_cond_init(&pipe.not_empty, NULL);
     pthread_cond_init(&pipe.not_full, NULL);
+    pipe_inited = true;
 
-    pthread_t producer;
-    bool have_producer = (pthread_create(&producer, NULL, tf_producer_main, &pipe) == 0);
+    producer_started = (pthread_create(&producer, NULL, tf_producer_main, &pipe) == 0);
 
-    uint64_t total_frames = 0;
-    if (have_producer) {
+    if (producer_started) {
         const tf_slot_t *sl = NULL;
         /* 离线文件转写不需要中间 partial 预览：全部 defer，只保留句末 final，
          * 消除离线转写时多余的 6-7 次重复 partial 编码。 */
@@ -2385,6 +2460,7 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
                     t_wait * 1000.0, t_consume * 1000.0);
         }
         pthread_join(producer, NULL);
+        producer_joined = true;
         if (pipe.producer_rc != WHISPR_OK) {
             fprintf(stderr, "whisper-core: 离线转写读取失败（%s）\n",
                     whispr_error_str(pipe.producer_rc));
@@ -2412,6 +2488,7 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
                     (void)whispr_stream_feed_ex(stream, chunk, (size_t)got, true);
                     total_frames += got;
                     if (mr != MA_SUCCESS && mr != MA_AT_END) {
+                        pipe.producer_rc = WHISPR_ERR_NOT_FOUND;
                         break;
                     }
                 }
@@ -2429,31 +2506,26 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
     tf_diar_stop(s);
 
     if (pipe.producer_rc != WHISPR_OK) {
-        tf_diar_stop(s);      /* 先排空声纹线程，再拆 stream */
-        whispr_stream_destroy(stream);
-        whispr_ipc_send_error(client, whispr_error_str(pipe.producer_rc),
-                              pipe.producer_rc == WHISPR_ERR_NOT_FOUND
-                                  ? "无法解码该音频文件（支持 WAV / MP3 / FLAC）"
-                                  : "内存不足");
-        pthread_cond_destroy(&pipe.not_full);
-        pthread_cond_destroy(&pipe.not_empty);
-        pthread_mutex_destroy(&pipe.mu);
-        for (size_t i = 0; i < TF_QUEUE_SLOTS; i++) {
-            free(pipe.slots[i].raw);
-            free(pipe.slots[i].side);
-        }
-        return WHISPR_IPC_REPLY_OK;
+        fail_rc   = pipe.producer_rc;
+        fail_hint = (pipe.producer_rc == WHISPR_ERR_NOT_FOUND)
+                        ? "无法解码该音频文件（支持 WAV / MP3 / FLAC）"
+                        : "内存不足";
+        goto fail_tf;
     }
 
     int64_t last_end_ms = whispr_stream_last_end_ms(stream);
 
     whispr_stream_destroy(stream);
+    stream = NULL;
     pthread_cond_destroy(&pipe.not_full);
     pthread_cond_destroy(&pipe.not_empty);
     pthread_mutex_destroy(&pipe.mu);
+    pipe_inited = false;
     for (size_t i = 0; i < TF_QUEUE_SLOTS; i++) {
         free(pipe.slots[i].raw);
         free(pipe.slots[i].side);
+        pipe.slots[i].raw  = NULL;
+        pipe.slots[i].side = NULL;
     }
     TF_MARK("teardown");
 
@@ -2487,7 +2559,36 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
         yyjson_mut_doc_free(doc);
     }
     TF_MARK("json+flush");
+    goto done_tf;
 
+fail_tf:
+    /* 防御性收尾顺序：生产者 → 声纹 worker → stream → 队列/槽位 */
+    if (producer_started && !producer_joined) {
+        tf_pipe_abort(&pipe);
+        pthread_join(producer, NULL);
+        producer_joined = true;
+    }
+    tf_diar_stop(s);
+    if (stream != NULL) {
+        whispr_stream_destroy(stream);
+        stream = NULL;
+    }
+    if (pipe_inited) {
+        pthread_cond_destroy(&pipe.not_full);
+        pthread_cond_destroy(&pipe.not_empty);
+        pthread_mutex_destroy(&pipe.mu);
+        pipe_inited = false;
+    }
+    for (size_t i = 0; i < TF_QUEUE_SLOTS; i++) {
+        free(pipe.slots[i].raw);
+        free(pipe.slots[i].side);
+        pipe.slots[i].raw  = NULL;
+        pipe.slots[i].side = NULL;
+    }
+    TF_MARK("fail");
+    whispr_ipc_send_error(client, whispr_error_str(fail_rc), fail_hint);
+
+done_tf:
 #undef TF_MARK
     return WHISPR_IPC_REPLY_OK;
 }

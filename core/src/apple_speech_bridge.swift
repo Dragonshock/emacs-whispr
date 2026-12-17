@@ -179,7 +179,10 @@ private final class SwAssetCacheBox: @unchecked Sendable {
     private var json: String?
     private var stamp: Double = 0
     private var refreshing = false
-    private var semaphore: DispatchSemaphore?
+    /// 当前所有等待快照的调用方（通常 1 个，但 hello 可能被多个连接线程同时
+    /// 触发）。store/refreshFailed 时**广播**唤醒全部等待者，而不是只 signal
+    /// 最后一个注册的 —— 否则先到者会白等到超时。
+    private var waiters: [DispatchSemaphore] = []
 
     private static func now() -> Double {
         Double(DispatchTime.now().uptimeNanoseconds) / 1e9
@@ -195,29 +198,29 @@ private final class SwAssetCacheBox: @unchecked Sendable {
         return true
     }
 
-    /// 后台刷新完成后写入快照并唤醒最多 1 s 的等待者。
+    /// 后台刷新完成后写入快照并向**所有**等待者广播。
     func store(_ newJSON: String) {
         lock.lock()
         json = newJSON
         stamp = SwAssetCacheBox.now()
         refreshing = false
-        let sem = semaphore
-        semaphore = nil
+        let pending = waiters
+        waiters.removeAll()
         lock.unlock()
-        sem?.signal()
+        for sem in pending { sem.signal() }
     }
 
     /// 刷新任务异常收尾（查询超时/取消）：解除 in-flight 标记，旧快照继续可用。
     func refreshFailed() {
         lock.lock()
         refreshing = false
-        let sem = semaphore
-        semaphore = nil
+        let pending = waiters
+        waiters.removeAll()
         lock.unlock()
-        sem?.signal()
+        for sem in pending { sem.signal() }
     }
 
-    /// 有缓存就立刻返回；没有则最多等 timeoutSeconds 秒。
+    /// 有缓存就立刻返回；没有则最多等 timeoutSeconds 秒（无缓存时返回 nil）。
     func waitFor(timeoutSeconds: Double) -> String? {
         lock.lock()
         if let json = json {
@@ -225,12 +228,14 @@ private final class SwAssetCacheBox: @unchecked Sendable {
             return json
         }
         let sem = DispatchSemaphore(value: 0)
-        semaphore = sem
+        waiters.append(sem)
         lock.unlock()
         _ = sem.wait(timeout: .now() + timeoutSeconds)
         lock.lock()
+        if let idx = waiters.firstIndex(where: { $0 === sem }) {
+            waiters.remove(at: idx)
+        }
         let result = json
-        semaphore = nil
         lock.unlock()
         return result
     }
@@ -438,8 +443,12 @@ private func swHandle(_ raw: UnsafeMutableRawPointer?) -> SwAppleSpeechHandle? {
 /// 语种资产是否就绪（能拿到最佳音频格式即视为可以转写）。
 @available(macOS 26.0, *)
 private func swLocaleReady(_ locale: Locale) async -> Bool {
+    if Task.isCancelled { return false }
     let transcriber = SpeechTranscriber(locale: locale, preset: .transcription)
     let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
+    // 被 cancel（swRunSync 超时）时不要把 “false” 当成真实结论，但那也只是
+    // 一次瞬时的就绪探测：返回 false 即可，调用方下一个命令会重新探测。
+    if Task.isCancelled { return false }
     return format != nil
 }
 
@@ -538,9 +547,18 @@ private func swTranscribeOnce(locale: Locale,
         return .failed("AVAudioConverter 无法把 \(sampleRate) Hz Float32 转成 \(format)")
     }
 
+    // 调用方（swRunSync）超时后会 cancel 这个 Task：在真正把音频推进 ANE 之前
+    // 先认掉取消，避免“音频早已作废、模型还在跑”的白烧。
+    if Task.isCancelled {
+        return .failed("已取消（调用方超时）")
+    }
+
     do {
         try await analyzer.prepareToAnalyze(in: format)
     } catch {
+        if Task.isCancelled {
+            return .failed("已取消（调用方超时）")
+        }
         return .failed("SpeechAnalyzer 准备失败：\(error.localizedDescription)")
     }
 
@@ -574,6 +592,7 @@ private func swTranscribeOnce(locale: Locale,
         var text = ""
         do {
             for try await result in transcriber.results where result.isFinal {
+                if Task.isCancelled { break }      /* 超时取消：立刻停止收集 */
                 text += String(result.text.characters)
             }
         } catch {
@@ -582,10 +601,20 @@ private func swTranscribeOnce(locale: Locale,
         return text
     }()
 
+    if Task.isCancelled {
+        return .failed("已取消（调用方超时）")
+    }
+
     do {
         _ = try await analyzer.analyzeSequence(sequence)
+        if Task.isCancelled {
+            return .failed("已取消（调用方超时）")
+        }
         try await analyzer.finalizeAndFinishThroughEndOfInput()
     } catch {
+        if Task.isCancelled {
+            return .failed("已取消（调用方超时）")
+        }
         return .failed("SpeechAnalyzer 分析失败：\(error.localizedDescription)")
     }
 

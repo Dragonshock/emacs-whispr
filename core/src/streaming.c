@@ -825,9 +825,10 @@ static bool stream_reserve_norm(whispr_stream_t *s, size_t need)
  * （GTCRN 吃 CPU），消费线程同时用 ANE 转写上一句，两条互不依赖的流水线才
  * 能真正重叠；实时路径仍由 stream_feed_locked 在单线程里串起两层。
  */
-static const float *stream_side_locked(whispr_stream_t *s, const float *samples,
-                                       size_t n)
+static whispr_error_t stream_side_locked(whispr_stream_t *s, const float *samples,
+                                         size_t n, const float **out_side)
 {
+    *out_side = NULL;
     /*
      * Stage-A 远场唤醒预增益（远场开关关闭时完全跳过，零行为偏移）。
      *
@@ -855,7 +856,9 @@ static const float *stream_side_locked(whispr_stream_t *s, const float *samples,
     const float *side = pregain_base;
     if (s->denoiser != NULL) {
         if (!stream_reserve_denoise(s, n)) {
-            return side;
+            /* 侧链缓冲扩容失败是**真正的 OOM**：调用方必须看到错误，不能把
+             * “没有降噪的音频”静默当成正常结果（V3 语义）。 */
+            return WHISPR_ERR_OOM;
         }
         const float *denoise_in = pregain_base != NULL ? pregain_base : samples;
         double _t0 = s->dbg_timing ? stream_now_sec() : 0.0;
@@ -867,8 +870,11 @@ static const float *stream_side_locked(whispr_stream_t *s, const float *samples,
         if (drc == WHISPR_OK) {
             side = s->vad_denoise_buf;
         }
+        /* 单次降噪失败（模型/推理错误）保持 V3 语义：本批退回未降噪样点，
+         * VAD 继续工作，不打断整场录音。 */
     }
-    return side;
+    *out_side = side;
+    return WHISPR_OK;
 }
 
 /*
@@ -973,8 +979,12 @@ static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *sample
     if (n == 0) {
         return WHISPR_OK;
     }
-    return stream_feed_side_locked(s, samples, stream_side_locked(s, samples, n),
-                                   n, defer_partial);
+    const float *side = NULL;
+    whispr_error_t rc = stream_side_locked(s, samples, n, &side);
+    if (rc != WHISPR_OK) {
+        return rc;              /* OOM：与 V3 一致，调用方按错误处理 */
+    }
+    return stream_feed_side_locked(s, samples, side, n, defer_partial);
 }
 
 whispr_error_t whispr_stream_flush(whispr_stream_t *s)
@@ -1021,7 +1031,11 @@ whispr_error_t whispr_stream_compute_side(whispr_stream_t *s, const float *sampl
     if (n == 0) {
         return WHISPR_OK;
     }
-    const float *side = stream_side_locked(s, samples, n);
+    const float *side = NULL;
+    whispr_error_t rc = stream_side_locked(s, samples, n, &side);
+    if (rc != WHISPR_OK) {
+        return rc;
+    }
     if (side != out) {
         memcpy(out, side != NULL ? side : samples, n * sizeof(float));
     }
