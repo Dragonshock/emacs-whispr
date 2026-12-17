@@ -513,6 +513,15 @@ SCENE 是 V4 的会议场景（`offline' / `online' / nil），直接决定 star
     (if (equal (plist-get reply :ev) "status")
         (progn
           (whispr--sput :state 'running)
+          ;; V4：用核心 started 回复里**实际生效**的值播种热开关状态。
+          ;; 不播种的话 C-c C-f 第一次按下会拿 nil 去翻转（nil -> t），
+          ;; 在线下会议里就是一次 no-op：用户以为切换了，其实什么都没变。
+          (when (plist-member reply :farfield_agc)
+            (whispr--sput :farfield (and (plist-get reply :farfield_agc) t)))
+          (when (plist-member reply :meeting_mode)
+            (let ((mode (plist-get reply :meeting_mode)))
+              (when (member mode '("offline" "online"))
+                (whispr--sput :scene (intern mode)))))
           (whispr--sync-buffer-state)
           (when (and (eq mode 'meeting)
                      (whispr-storage-available-p))
@@ -607,30 +616,45 @@ C-c C-g 生成 AI 纪要、C-c C-e 导出、C-c C-h 打开历史库。"
 (defun whispr-toggle-farfield (&optional state)
   "会中热开关远场增强（经 `set_options'，0 ms 生效、不重启音频设备）。
 
-STATE 为 nil 时在「开 / 关」之间翻转；也可传 t / :false / \"auto\"。
-没有会话时只修改 `whispr-farfield-agc'，下一次 start 生效。"
+STATE 为 nil 时翻转**当前会话实际生效的**值（由 start 回复播种，见
+`whispr--begin-session'）；也可传 t / :false / \"auto\"。
+
+有会话时只改会话状态、**绝不动全局 `whispr-farfield-agc'**（一次临时热切
+不该改写用户的持久配置）；没有会话时才把 `whispr-farfield-agc' 记为下次
+开录的缺省值。
+
+返回核心回报的实际生效值 t / nil；未连接或失败返回 `failed'。"
   (interactive)
   (let* ((target (cond ((eq state t) t)
                        ((memq state '(:false off)) nil)
                        ((equal state "auto") 'auto)
                        (t (not (whispr--sget :farfield)))))
          (value (if (eq target 'auto) "auto" (if target t :false))))
-    (setq whispr-farfield-agc (if (eq target 'auto) 'auto target))
-    (if (not (whispr-ipc-connected-p))
-        (message "whispr：尚未连接 Helper，远场增强已记为 %s（下一次开录生效）"
-                 (if target "开启" "关闭"))
+    (cond
+     ((not (whispr-ipc-connected-p))
+      ;; 没有核心可谈：只记成下次开录的缺省值，并明确告诉用户
+      (setq whispr-farfield-agc (if (eq target 'auto) 'auto target))
+      (message "whispr：尚未连接 Helper，远场增强已记为 %s（下一次开录生效）"
+               (if target "开启" "关闭"))
+      'failed)
+     (t
       (let ((reply (whispr-ipc-set-options :farfield_agc value)))
         (if (equal (plist-get reply :ev) "status")
             (let ((actual (and (plist-get reply :farfield_agc) t)))
-              ;; 没有会话时绝不写会话 plist（否则会把 nil 变成半个会话）
-              (when whispr--session
-                (whispr--sput :farfield actual))
-              (message "whispr：远场增强 %s（0 ms 生效，录音与 WAV 不受影响）"
-                       (if actual "已开启" "已关闭")))
+              (if (whispr--session-active-p)
+                  ;; 会中：只写会话，不改 defcustom
+                  (whispr--sput :farfield actual)
+                ;; 没有会话：core 的 set_options 只是“当前生效值”，把它记为
+                ;; 下次开录的缺省值才符合用户预期
+                (setq whispr-farfield-agc (if (eq target 'auto) 'auto target)))
+              (message "whispr：远场增强 %s（核心回值；0 ms 生效，录音与 WAV 不受影响）"
+                       (if actual "已开启" "已关闭"))
+              actual)
           (message "whispr：切换远场失败（%s）"
                    (or (plist-get reply :message)
                        (plist-get reply :code)
-                       "未知原因")))))))
+                       "未知原因"))
+          'failed))))))
 
 ;;;###autoload
 (defun whispr-meeting-switch-scene (&optional scene)
@@ -640,8 +664,12 @@ SCENE 为 nil 时翻转当前场景。没有会话时直接以该场景开一场
 
 **会中调用不会重启采集**：系统内录通道无法在录音中途无损加入或移出
 （重启会截断正在写的 WAV、清空 streaming 时间轴），所以这里只把场景记为
-目标值、并用 `set_options' 立刻把远场增强热切到该场景的缺省值；采集通道
-的切换从下一次开录生效 —— 提示里会明确说明这一点，不假装已经换好。"
+目标值、并用 `set_options' 把远场增强热切到该场景该有的值；采集通道的
+切换从下一次开录生效 —— 提示里会明确说明这一点，不假装已经换好。
+
+远场方向**显式下发 t / :false 而不是 \"auto\"**：核心的 set_options 不改
+meeting_mode，`auto' 会按 start 时固化的场景推导，在线下→线上→线下这种
+来回切里会推成错的值，消息也就成了谎报。"
   (interactive)
   (let* ((current (whispr--sget :scene))
          (target (or scene
@@ -651,12 +679,13 @@ SCENE 为 nil 时翻转当前场景。没有会话时直接以该场景开一场
      ((not (whispr--session-active-p))
       (whispr--meeting-start target))
      (t
-      (when whispr--session
-        (whispr--sput :scene target))
-      ;; 线下圆桌：远场 auto（核心据此开启）；线上：关闭远场
-      (whispr-toggle-farfield (if (eq target 'offline) "auto" :false))
-      (message "whispr：场景已切到%s —— 远场增强已即时生效；系统内录通道要到下一次 M-x whispr-meeting 才切换（会中重启会截断正在录的 WAV）"
-               name)))))
+      (whispr--sput :scene target)
+      (let ((applied (whispr-toggle-farfield (if (eq target 'offline) t :false))))
+        (if (eq applied 'failed)
+            (message "whispr：场景已记为%s，但远场热切换失败 —— 下次开录会按该场景下发"
+                     name)
+          (message "whispr：场景已切到%s —— 远场增强 %s（核心回值）；系统内录通道要到下一次 M-x whispr-meeting 才切换（会中重启会截断正在录的 WAV）"
+                   name (if applied "已开启" "已关闭"))))))))
 
 ;;;###autoload
 (defun whispr-stop ()
@@ -1078,7 +1107,8 @@ realtime_safe_sink_node / apple_speech_ready / apple_speech）。"
                       (if hello (whispr-doctor--mic-mode-name preferred) "未连接")))
       (insert (format "  %-24s: %s\n" "上盖状态"
                       (cond
-                       ((or (null hello) (not has-clamshell)) "无合盖传感器（台式机/外接）")
+                       ((null hello) "未连接")
+                       ((not has-clamshell) "无合盖传感器（台式机/外接）")
                        (clamshell "已合盖 —— 内置麦克风被遮挡")
                        (t "已打开（内置麦克风可用）"))))
       (insert (format "  %-24s: %s\n" "远场增强 (farfield_agc)"
@@ -1120,7 +1150,13 @@ realtime_safe_sink_node / apple_speech_ready / apple_speech）。"
          (app-exe (whispr-ipc--app-executable))
          (session (whispr-doctor--helper-status))
          (transport (car session))
-         (hello (cdr session))
+         (raw-hello (cdr session))
+         ;; 只有真正的 hello 回复才算握手成功：否则（error / 超时 plist）
+         ;; 下游一律显示「未连接」，而不是把 error plist 当成字段源显示一堆
+         ;; 「未知」。
+         (hello (and raw-hello
+                     (equal (plist-get raw-hello :ev) "hello")
+                     raw-hello))
          (devices nil)
          (audio-processes nil)
          (device-error nil))
@@ -1168,10 +1204,13 @@ realtime_safe_sink_node / apple_speech_ready / apple_speech）。"
                           (if (eq transport 'socket) "socket" "stdio（回退）")
                         "未连接")))
       (if (null transport)
-          (insert (format "  %-18s: %s\n" "错误" hello))
+          (insert (format "  %-18s: %s\n" "错误" raw-hello))
         (insert (format "  %-18s: %s / proto %s\n" "version"
                         (or (plist-get hello :version) "?")
                         (or (plist-get hello :proto) "?")))
+        (unless hello
+          (insert (format "  %-18s: %s\n" "握手"
+                          "失败（hello 未成功返回，以下诊断均按未连接处理）")))
         (insert (format "  %-18s: %s\n" "engines"
                         (string-join (or (plist-get hello :engines) nil) ", ")))
         ;; 引擎模型懒加载状态（M3）：已经加载了哪些、哪些上次加载失败

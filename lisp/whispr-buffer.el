@@ -683,8 +683,12 @@ V4：有活跃硬件告警时，在电平条后面追加醒目的徽标，例如
 CODES 缺省为 `whispr-buffer--warnings'。固定顺序让 mode-line 不会因为
 事件到达先后而跳行。"
   (let* ((all (or codes whispr-buffer--warnings))
-         (known (seq-filter (lambda (c) (memq c all)) whispr-buffer--warning-order))
-         (other (seq-filter (lambda (c) (not (memq c whispr-buffer--warning-order)))
+         ;; 告警码是字符串：必须用 `member'（equal）比较。用 `memq'（eq）时
+         ;; 不同事件里的同名码不是同一个 Lisp 对象，排序会静默失效、徽标顺序
+         ;; 退化成到达顺序（R1 的真实缺陷）。
+         (known (seq-filter (lambda (c) (member c all))
+                            whispr-buffer--warning-order))
+         (other (seq-filter (lambda (c) (not (member c whispr-buffer--warning-order)))
                             all)))
     (append known other)))
 
@@ -744,9 +748,6 @@ CODES 缺省为 `whispr-buffer--warnings'。固定顺序让 mode-line 不会因�
                 (seq-difference whispr-buffer--warnings
                                 '("clamshell_mic_cut"
                                   "hardware_zero_stream"))))))
-      (unless (null whispr-buffer--warnings)
-        ;; 有硬件告警时，不重复提示泛化的“没声音”
-        (setq whispr-buffer--silence-warned t))
       (whispr-buffer-refresh-mode-line t))
     (whispr-buffer-sorted-warnings whispr-buffer--warnings)))
 
@@ -823,10 +824,12 @@ FORCE 为 nil 时只有渲染后的字符串与上次不同、且距上次刷新
     (setq whispr-buffer--silent-samples (1+ whispr-buffer--silent-samples))
     (when (and (not whispr-buffer--silence-warned)
                (>= whispr-buffer--silent-samples (whispr-buffer--silence-samples)))
-      (setq whispr-buffer--silence-warned t)
-      ;; V4：已经有具体硬件告警时，不再弹泛化的“没声音”提示：告警徽标已经在
-      ;; mode-line 上告诉用户真正原因（合盖断麦 / 全零断流）。
+      ;; V4：已经有具体硬件告警时，不再弹泛化的“没声音”提示 —— 告警徽标已经
+      ;; 在 mode-line 上给出真正原因（合盖断麦 / 全零断流）。
+      ;; **压制时不能标记为“已提示过”**：否则告警恢复后这条安全网（V3 的
+      ;; 无声看门狗）就整场哑了，而它正是“告警系统本身没看到问题”时的兜底。
       (unless whispr-buffer--warnings
+        (setq whispr-buffer--silence-warned t)
         (message "whispr：已连续 %.1f 秒没有任何声音 —— 检查输入设备（M-x whispr-doctor）或系统静音键"
                  whispr-silence-warning-seconds))))
    (t
