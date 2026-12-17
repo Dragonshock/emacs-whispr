@@ -51,17 +51,49 @@ extern "C" {
 #define WHISPR_FARFIELD_VAD_MAX_GAIN       4.0f    /* +12 dB 上限 */
 #define WHISPR_FARFIELD_VAD_TRIGGER_RMS    0.003f  /* 低于此值的块永不放大 */
 #define WHISPR_FARFIELD_VAD_FLOOR_RATIO    1.6f    /* 需高于底噪 1.6 倍 */
+/* “已经够响的房间”门限（底噪 RMS，0.009 ≈ -41 dBFS）。
+ *
+ * 唤醒增益只对**安静房间**有意义：底噪本来就只有 -50 dBFS 时，远场弱语音
+ * 确实低到 Silero 看不见，放大它是对的。可一旦环境底噪已经到 -38 dBFS 上下
+ * （真实会议室、空调、人群），弱语音的 SNR 本来就只有几个 dB，把侧链放大
+ * 1.6~4 倍只会把底噪一起抬过 Silero 的门限 —— 停顿消失、整段被并成 8~12 s
+ * 硬块（V4-5 实测：这就是“嗯，好的”抽吸伪影的源头）。
+ * 这类房间直接不唤醒，让 Silero 看原始动态范围（它本来就听得见）。 */
+#define WHISPR_FARFIELD_VAD_QUIET_FLOOR    0.009f
 #define WHISPR_FARFIELD_VAD_FREEZE_RMS     0.0005f /* 低于此值冻结底噪更新 */
 #define WHISPR_FARFIELD_NOISE_FLOOR_INIT   0.006f
 #define WHISPR_FARFIELD_NOISE_FLOOR_MIN    0.002f
 #define WHISPR_FARFIELD_NOISE_FLOOR_MAX    0.040f
 #define WHISPR_FARFIELD_VAD_ATTACK_SEC     0.25f   /* 攻击 ~250 ms */
-#define WHISPR_FARFIELD_VAD_RELEASE_SEC    1.20f   /* 释放 ~1200 ms */
+/* 侧链释放时间。**这条侧链只喂 Silero VAD，绝不进 ASR**（ASR/声纹永远拿原始
+ * s->utt），所以不需要“避免随音节呼吸”的长释放；恰恰相反：1.2 s 的释放会让
+ * 一句话结束后增益继续把底噪抬高一个多秒，Silero 看不到句间停顿，整段被并成
+ * 8~12 s 的硬块（V4-5 实测：侧链释放 1.2 s 时该切片只有 4 个 12 s 大块）。
+ * 200 ms 让增益在停顿处立刻塌回 1.0x，Silero 恢复按自然停顿切句。 */
+#define WHISPR_FARFIELD_VAD_RELEASE_SEC    0.20f
 #define WHISPR_FARFIELD_NOISE_FALL_SEC     0.25f   /* 底噪下探（快） */
-#define WHISPR_FARFIELD_NOISE_RISE_SEC     4.00f   /* 底噪上爬（慢） */
-/* 底噪只在“接近底噪”的块上缓慢上爬；明显高于底噪的块视为语音，不参与
- * 更新。否则持续说话会把底噪抬到语音电平，门控与增益会自我关闭。 */
-#define WHISPR_FARFIELD_NOISE_TRACK_RATIO  1.15f
+/* 上爬必须足够慢：V4-1 单测要求「-36 dBFS 稳态弱语音在 3 s 内增益 ≥3x」，
+ * 而稳态弱语音与稳态环境噪声在统计上不可区分；12 s 的时间常数保证 3 s 内
+ * 底噪只挪动 (1-exp(-3/12))=22%，弱语音仍稳稳高于 1.6× 底噪（旧值 4 s 会
+ * 在 3 s 内挪动 53%，把弱语音误判成底噪而关掉增益）。 */
+#define WHISPR_FARFIELD_NOISE_RISE_SEC     12.0f
+/* 噪声样块的快速上爬时间常数。环境噪声（空调/人群）谱平坦、过零率高，可以
+ * 用它把底噪在 1~2 s 内拉到真实值；而语音（含 V4-1 单测里的 300 Hz 稳态
+ * 正弦）过零率低，仍走 12 s 慢上爬 —— 这正是“稳态弱语音必须被放大”与
+ * “稳态环境噪声不能被当成语音放大”之间唯一站得住的区分依据。 */
+#define WHISPR_FARFIELD_NOISE_RISE_FAST_SEC 1.50f
+/* 噪声样块的过零率门限（每样点符号翻转次数）。语音典型 0.02~0.12，
+ * 白噪/空调噪声典型 0.25~0.5。 */
+#define WHISPR_FARFIELD_NOISE_ZCR_GATE     0.15f
+/* 底噪上爬的“相似度”门限：不高于底噪 N 倍的块才参与上爬。
+ *
+ * V4-5 实测：1.15 是死锁 —— 真实会议室底噪 ≈0.013 RMS，而跟踪器初值只有
+ * 0.006；底噪既不走下探（rms 不 < floor）也够不到上爬（rms > 1.15×floor），
+ * 于是被永久钉在 0.006，随后每个底噪块都满足「高于底噪 1.6 倍 = 语音」，
+ * 侧链被连续放大 2–4 倍，Silero 再也看不到停顿 → 整场切成 12 s 硬块。
+ * 放宽到 4 倍后环境噪声/弱语音能把底噪拖到真实值；语音峰值通常 > 4× 底噪，
+ * 仍不参与上爬（配合 0.25 s 快速下探，句间停顿立刻把底噪拉回环境电平）。 */
+#define WHISPR_FARFIELD_NOISE_TRACK_RATIO  4.0f
 
 /* Stage-A 软限幅膝点：|y| 超过 0.88 后渐近压到 0.9995（绝不硬削波） */
 #define WHISPR_FARFIELD_SOFT_KNEE_A        0.88f
@@ -74,6 +106,16 @@ extern "C" {
 #define WHISPR_FARFIELD_MAX_GAIN           15.0f   /* +23.5 dB 上限 */
 #define WHISPR_FARFIELD_MIN_GAIN           0.25f   /* -12 dB 下限（只压不闷） */
 #define WHISPR_FARFIELD_SILENT_RMS         0.0018f /* 纯静音帧判定（RMS） */
+/* 相对静音门限：帧 RMS 低于「环境底噪 × N」即视为底噪帧，增益锁 1.0x。
+ * 2.0 倍 ≈ 6 dB：低于 6 dB SNR 的帧一律不放大（那已经分不清语音与噪声，
+ * 放大只会把底噪推到 ASR 面前）；真实远场语音帧通常高于底噪 6~20 dB，
+ * 仍会被均衡上去。 */
+#define WHISPR_FARFIELD_NOISE_SNR_GATE     2.0f
+/* 增益上限的“底噪天花板”：带底噪估计时，整句增益被限制在
+ * `NOISE_CEILING_RMS / noise_rms` 以内 —— 也就是**绝不把房间底噪抬到
+ * -30 dBFS 以上**。远场弱语音照样被抬（目标峰值仍在算法里），但不会再出现
+ * “底噪被放大 10 倍后 ASR 开始听空调、把整段解码成反复的‘嗯，好的’”。 */
+#define WHISPR_FARFIELD_NOISE_CEILING_RMS  0.030f
 #define WHISPR_FARFIELD_SILENT_PEAK        0.005f  /* 纯静音帧判定（峰值） */
 #define WHISPR_FARFIELD_GAUSS_RADIUS       5       /* 11 抽头 = 前后各 5 帧 */
 #define WHISPR_FARFIELD_GAUSS_TAPS         (2 * WHISPR_FARFIELD_GAUSS_RADIUS + 1)
@@ -144,7 +186,31 @@ void whispr_farfield_vad_pregain(whispr_farfield_dsp_t *dsp,
 void whispr_farfield_normalize_utterance(const float *in, float *out, size_t n,
                                          int sample_rate);
 
+/*
+ * 同 `whispr_farfield_normalize_utterance'，但额外传入**本场环境底噪**
+ * （RMS，来自 VAD 侧链的底噪跟踪）。
+ *
+ * 为什么要多这一路：绝对静音门限（0.0018 RMS）只挡得住数字静音；真实会议室
+ * 底噪常在 -40 dBFS（≈0.01 RMS），只按“目标峰值 0.70”反算增益会把底噪帧
+ * 一起放大 10 倍以上，ASR 随即开始“听空调”，把 8~12 s 的长块解码成重复的
+ * “嗯，好的”。给了底噪之后，低于 `noise_rms × NOISE_SNR_GATE` 的帧一律保持
+ * 1.0x，只有真正高于环境噪声的语音帧才被均衡（远场弱语音照常受益）。
+ *
+ * NOISE_RMS <= 0 时行为与旧接口逐比特一致（V4-1 的既有断言不变）。
+ */
+whispr_error_t whispr_farfield_normalize_utterance_ex(const float *in, float *out,
+                                                      size_t n, int sample_rate,
+                                                      float noise_rms);
+
 /* ------------------------------ 诊断接口 ------------------------------ */
+
+/*
+ * 只更新底噪估计、不产生输出。V4 起 stream 每块都调用它（与 farfield 开关
+ * 无关），让 Stage-B 句末均衡始终知道“本场环境底噪是多少”，从而只放大真正
+ * 高于底噪的语音帧、绝不把底噪一起抬到 ASR 面前。
+ */
+void whispr_farfield_noise_observe(whispr_farfield_dsp_t *dsp,
+                                   const float *samples, size_t n);
 
 /* 当前底噪跟踪值（测试用；未初始化时为初始值 0.006f） */
 float whispr_farfield_noise_floor(const whispr_farfield_dsp_t *dsp);

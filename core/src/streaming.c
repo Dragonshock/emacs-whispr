@@ -51,6 +51,17 @@ struct whispr_stream {
     bool                 owns_denoiser; /* true = enable_denoiser 创建，由 stream 销毁 */
     float               *vad_denoise_buf; /* 预分配复用的整批降噪输出 */
     size_t               vad_denoise_cap;
+    /*
+     * 侧链底噪镜像（float 位模式，_Atomic uint32_t 存取）。
+     * 由侧链线程（离线 = 生产者线程）在每次 pregain 后发布，消费线程在句末
+     * Stage-B 均衡时读取，用来判断“哪些帧是环境底噪、不该被放大”。
+     * 用位模式而不是 _Atomic float：C11 只保证整型/指针的原子性。
+     * 0 表示“还没有底噪估计” -> `_ex` 接口自动关闭相对门限。
+     */
+    _Atomic uint32_t     noise_floor_bits;
+    /* 只在侧链线程上使用的底噪估计器（与 farfield 开关无关，永远在跑） */
+    whispr_farfield_dsp_t noise_dsp;
+    bool                  noise_dsp_inited;
     bool                 dbg_timing;        /* WHISPR_DEBUG：累计耗时开关 */
     double               dbg_denoise_sec;   /* 累计 GTCRN 耗时（仅排障） */
     double               dbg_vad_sec;       /* 累计 Silero VAD 耗时（仅排障） */
@@ -64,6 +75,7 @@ struct whispr_stream {
     whispr_farfield_dsp_t farfield_dsp;   /* Stage-A VAD 预增益状态（跨句连续） */
     float                *vad_pregain_buf;/* 预分配复用的预增益侧链副本 */
     size_t               vad_pregain_cap;
+
     float                *asr_norm_buf;   /* Stage-B 句末均衡输出（按需复用） */
     size_t               asr_norm_cap;
 
@@ -113,6 +125,28 @@ struct whispr_stream {
     whispr_stream_event_fn on_event;
     void                   *cb_ctx;
 };
+
+/* 底噪镜像：float <-> uint32 位模式（C11 只保证整型的原子性） */
+static void stream_publish_noise_floor(whispr_stream_t *s, float v)
+{
+    if (s == NULL || !(v > 0.0f)) {
+        return;
+    }
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    atomic_store_explicit(&s->noise_floor_bits, bits, memory_order_relaxed);
+}
+
+static float stream_noise_floor(const whispr_stream_t *s)
+{
+    if (s == NULL) {
+        return 0.0f;
+    }
+    uint32_t bits = atomic_load_explicit(&s->noise_floor_bits, memory_order_relaxed);
+    float v = 0.0f;
+    memcpy(&v, &bits, sizeof(v));
+    return v > 0.0f ? v : 0.0f;
+}
 
 static size_t ms_to_samples(int ms, int rate)
 {
@@ -229,6 +263,8 @@ whispr_stream_t *whispr_stream_create(whispr_asr_engine_t *asr,
     s->utt_len   = 0;
     s->utt_start = 0;
     s->cum       = 0;
+    whispr_farfield_dsp_init(&s->noise_dsp, s->sample_rate);
+    s->noise_dsp_inited = true;
     s->dbg_timing = getenv("WHISPR_DEBUG") != NULL;
     return s;
 }
@@ -254,6 +290,7 @@ void whispr_stream_destroy(whispr_stream_t *s)
     free(s->vad_pregain_buf);
     s->vad_pregain_buf = NULL;
     s->vad_pregain_cap = 0;
+
     free(s->asr_norm_buf);
     s->asr_norm_buf = NULL;
     s->asr_norm_cap = 0;
@@ -544,9 +581,10 @@ static whispr_error_t stream_run_asr(whispr_stream_t *s,
             if (s->head_pad_samples > 0) {
                 memset(dst, 0, s->head_pad_samples * sizeof(float));
             }
-            whispr_farfield_normalize_utterance(
+            (void)whispr_farfield_normalize_utterance_ex(
                 s->utt + s->head_pad_samples, dst + s->head_pad_samples,
-                audio_samples - s->head_pad_samples, s->sample_rate);
+                audio_samples - s->head_pad_samples, s->sample_rate,
+                stream_noise_floor(s));
             asr_audio = dst;
         }
     }
@@ -837,6 +875,15 @@ static whispr_error_t stream_side_locked(whispr_stream_t *s, const float *sample
      * in 只读：s->utt 永远拿到原始 samples，送入 ASR 的句缓冲绝不叠加快速
      * 因果增益（防音节抽吸）。
      */
+    /*
+     * 底噪观察与远场开关**无关**：Stage-B 在任何模式下都需要知道本场环境
+     * 底噪，才能判断“哪些帧只是底噪、不该放大”。这里只做 RMS + 慢跟踪。
+     */
+    if (s->noise_dsp_inited) {
+        whispr_farfield_noise_observe(&s->noise_dsp, samples, n);
+        stream_publish_noise_floor(s, whispr_farfield_noise_floor(&s->noise_dsp));
+    }
+
     const float *pregain_base = NULL;
     if (atomic_load_explicit(&s->farfield_agc, memory_order_acquire)) {
         /* 重置在本线程执行：farfield_dsp 只由侧链线程访问。 */
@@ -847,6 +894,9 @@ static whispr_error_t stream_side_locked(whispr_stream_t *s, const float *sample
         if (stream_reserve_pregain(s, n)) {
             whispr_farfield_vad_pregain(&s->farfield_dsp, samples,
                                         s->vad_pregain_buf, n);
+            /* 远场开着时用侧链自身的底噪（同一份音频、同一套跟踪），
+             * 比独立观察器更贴近实际送进 VAD 的信号。 */
+            stream_publish_noise_floor(s, whispr_farfield_noise_floor(&s->farfield_dsp));
             pregain_base = s->vad_pregain_buf;
         }
     }

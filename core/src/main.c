@@ -2171,7 +2171,6 @@ static void *tf_producer_main(void *arg)
     if (p->farfield) {
         whispr_farfield_dsp_init(&hpf, WHISPR_SAMPLE_RATE);
     }
-
     for (;;) {
         ma_uint64 got = 0;
         ma_result mr = ma_decoder_read_pcm_frames(&decoder, chunk,
@@ -2182,7 +2181,6 @@ static void *tf_producer_main(void *arg)
         if (p->farfield) {
             whispr_farfield_hpf_process(&hpf, chunk, (size_t)got);
         }
-
         /* 先等一个空槽（只在锁内读写 count），再在锁外写入自己的槽位：
          * 槽位 tail 此时既不属于消费者也不属于填充区，独占安全。 */
         pthread_mutex_lock(&p->mu);
@@ -2396,6 +2394,7 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
     if (tf_farfield) {
         whispr_farfield_dsp_init(&tf_dsp, WHISPR_SAMPLE_RATE);
     }
+
 
     /* 解码配置：直接要 16 kHz mono f32，miniaudio 内部用状态化转换器
      * （同样的抗混叠重采样）把 44.1/48 kHz 的下采样一次做对。配置交给生产者

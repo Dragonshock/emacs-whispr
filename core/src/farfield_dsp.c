@@ -13,6 +13,7 @@
  */
 #include <math.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "farfield_dsp.h"
@@ -167,6 +168,85 @@ void whispr_farfield_hpf_process(whispr_farfield_dsp_t *dsp, float *samples, siz
 
 /* ==================== Stage-A: VAD 侧链慢速唤醒预增益 ==================== */
 
+/* 过零率：每样点的符号翻转次数（0~1） */
+static float block_zcr(const float *x, size_t n)
+{
+    if (x == NULL || n < 2) {
+        return 0.0f;
+    }
+    size_t flips = 0;
+    float prev = x[0];
+    for (size_t i = 1; i < n; i++) {
+        const float cur = x[i];
+        if ((prev < 0.0f && cur >= 0.0f) || (prev >= 0.0f && cur < 0.0f)) {
+            flips++;
+        }
+        prev = cur;
+    }
+    return (float)flips / (float)(n - 1);
+}
+
+/*
+ * 非对称底噪跟踪（Stage-A 侧链与 Stage-B 均衡共用）。
+ * 下探快（0.25 s）、上爬慢（12 s）、上爬门限 4x：环境噪声能收敛，连续语音
+ * 抬不动它（语音峰值通常远高于 4x 底噪）。
+ */
+static void noise_track_update(whispr_farfield_dsp_t *dsp, float rms, float zcr,
+                               size_t n, int sr)
+{
+    if (dsp == NULL || !(rms >= WHISPR_FARFIELD_VAD_FREEZE_RMS)) {
+        /* 硬件全零流（合盖/静音）冻结更新：否则 30 s 全零把底噪拉到 0，
+         * 恢复出声后第一句会被误判成巨量“高于底噪”的语音。 */
+        return;
+    }
+    float nf = dsp->vad_noise_floor;
+    bool update = false;
+    float tau = 0.0f;
+    if (rms < nf) {
+        /* 环境变安静：快速下探，立即跟上真实噪声底 */
+        update = true;
+        tau    = WHISPR_FARFIELD_NOISE_FALL_SEC;
+    } else if (rms < nf * WHISPR_FARFIELD_NOISE_TRACK_RATIO) {
+        /* 不高于底噪 4 倍：允许上爬。噪声样块（谱平坦、高过零率）走快速
+         * 时间常数，让底噪在 1~2 s 内收敛到真实环境电平；语音/乐音样块
+         * 走 12 s 慢上爬，不会被误当成底噪而关掉唤醒增益。 */
+        update = true;
+        tau    = (zcr >= WHISPR_FARFIELD_NOISE_ZCR_GATE)
+                     ? WHISPR_FARFIELD_NOISE_RISE_FAST_SEC
+                     : WHISPR_FARFIELD_NOISE_RISE_SEC;
+    }
+    /* 明显高于底噪（就是语音）：不更新，否则说 2 秒话就把底噪抬到语音电平 */
+    if (update) {
+        nf += (rms - nf) * block_coeff(n, tau, sr);
+        nf = clampf(nf, WHISPR_FARFIELD_NOISE_FLOOR_MIN,
+                    WHISPR_FARFIELD_NOISE_FLOOR_MAX);
+        if (!isfinite(nf)) {
+            nf = WHISPR_FARFIELD_NOISE_FLOOR_INIT;
+        }
+        dsp->vad_noise_floor = nf;
+    }
+}
+
+/*
+ * 只更新底噪估计、不产生任何输出（供 Stage-B 在远场开关关闭时也能拿到
+ * “本场环境底噪”）。热路径只做一次 RMS 累加，零分配、零调用外部库。
+ */
+void whispr_farfield_noise_observe(whispr_farfield_dsp_t *dsp,
+                                   const float *samples, size_t n)
+{
+    if (dsp == NULL || samples == NULL || n == 0) {
+        return;
+    }
+    const int sr = dsp->sample_rate > 0 ? dsp->sample_rate : WHISPR_SAMPLE_RATE;
+    double sum = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        const double v = (double)samples[i];
+        sum += v * v;
+    }
+    const float rms = (float)sqrt(sum / (double)n);
+    noise_track_update(dsp, rms, block_zcr(samples, n), n, sr);
+}
+
 void whispr_farfield_vad_pregain(whispr_farfield_dsp_t *dsp,
                                  const float *in, float *out, size_t n)
 {
@@ -176,57 +256,45 @@ void whispr_farfield_vad_pregain(whispr_farfield_dsp_t *dsp,
 
     const int sr = dsp->sample_rate > 0 ? dsp->sample_rate : WHISPR_SAMPLE_RATE;
 
-    /* 1) 当前块能量 */
+    /* 1) 当前块能量与峰值（同一个循环，热路径零额外开销） */
     double sum = 0.0;
+    float peak = 0.0f;
     for (size_t i = 0; i < n; i++) {
         const double v = (double)in[i];
         sum += v * v;
+        const float a = (float)(v < 0.0 ? -v : v);
+        if (a > peak) {
+            peak = a;
+        }
     }
     const float rms = (float)sqrt(sum / (double)n);
 
-    /*
-     * 2) 非对称最小底噪跟踪。
-     *
-     * 下探快（0.25 s）、上爬慢（4 s）：这样一句话结束后的安静间隙会立即
-     * 把底噪拉回到真实环境噪声，而持续说话不会把底噪越推越高（否则门控
-     * 会自己关掉自己）。
-     *
-     * 合盖 / 硬件静音时硬件推的是精确 0.0f：此时**冻结**底噪更新，
-     * 否则 30 秒全零会把底噪一路拉到 0，恢复出声后第一句话会被误判成
-     * 巨量“高于底噪”的语音而瞬间放大 4 倍。
-     */
-    if (rms >= WHISPR_FARFIELD_VAD_FREEZE_RMS) {
-        float nf = dsp->vad_noise_floor;
-        bool update = false;
-        float tau;
-        if (rms < nf) {
-            /* 环境变安静：快速下探，立即跟上真实噪声底 */
-            update = true;
-            tau    = WHISPR_FARFIELD_NOISE_FALL_SEC;
-        } else if (rms < nf * WHISPR_FARFIELD_NOISE_TRACK_RATIO) {
-            /* 只比底噪高一点：缓慢上爬（空调档位变高、人群背景变吵） */
-            update = true;
-            tau    = WHISPR_FARFIELD_NOISE_RISE_SEC;
-        }
-        /* 明显高于底噪（就是语音）：**不更新**底噪。否则说 2 秒话就能
-         * 把底噪抬到语音电平，门控随即自我关闭，远场增益也随之消失。 */
-        if (update) {
-            nf += (rms - nf) * block_coeff(n, tau, sr);
-            nf = clampf(nf, WHISPR_FARFIELD_NOISE_FLOOR_MIN, WHISPR_FARFIELD_NOISE_FLOOR_MAX);
-            if (!isfinite(nf)) {
-                nf = WHISPR_FARFIELD_NOISE_FLOOR_INIT;
-            }
-            dsp->vad_noise_floor = nf;
-        }
-    }
+    /* 2) 非对称底噪跟踪（细节见 noise_track_update） */
+    noise_track_update(dsp, rms, block_zcr(in, n), n, sr);
 
-    /* 3) 目标增益：只有真正“高于底噪的弱语音”才放大 */
+    /* 3) 目标增益：只有真正“高于底噪的弱语音”才放大，且**只在安静房间里**
+     *    才做唤醒（底噪已达 -38 dBFS 的房间，放大只会淹没 Silero 的停顿）。 */
     float target = 1.0f;
-    const bool voiced = (rms > dsp->vad_noise_floor * WHISPR_FARFIELD_VAD_FLOOR_RATIO)
+    const bool room_loud = dsp->vad_noise_floor >= WHISPR_FARFIELD_VAD_QUIET_FLOOR;
+    const bool voiced = !room_loud
+                        && (rms > dsp->vad_noise_floor * WHISPR_FARFIELD_VAD_FLOOR_RATIO)
                         && (rms >= WHISPR_FARFIELD_VAD_TRIGGER_RMS);
     if (voiced) {
         target = clampf(WHISPR_FARFIELD_VAD_TARGET_RMS / rms,
                         1.0f, WHISPR_FARFIELD_VAD_MAX_GAIN);
+        /*
+         * 按本块峰值再压一道：唤醒增益只该把“弱语音”抬起来，不该把已经
+         * 不弱的语音推进软限幅（V4-5 实测：把 rms≈0.03 的响语音按 0.08 目标
+         * 放大 2.6 倍后峰值越过 0.88 膝点，波形被压扁，FireRed 直接对整块
+         * 返回空文本）。峰值上限取膝点以下，保证输出永远线性。
+         */
+        if (peak > 0.0f) {
+            const float by_peak = WHISPR_FARFIELD_SOFT_KNEE_A / peak;
+            if (by_peak < target) {
+                target = by_peak;
+            }
+        }
+        target = clampf(target, 1.0f, WHISPR_FARFIELD_VAD_MAX_GAIN);
     }
 
     /* 4) 非对称平滑：提升慢、回落更慢，避免增益随音节起伏呼吸 */
@@ -242,10 +310,16 @@ void whispr_farfield_vad_pregain(whispr_farfield_dsp_t *dsp,
 
     /* 5) 施加（原地安全：先读 in[i] 再写 out[i]） */
     if (g <= 1.0001f && g >= 0.9999f) {
-        /* 增益恰好 1.0：只做软限幅（绝大多数帧走这里，纯静音完全透传） */
-        for (size_t i = 0; i < n; i++) {
-            out[i] = soft_clip(in[i], WHISPR_FARFIELD_SOFT_KNEE_A,
-                               WHISPR_FARFIELD_SOFT_TOP_A);
+        /*
+         * 增益恰好 1.0：**逐比特透传**。
+         *
+         * 这里绝不能再走一遍软限幅：即便 g == 1.0，膝点 0.88 以上的样本也会
+         * 被压（>0.88 的远场近讲样本并不罕见），侧链波形因此与原始音频不同，
+         * Silero 的判定跟着变 —— V4-5 实测这会凭空把段落并成 8~12 s 大块。
+         * 不放大时就应该什么都不做。
+         */
+        if (out != in) {
+            memcpy(out, in, n * sizeof(float));
         }
     } else {
         for (size_t i = 0; i < n; i++) {
@@ -333,8 +407,8 @@ static void gauss_kernel(float *k, float *sum_out)
     *sum_out = (float)sum;
 }
 
-void whispr_farfield_normalize_utterance(const float *in, float *out, size_t n,
-                                         int sample_rate)
+static void normalize_core(const float *in, float *out, size_t n,
+                           int sample_rate, float noise_rms)
 {
     if (in == NULL || out == NULL || n == 0) {
         return;
@@ -380,16 +454,68 @@ void whispr_farfield_normalize_utterance(const float *in, float *out, size_t n,
         ga.rms[i]  = len > 0 ? (float)sqrt(sum / (double)len) : 0.0f;
     }
 
-    /* --- 2) 帧目标增益：纯静音帧锁 1.0，有效语音帧按目标峰值反算 --- */
+    /* 相对底噪门：noise_rms <= 0 时完全关闭（旧接口的逐比特兼容路径） */
+    const float rel_gate = noise_rms > 0.0f
+                               ? noise_rms * WHISPR_FARFIELD_NOISE_SNR_GATE
+                               : 0.0f;
+    /* 增益上限：带底噪估计时，绝不把环境底噪抬到 NOISE_CEILING_RMS 以上 */
+    float gain_cap = WHISPR_FARFIELD_MAX_GAIN;
+    if (noise_rms > 0.0f) {
+        const float by_noise = WHISPR_FARFIELD_NOISE_CEILING_RMS / noise_rms;
+        if (by_noise < gain_cap) {
+            gain_cap = by_noise;
+        }
+        if (gain_cap < 1.0f) {
+            gain_cap = 1.0f;
+        }
+    }
+
+    /*
+     * 块级判定：如果本句绝大多数帧都压在底噪门限之下，说明这一整段就是
+     * “噪声里夹着一点人声”的糊块（VAD 硬切出来的 8~12 s 大段常见）。
+     * 对这种块做整体音量均衡只会把底噪一起抬到 ASR 面前，解码立刻退化成
+     * 反复的“嗯，好的”。整段不放大，交回原始动态范围。
+     * （V4-1 旧接口 noise_rms = 0 时不触发，行为逐比特不变。）
+     */
+    if (noise_rms >= WHISPR_FARFIELD_VAD_QUIET_FLOOR) {
+        /* 响房间（底噪已达 -38 dBFS）：均衡改变不了 SNR，只会把底噪一起抬到
+         * ASR 面前（实测会让 FireRed 对 12 s 大块直接返回空文本，或退化成
+         * 反复的“嗯，好的”）。这类房间原样送音频，什么也不做。 */
+        if (out != in) {
+            memmove(out, in, n * sizeof(float));
+        }
+        gain_arrays_free(&ga);
+        return;
+    }
+    if (rel_gate > 0.0f && m > 0) {
+        size_t gated = 0;
+        for (size_t i = 0; i < m; i++) {
+            if (ga.rms[i] < rel_gate) {
+                gated++;
+            }
+        }
+        if (gated >= m * 7 / 10 || gated * 10 >= m * 7) {   /* >= 70% 帧在底噪下 */
+            if (out != in) {
+                memmove(out, in, n * sizeof(float));
+            }
+            gain_arrays_free(&ga);
+            return;
+        }
+    }
+
+    /* --- 2) 帧目标增益：纯静音/底噪帧锁 1.0，有效语音帧按目标峰值反算 --- */
     for (size_t i = 0; i < m; i++) {
-        if (ga.rms[i] < WHISPR_FARFIELD_SILENT_RMS || ga.peak[i] < WHISPR_FARFIELD_SILENT_PEAK) {
+        if (ga.rms[i] < WHISPR_FARFIELD_SILENT_RMS || ga.peak[i] < WHISPR_FARFIELD_SILENT_PEAK
+            || (rel_gate > 0.0f && ga.rms[i] < rel_gate)) {
             /* 句首句尾的纯底噪帧绝不放大：否则 30 秒静音会被拉成满幅噪声，
              * ASR 直接开始"听"空调并输出幻觉。 */
             ga.raw_gain[i] = 1.0f;
             continue;
         }
         const float g = WHISPR_FARFIELD_TARGET_PEAK / ga.peak[i];
-        ga.raw_gain[i] = clampf(g, WHISPR_FARFIELD_MIN_GAIN, WHISPR_FARFIELD_MAX_GAIN);
+        const float hi = gain_cap < WHISPR_FARFIELD_MAX_GAIN ? gain_cap
+                                                             : WHISPR_FARFIELD_MAX_GAIN;
+        ga.raw_gain[i] = clampf(g, WHISPR_FARFIELD_MIN_GAIN, hi);
     }
 
     /*
@@ -480,4 +606,24 @@ float whispr_farfield_noise_floor(const whispr_farfield_dsp_t *dsp)
 float whispr_farfield_pregain(const whispr_farfield_dsp_t *dsp)
 {
     return dsp != NULL ? dsp->vad_gain : 1.0f;
+}
+
+/* ===================== Stage-B：带环境底噪的均衡入口 ===================== */
+
+void whispr_farfield_normalize_utterance(const float *in, float *out, size_t n,
+                                         int sample_rate)
+{
+    /* 旧接口：noise_rms = 0 -> 相对底噪门关闭，行为与 V4-1 逐比特一致 */
+    normalize_core(in, out, n, sample_rate, 0.0f);
+}
+
+whispr_error_t whispr_farfield_normalize_utterance_ex(const float *in, float *out,
+                                                      size_t n, int sample_rate,
+                                                      float noise_rms)
+{
+    if (in == NULL || out == NULL || n == 0) {
+        return WHISPR_ERR_INVALID_ARG;
+    }
+    normalize_core(in, out, n, sample_rate, noise_rms);
+    return WHISPR_OK;
 }
