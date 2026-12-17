@@ -594,6 +594,33 @@ severity / msg / clears，而不需要另写构造函数。"
        (should-not (string-match-p "已开启" (car messages)))
        (should-not (whispr--sget :farfield))))))
 
+(ert-deftest whispr-v4-test-toggle-disconnected-in-session-keeps-defcustom ()
+  "IPC 已断但会话 plist 还在时，热切既不写会话也不写全局 defcustom。"
+  (whispr-v4-test--with-clean-state
+   (setq whispr-farfield-agc 'auto)
+   (setq whispr--session (list :mode 'meeting :buffer (current-buffer)
+                               :state 'running :farfield t))
+   (cl-letf (((symbol-function 'whispr-ipc-connected-p) (lambda () nil))
+             ((symbol-function 'whispr-ipc-set-options)
+              (lambda (&rest _) (error "断连时不该调用 set_options"))))
+     (let ((returned nil)
+           (messages nil))
+       (setq messages
+             (whispr-v4-test--capture-messages
+              (lambda () (setq returned (whispr-toggle-farfield)))))
+       (should (eq returned 'failed))
+       ;; 全局配置绝不能被改写
+       (should (eq whispr-farfield-agc 'auto))
+       ;; 会话里的值也不能被假装改掉
+       (should (eq (whispr--sget :farfield) t))
+       (should (string-match-p "未切换" (car messages)))))
+   ;; 对照组：没有会话时，断连仍会把配置记为下次开录的缺省值
+   (setq whispr--session nil
+         whispr-farfield-agc 'auto)
+   (cl-letf (((symbol-function 'whispr-ipc-connected-p) (lambda () nil)))
+     (whispr-toggle-farfield t)
+     (should (eq whispr-farfield-agc t)))))
+
 (ert-deftest whispr-v4-test-toggle-in-session-keeps-defcustom ()
   "会中热切只改会话状态，绝不改写全局 `whispr-farfield-agc'。"
   (whispr-v4-test--with-clean-state

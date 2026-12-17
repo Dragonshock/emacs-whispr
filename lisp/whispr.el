@@ -632,10 +632,14 @@ STATE 为 nil 时翻转**当前会话实际生效的**值（由 start 回复播�
          (value (if (eq target 'auto) "auto" (if target t :false))))
     (cond
      ((not (whispr-ipc-connected-p))
-      ;; 没有核心可谈：只记成下次开录的缺省值，并明确告诉用户
-      (setq whispr-farfield-agc (if (eq target 'auto) 'auto target))
-      (message "whispr：尚未连接 Helper，远场增强已记为 %s（下一次开录生效）"
-               (if target "开启" "关闭"))
+      ;; 连不上核心：只有“完全没有会话”时才能把配置记成下次开录的缺省值。
+      ;; 会话还在（IPC 已断但 plist 未清）时改全局配置就是错的：用户以为切的
+      ;; 是本次会议，实际改掉的是所有后续会话的持久配置，而本次什么都没发生。
+      (if (whispr--session-active-p)
+          (message "whispr：与 Helper 的连接已断开，远场增强未切换（配置保持不变）")
+        (setq whispr-farfield-agc (if (eq target 'auto) 'auto target))
+        (message "whispr：尚未连接 Helper，远场增强已记为 %s（下一次开录生效）"
+                 (if target "开启" "关闭")))
       'failed)
      (t
       (let ((reply (whispr-ipc-set-options :farfield_agc value)))
