@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-> 当前版本 **0.3.0**（V3）：FireRedASR-2 高精度定稿 + 480 ms 流式预览、停录自动断连释放内存、低 CPU 热路径与软断句。
+> 当前版本 **0.4.0**（V4）：会议双场景（线下圆桌远场 / 线上内录）、两级远场 DSP（100 Hz 高通 + 句级对称高斯均衡）、硬件边沿告警在 mode-line 上的中文徽标（合盖断麦 / 麦克风断流 / 语音突显）、第 4 引擎 `apple`（Apple SpeechAnalyzer，ANE 离线，0 MB 模型）；并保留 V3 的 VAD 侧链降噪、480 ms 流式预览、FireRedASR-2 高精度定稿与停录自动断连。
 
 在 macOS（Apple Silicon）的 GNU Emacs 里**实时**把说话变成文字：麦克风 + 电脑系统音频
 双路采集，停顿自动定稿，中英混说，原声可回听，会议自动归档到本地 SQLite 并可用 AI
@@ -23,7 +23,8 @@ M-x whispr-meeting  →  一边开会一边出现 [00:12:34] [我] ……  →  
 | 会议转写 | `M-x whispr-meeting` 独立 org 缓冲区，`[我]` / `[对方]` 区分，双电平条 |
 | 多说话人 | CAM++ 声纹在线聚类（`[发言人 1]` / `[发言人 2]` …），`C-c C-r` / `M-x whispr-meeting-rename-speaker` 改名并可选注册声纹到 `~/.whispr/voiceprints/` |
 | 原声回放 | 会议段落上 `RET` / `C-c C-o` 从该句秒数回听原声（ffplay 精准跳转） |
-| 三引擎 | FireRedASR-2（V3 推荐：480ms 流式预览 + 中英定稿 + 标点 + 声纹聚类）、SenseVoice（轻量兜底，`whispr-engine` 代码默认）、whisper.cpp（大模型高精度，Metal GPU） |
+| 四引擎 | FireRedASR-2（V3 推荐：480ms 流式预览 + 中英定稿 + 标点 + 声纹聚类）、SenseVoice（轻量兜底，`whispr-engine` 代码默认）、whisper.cpp（大模型高精度，Metal GPU）、apple（V4：Apple SpeechAnalyzer / SpeechTranscriber 走 ANE，macOS 26+，0 MB 模型，`zh_CN` 精确匹配不落繁体） |
+| V4 双场景与告警 | `M-x whispr-meeting` 零提问开录（场景取 `whispr-meeting-default-scene`，代码默认 `auto` = 跟随 `whispr-meeting-system-audio`）；`C-u M-x whispr-meeting` 翻转本次场景；`M-x whispr-meeting-offline` / `M-x whispr-meeting-online` 显式指定场景；会中 `C-c C-f` 经 `set_options` 热切远场增强（0 ms 生效、不重启设备、不截断 WAV），`C-c C-a` 切换场景；硬件告警在 mode-line 显示 `[REC ⚠️ 合盖断麦]` / `[REC ⚠️ 麦克风断流]` / `[REC ⚠️ 语音突显]`，带 help-echo 排障指引、去重、恢复即还原 |
 | V2/V3 增强 | GTCRN 神经降噪（静音跳过推理）、统一热词表文件、实时微批 LLM 纠错（可选，默认关闭）、8 秒软断句 + 12 秒硬上限、停录 60 秒自动断连释放核心内存、`whispr-streaming-preview` 极省内存开关、`unload_models` 卸载模型 |
 | 离线转写 | `M-x whispr-transcribe-file` 把 WAV/MP3/FLAC 转成带时间戳的文字 |
 | 历史库 | Emacs 31 内置 `sqlite3`，WAL + FTS5，`M-x whispr-history` / `M-x whispr-search` |
@@ -123,6 +124,8 @@ bash scripts/install-helper.sh
   :load-path "~/.emacs.d/site-lisp/emacs-whispr/lisp"  ; 换成你 clone 下来的仓库里的 lisp/ 目录
   :commands (whispr-dictate
              whispr-meeting
+             whispr-meeting-offline
+             whispr-meeting-online
              whispr-stop
              whispr-pause-or-resume
              whispr-transcribe-file
@@ -133,9 +136,13 @@ bash scripts/install-helper.sh
              whispr-meeting-rename-speaker)
   :custom
   ;; —— ASR 引擎：代码兜底默认 "sensevoice"，V3 推荐 "firered" ——
-  (whispr-engine "firered")            ; "sensevoice" / "firered" / "whisper"
+  (whispr-engine "firered")            ; "sensevoice" / "firered" / "whisper" / "apple"
   (whispr-meeting-engine "firered")    ; whispr-meeting-create 未显式传 engine 时的默认
   (whispr-language "zh")               ; "zh" / "en" / "auto"
+
+  ;; —— V4：会议场景与远场增强（代码默认都是 auto）——
+  (whispr-meeting-default-scene 'auto) ; auto / offline / online
+  (whispr-farfield-agc 'auto)          ; auto / t / nil（会中 C-c C-f 热切）
 
   ;; —— V3 性能与资源控制 ——
   (whispr-streaming-preview t)         ; 设为 nil 关闭 480ms 流式预览，约省 540 MB 内存
@@ -202,6 +209,33 @@ SenseVoice 用无参数 `bash scripts/fetch-models.sh`；三个引擎可以在�
 `whispr-llm-api-key` 支持：`nil`（本地 Ollama 不需要）、明文字符串、返回字符串的函数、
 或符号 `auth-source`。仓库和文档里不要放真实 key。
 
+### V4 双场景、远场 DSP 与硬件告警（0.4.0）
+
+- **会议双场景**：`M-x whispr-meeting` 零提问直接开录，场景取 `whispr-meeting-default-scene`
+  （代码默认 `auto`，跟随 `whispr-meeting-system-audio`，与 V3 行为 100% 一致）。`C-u M-x
+  whispr-meeting` 一键翻转本次线下/线上场景（仍零提问、不改用户配置）；`M-x
+  whispr-meeting-offline`（线下圆桌远场：单麦直录、硬短路系统内录、无菜单栏紫点）与
+  `M-x whispr-meeting-online`（线上会议：按配置请求系统内录）直接指定场景。
+- **会中热开关**：`C-c C-f`（`M-x whispr-toggle-farfield`）经 `set_options` 热切远场增强，
+  0 ms 生效、不重启音频设备、不截断正在录的 WAV，回显核心实际生效值；`C-c C-a`
+  （`M-x whispr-meeting-switch-scene`）切换线下/线上场景（系统内录通道无法录音中途无损
+  加入/移出，下一次开录生效，提示里会明确说明）。
+- **两级远场 DSP**：Stage-A 100 Hz 二阶 Butterworth 高通 + 慢速底噪跟踪的 VAD 侧链预增益
+  （只在远场开关打开时作用于 VAD 侧链，ASR/声纹永远拿原始音频）；Stage-B 150 ms × 11 抽头
+  对称高斯句级均衡 + 软限幅（绝不削波，静音段增益保持 1.0×）。
+- **硬件边沿告警徽标**：核心 500 ms 硬件监控推送 `{"ev":"warning","code":...}` 边沿事件
+  （`clamshell_mic_cut` / `hardware_zero_stream` / `voice_isolation_active` /
+  `mic_stream_recovered`）。`whispr-buffer` 在 mode-line 显示 `[REC ⚠️ 合盖断麦]` 等徽标并附
+  help-echo 排障指引，同码去重只提示一次，收到恢复事件立即还原电平条，有具体硬件告警时
+  压制泛化的「连续 N 秒没声音」看门狗提示。**无活跃告警时 mode-line 与 V3 逐字节一致。**
+- **Apple SpeechAnalyzer（ANE）引擎**：`whispr-engine` 新增 `"apple"`（macOS 26+，不加载任何
+  ONNX 模型）。语种归一化成 `zh_CN` / `en_US` / `yue_CN` 后与 `installedLocales` **精确**比对
+  （绝不用前缀模糊匹配，简中不会被台湾繁体顶掉）；离线资产缺失时只在后台拉起系统下载并
+  立即返回可读中文原因，绝不阻塞 IPC 循环；`transcribe_file` 60 s 文件端到端 < 3 s（RTF < 0.05）。
+- **`whispr-doctor` V4 诊断段**：展示系统/期望麦克风模式、上盖状态、远场增强、`AVAudioSinkNode`
+  RealtimeSafe 支持、Apple SpeechAnalyzer 可用性与已装离线语种（`zh_CN` / `en_US` / `yue_CN` …）；
+  麦克风处于「语音突显」时直接打印修改路径。
+
 ### V3 性能与资源控制（0.3.0）
 
 - **停录自动断连释放内存**：`whispr-idle-disconnect-seconds` 默认 `60`，会话收尾后若无离线
@@ -255,7 +289,11 @@ SenseVoice 用无参数 `bash scripts/fetch-models.sh`；三个引擎可以在�
 | 命令 | 作用 |
 | --- | --- |
 | `M-x whispr-dictate` | 在当前缓冲区光标处开始/结束听写 |
-| `M-x whispr-meeting` | 新建 `*Whispr: MM-DD HH:MM*` 并开始会议转写 |
+| `M-x whispr-meeting` | 新建 `*Whispr: MM-DD HH:MM*` 并开始会议转写（零提问；`C-u` 翻转场景） |
+| `M-x whispr-meeting-offline` | 直接开线下圆桌会议（远场单麦，硬短路系统内录） |
+| `M-x whispr-meeting-online` | 直接开线上会议（按 `whispr-meeting-system-audio` 请求系统内录） |
+| `M-x whispr-toggle-farfield` | 会中热切远场增强（同 `C-c C-f`） |
+| `M-x whispr-meeting-switch-scene` | 切换线下 / 线上会议场景（同 `C-c C-a`） |
 | `M-x whispr-stop` | 结束当前转写；会议会先把缓冲区归档进 SQLite |
 | `M-x whispr-pause-or-resume` | 暂停/继续（暂停前先定稿当前句） |
 | `M-x whispr-toggle-mute` | 热静音/恢复麦克风（对方声音与时钟继续） |
@@ -289,6 +327,8 @@ SenseVoice 用无参数 `bash scripts/fetch-models.sh`；三个引擎可以在�
 | `C-c C-h` | 打开历史库 |
 | `RET` / `C-c C-o` | 回放光标所在句的原声（再按一次停止） |
 | `C-c C-r` | 给光标处说话人改名，可选同时保存声纹到 `~/.whispr/voiceprints/` |
+| `C-c C-f` | 会中热切远场增强（`set_options`，0 ms 生效） |
+| `C-c C-a` | 切换线下圆桌 / 线上会议场景 |
 
 ### 历史列表 / 搜索结果
 
@@ -336,6 +376,8 @@ emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-v2.el \
       -f ert-run-tests-batch-and-exit
 emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-v3.el \
       -f ert-run-tests-batch-and-exit
+emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-v4.el \
+      -f ert-run-tests-batch-and-exit
 
 # 字节编译门禁（零警告）
 emacs --batch -L lisp --eval '(setq byte-compile-error-on-warn t)' \
@@ -368,7 +410,7 @@ code-root/emacs-whispr/
 │   ├── whispr-storage.el   SQLite + FTS5 历史库
 │   ├── whispr-summary.el   Async SSE 流式 AI 纪要
 │   ├── whispr-refine.el    实时微批 LLM 纠错（可选）
-│   └── tests/              ERT 回归（含 test-whispr-v2.el、test-whispr-v3.el）
+│   └── tests/              ERT 回归（含 test-whispr-v2.el、test-whispr-v3.el、test-whispr-v4.el）
 └── third_party/        脚本拉取的固定版本依赖（不入 git）
 ```
 

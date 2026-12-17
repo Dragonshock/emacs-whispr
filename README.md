@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-> Current version **0.3.0** (V3): `FireRedASR-2 zh_en INT8` high-accuracy finalization + 480 ms streaming bilingual preview, automatic idle disconnect & memory release, low-CPU hot paths, and soft utterance segmentation.
+> Current version **0.4.0** (V4): dual-scene meetings (offline round-table / online with system audio), two-stage far-field DSP (100 Hz high-pass + utterance-level Gaussian normalization), edge-triggered hardware alerts (clamshell mic cut / zero stream / voice isolation) shown as mode-line badges, the 4th ASR engine `apple` (Apple SpeechAnalyzer on the ANE, macOS 26+, zero MB of ONNX models), plus the V3 VAD side-chain denoiser, 480 ms streaming preview, FireRedASR-2 finalization and idle auto-disconnect.
 
 Real-time speech-to-text and meeting transcription inside GNU Emacs on macOS (Apple Silicon): dual-stream capture (microphone + system audio via Core Audio Process Tap without BlackHole), automatic pause-based finalization, bilingual Chinese-English recognition, per-segment audio playback, local SQLite FTS5 archiving, and streaming AI meeting summaries. Built with a pure C/C++/ObjC core (**zero Python**) and an Emacs Lisp frontend.
 
@@ -21,7 +21,8 @@ M-x whispr-meeting  →  Live transcript [00:12:34] [Me] ...  →  C-c C-g AI su
 | **Meeting Mode** | `M-x whispr-meeting` opens a dedicated `org-mode` buffer with `[Me]` / `[Other]` labels and dual level meters |
 | **Speaker Diarization** | 3D-Speaker CAM++ online cosine clustering (`[发言人 1]` / `[发言人 2]` ...), `C-c C-r` / `M-x whispr-meeting-rename-speaker` to rename and optionally enroll voiceprints to `~/.whispr/voiceprints/` |
 | **Audio Playback** | Press `RET` / `C-c C-o` on any transcript segment to play back from that exact timestamp (`ffplay` seeking, fallback `afplay`) |
-| **Three ASR Engines** | `firered` (V3 recommended: 480 ms streaming preview + FireRedASR-2 zh_en INT8 + CT-Transformer punctuation + CAM++ diarization), `sensevoice` (lightweight fallback, code default for `whispr-engine`), `whisper` (whisper.cpp with Metal GPU) |
+| **Four ASR Engines** | `firered` (V3 recommended: 480 ms streaming preview + FireRedASR-2 zh_en INT8 + CT-Transformer punctuation + CAM++ diarization), `sensevoice` (lightweight fallback, code default for `whispr-engine`), `whisper` (whisper.cpp with Metal GPU), `apple` (V4: Apple SpeechAnalyzer / SpeechTranscriber on the ANE, macOS 26+, 0 MB models, exact `zh_CN` locale match) |
+| **V4 Dual Scene & Alerts** | `M-x whispr-meeting` starts with zero questions (scene from `whispr-meeting-default-scene`, code default `auto` = follow `whispr-meeting-system-audio`), `C-u M-x whispr-meeting` flips offline ↔ online for this session, `M-x whispr-meeting-offline` / `M-x whispr-meeting-online` pick a scene explicitly; `C-c C-f` hot-toggles far-field AGC via `set_options` (0 ms, no device restart, no WAV truncation), `C-c C-a` switches scene; hardware alerts appear as mode-line badges `[REC ⚠️ Clamshell mic cut]` / `[REC ⚠️ Mic stream lost]` / `[REC ⚠️ Voice isolation]` with `help-echo` guidance and recover automatically |
 | **V2/V3 Enhancements** | GTCRN neural denoiser VAD sidechain (with silence gating), unified `~/.whispr/hotwords.txt`, optional async micro-batch LLM refinement (`whispr-live-refine`), 8 s soft cutoff + 12 s hard cap, 60 s idle auto-disconnect & memory release, `whispr-streaming-preview` low-RAM toggle, `unload_models` IPC command |
 | **File Transcription** | `M-x whispr-transcribe-file` transcribes local WAV/MP3/FLAC files with timestamps |
 | **History & Search** | Emacs 31 built-in `sqlite3` (WAL + FTS5 trigram), `M-x whispr-history` / `M-x whispr-search` |
@@ -113,6 +114,8 @@ On the first recording, `WhisperCore` requests microphone access via `AVCaptureD
   :load-path "~/.emacs.d/site-lisp/emacs-whispr/lisp"  ; path to the cloned lisp/ directory
   :commands (whispr-dictate
              whispr-meeting
+             whispr-meeting-offline
+             whispr-meeting-online
              whispr-stop
              whispr-pause-or-resume
              whispr-transcribe-file
@@ -123,8 +126,12 @@ On the first recording, `WhisperCore` requests microphone access via `AVCaptureD
              whispr-meeting-rename-speaker)
   :custom
   ;; ASR engine: code fallback is "sensevoice"; V3 recommends "firered"
-  (whispr-engine "firered")            ; "sensevoice" / "firered" / "whisper"
+  (whispr-engine "firered")            ; "sensevoice" / "firered" / "whisper" / "apple"
   (whispr-meeting-engine "firered")
+
+  ;; V4: meeting scenes and far-field AGC (both code defaults are `auto`)
+  (whispr-meeting-default-scene 'auto) ; auto / offline / online
+  (whispr-farfield-agc 'auto)          ; auto / t / nil
   (whispr-language "zh")               ; "zh" / "en" / "auto"
 
   ;; V3 performance & memory control
@@ -157,6 +164,15 @@ On the first recording, `WhisperCore` requests microphone access via `AVCaptureD
   (global-set-key (kbd "C-c s") #'whispr-search))
 ```
 
+### V4 Dual Scene, Far-Field DSP & Hardware Alerts (`0.4.0`)
+
+- **Two Meeting Scenes**: `M-x whispr-meeting` starts recording with zero prompts; the scene comes from `whispr-meeting-default-scene` whose code default is `auto` (follows `whispr-meeting-system-audio`, 100% V3-compatible). `C-u M-x whispr-meeting` flips the scene for this session only, and `M-x whispr-meeting-offline` / `M-x whispr-meeting-online` start a specific scene explicitly. `offline` is a round-table far-field scene (single-mic, hard short-circuit of system audio capture, no menu-bar purple dot); `online` requests system audio per `whispr-meeting-system-audio`.
+- **Hot Far-Field Toggle**: `C-c C-f` (or `M-x whispr-toggle-farfield`) sends `set_options` to toggle far-field AGC in-flight: 0 ms effect, no device restart, no WAV truncation. `C-c C-a` (or `M-x whispr-meeting-switch-scene`) switches the scene; the system-audio channel change takes effect on the next start (it cannot be added/removed mid-recording).
+- **Two-Stage Far-Field DSP**: Stage-A 100 Hz 2nd-order Butterworth high-pass + slow noise-floor-tracking VAD side-chain pre-gain (weak far-field speech is lifted only above `set_options`-toggled `farfield_agc`), plus Stage-B utterance-level 150 ms × 11-tap symmetric Gaussian normalization with soft clipping (never clips, silence stays at 1.0×).
+- **Edge-Triggered Hardware Alerts**: the core's 500 ms hardware monitor emits `{"ev":"warning","code":...}` edges (`clamshell_mic_cut`, `hardware_zero_stream`, `voice_isolation_active`, `mic_stream_recovered`). `whispr-buffer` renders them as mode-line badges with `help-echo` remediation hints, deduplicates repeats, restores the level meter on recovery, and suppresses the generic silence watchdog while a concrete alert is active. With no active alert the mode-line string is byte-identical to V3.
+- **Apple SpeechAnalyzer (ANE) Engine**: `whispr-engine` accepts `"apple"` (macOS 26+, zero ONNX models). Locales are normalized and matched **exactly** against `SpeechTranscriber.installedLocales` (never prefix-matching `zh` onto `zh_TW`). Asset downloads run in the background and never block the IPC loop. Offline `transcribe_file` with `"apple"` transcribes a 60 s file end-to-end in under 3 s on macOS 27.3 (ANE).
+- **`whispr-doctor` V4 Section**: prints system/preferred mic mode, clamshell state, far-field status, `AVAudioSinkNode` RealtimeSafe support, Apple SpeechAnalyzer availability with installed offline locales (`zh_CN` / `en_US` / `yue_CN` ...), and the remediation path when the mic mode is `voice_isolation`.
+
 ### V3 Performance & Resource Control (`0.3.0`)
 
 - **Auto-Disconnect & Memory Release**: `whispr-idle-disconnect-seconds` (default `60`) disconnects the Unix socket 60 s after a session ends (when no offline transcription is active). The core daemon exits after 60 s with no connected clients, returning all ~2.2 GB of model RAM to macOS. The next command reconnects and relaunches `WhisperCore.app` automatically.
@@ -185,7 +201,11 @@ All user data lives under `~/.whispr/`:
 | Command | Description |
 | --- | --- |
 | `M-x whispr-dictate` | Start/stop dictation at point in the current buffer |
-| `M-x whispr-meeting` | Open `*Whispr: MM-DD HH:MM*` and start meeting transcription |
+| `M-x whispr-meeting` | Open `*Whispr: MM-DD HH:MM*` and start meeting transcription (zero prompts; `C-u` flips scene) |
+| `M-x whispr-meeting-offline` | Start an offline round-table meeting (far-field single mic, system audio short-circuited) |
+| `M-x whispr-meeting-online` | Start an online meeting (system audio per `whispr-meeting-system-audio`) |
+| `M-x whispr-toggle-farfield` | Hot-toggle far-field AGC via `set_options` (same as `C-c C-f`) |
+| `M-x whispr-meeting-switch-scene` | Switch meeting scene offline ↔ online (same as `C-c C-a`) |
 | `M-x whispr-stop` | Stop transcription and finalize/archive the session |
 | `M-x whispr-pause-or-resume` | Pause or resume capture (finalizes current utterance first) |
 | `M-x whispr-toggle-mute` | Hot-mute/unmute microphone |
@@ -216,6 +236,8 @@ All user data lives under `~/.whispr/`:
 | `C-c C-h` | Open history |
 | `RET` / `C-c C-o` | Play/stop segment audio |
 | `C-c C-r` | Rename speaker at point (and optionally enroll voiceprint) |
+| `C-c C-f` | Hot-toggle far-field AGC (`set_options`, 0 ms) |
+| `C-c C-a` | Switch meeting scene offline ↔ online |
 
 ---
 
@@ -230,6 +252,7 @@ emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-buffer.el -f ert-run-test
 emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-storage-summary.el -f ert-run-tests-batch-and-exit
 emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-v2.el -f ert-run-tests-batch-and-exit
 emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-v3.el -f ert-run-tests-batch-and-exit
+emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-v4.el -f ert-run-tests-batch-and-exit
 
 # Strict byte-compilation (0 warnings)
 emacs --batch -L lisp --eval '(setq byte-compile-error-on-warn t)' -f batch-byte-compile lisp/*.el
@@ -257,7 +280,7 @@ emacs-whispr/
 │   ├── whispr.el           Entry point & interactive commands
 │   ├── whispr-ipc.el       Helper launcher & NDJSON IPC client
 │   ├── whispr-buffer.el    Live partial/final rendering & level meters
-│   ├── whispr-meeting.el   Meeting buffer, audio playback, export formatting
+│   ├── whispr-meeting.el   Meeting buffer, scene commands, audio playback, export
 │   ├── whispr-storage.el   SQLite + FTS5 persistence
 │   ├── whispr-summary.el   Async SSE streaming AI summaries
 │   ├── whispr-refine.el    Optional async micro-batch LLM refinement
