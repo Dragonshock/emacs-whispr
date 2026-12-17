@@ -417,6 +417,60 @@ static void test_stage_a_vad_pregain(void)
     CHECK(whispr_farfield_noise_floor(NULL) == 0.0f);
 }
 
+/*
+ * [2b] 底噪快上爬的“连续计数复位”。
+ *
+ * 场景（R4 修的那个窄条件）：3 块高过零率噪样（run 累到 3）→ 1 块大声语音
+ * → 1 块耳语。修复前大声块既不加也不清 run，耳语块仍看到 run>=3，直接走
+ * 1.5 s 快 tau，单块就把底噪顶到 +15% 封顶，多来几次唤醒增益就被自己关掉。
+ * 修复后大声块把 run 清零，耳语块只能从 1 重新数、走 12 s 慢 tau。
+ */
+static void test_stage_a_zcr_run_reset(void)
+{
+    printf("[2b] 底噪上爬的连续 ZCR 计数复位（大声块打断序列）\n");
+    const int fs = WHISPR_SAMPLE_RATE;
+    const size_t blk = WHISPR_FRAME_SAMPLES;
+    float in[WHISPR_FRAME_SAMPLES];
+    float out[WHISPR_FRAME_SAMPLES];
+
+    whispr_farfield_dsp_t dsp;
+    whispr_farfield_dsp_init(&dsp, fs);
+
+    /* 1) 三块噪样：rms ≈0.010（< nf*4 = 0.024），过零率 ≈0.5 → 计数累到 3 */
+    for (int i = 0; i < WHISPR_FARFIELD_NOISE_ZCR_RUN; i++) {
+        for (size_t k = 0; k < blk; k++) {
+            in[k] = white_noise() * 0.010f * 1.732f;
+        }
+        whispr_farfield_vad_pregain(&dsp, in, out, blk);
+    }
+    printf("    3 块噪样后 zcr_high_run=%d（期望 %d）\n",
+           dsp.zcr_high_run, WHISPR_FARFIELD_NOISE_ZCR_RUN);
+    CHECK_EQ_INT(dsp.zcr_high_run, WHISPR_FARFIELD_NOISE_ZCR_RUN);
+
+    /* 2) 一块大声语音：rms ≈0.060 >= nf*4 → 计数必须清零 */
+    for (size_t k = 0; k < blk; k++) {
+        in[k] = (float)(0.085 * sin(2.0 * 3.14159265358979323846 * 300.0
+                                    * (double)k / (double)fs));
+    }
+    whispr_farfield_vad_pregain(&dsp, in, out, blk);
+    printf("    大声语音块后 zcr_high_run=%d（期望 0）\n", dsp.zcr_high_run);
+    CHECK_EQ_INT(dsp.zcr_high_run, 0);
+
+    /* 3) 紧接一块耳语（高 ZCR）：只能回到 1，仍走慢 tau */
+    const float nf_before = whispr_farfield_noise_floor(&dsp);
+    for (size_t k = 0; k < blk; k++) {
+        in[k] = white_noise() * 0.010f * 1.732f;
+    }
+    whispr_farfield_vad_pregain(&dsp, in, out, blk);
+    const float nf_after = whispr_farfield_noise_floor(&dsp);
+    printf("    耳语块后 zcr_high_run=%d，底噪 %.5f -> %.5f\n",
+           dsp.zcr_high_run, nf_before, nf_after);
+    CHECK_EQ_INT(dsp.zcr_high_run, 1);
+    /* 慢 tau（12 s）下一块的涨幅远小于快 tau；再叠加 15% 单块封顶 */
+    CHECK(nf_after <= nf_before * (1.0f + WHISPR_FARFIELD_NOISE_RISE_MAX_FRAC) + 1e-6f);
+    CHECK(nf_after > nf_before);
+}
+
 /* ============ 3. Stage-B 句末对称高斯窗动态音量均衡 ============ */
 
 /*
@@ -784,6 +838,7 @@ int main(void)
     test_types_v4();
     test_stage_a_hpf();
     test_stage_a_vad_pregain();
+    test_stage_a_zcr_run_reset();
     test_stage_b_normalize();
     test_platform();
 

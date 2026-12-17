@@ -13,6 +13,17 @@
 #   * 每条用例跑 --runs 次（默认 2），取**最差一次**（有效最少 / 伪影最多）
 #     作为上报证据。
 #
+# 失败模式（**不允许静默跳过**：换台机器就“恒真”的门禁没有意义）
+#   * 源录音 `20261217_084431.wav` 不存在        → FAIL（打印缺失路径）
+#   * 历史录音 `20261215_*.wav` 不存在           → FAIL（打印缺失路径）
+#   * 65 s / 60 s 远场最差一轮：有效 < 7 或伪影 > 0 → FAIL
+#   * 30 s 静音/底噪切片 finals != 0             → FAIL
+#   * 历史录音低于基线（有效 final / 总数）        → FAIL
+#       102114（中文会议 408.5 s）：基线 55 finals / 53 valid
+#       223505（英文演讲 224.6 s）：基线 26 finals / 26 valid
+#     （基线取自 V4-5 R3 的两次最差实测；DSP 改动后若确实变好，请连同基线
+#      一起更新并写明理由，不允许只降门槛。）
+#
 # 用法：
 #   bash scripts/gate-v4-farfield.sh [--build-dir DIR] [--runs N]
 #
@@ -99,15 +110,37 @@ if [[ -r "${SRC}" ]]; then
     fi
   done
 else
-  log "跳过远场切片：找不到 ${SRC}"
+  echo "  ✗ 找不到源录音：${SRC}" >&2
+  echo "    门禁不允许静默跳过（换机器就恒真）。请设置 WHISPR_AUDIO_DIR 指向真实录音目录。" >&2
+  FAIL=1
 fi
 
-log "历史录音不退化（各跑两遍，与 farfield=false 对照）"
-for pair in "20261215_102114.wav:zh" "20261215_223505.wav:en"; do
-  wav="${AUDIO_DIR}/${pair%%:*}"; lang="${pair##*:}"
-  [[ -r "${wav}" ]] || { log "跳过 $(basename "${wav}")（音频不存在）"; continue; }
-  for _ in 1 2; do measure "${wav}" true "${lang}"; done
-  for _ in 1 2; do measure "${wav}" false "${lang}"; done
+log "历史录音不退化（V4-5 R3 基线；低于基线即 FAIL）"
+# check_history <wav> <lang> <baseline_finals> <baseline_valid>
+check_history() {
+  local wav="$1" lang="$2" base_f="$3" base_v="$4"
+  local worst_f=9999 worst_v=9999
+  for _ in $(seq 1 "${RUNS}"); do
+    measure "${wav}" true "${lang}"
+    (( M_FINALS < worst_f )) && worst_f="${M_FINALS}"
+    (( M_VALID < worst_v )) && worst_v="${M_VALID}"
+  done
+  echo "  → $(basename "${wav}") farfield=true 最差：finals=${worst_f} valid=${worst_v}（基线 finals=${base_f} valid=${base_v}）"
+  for _ in $(seq 1 "${RUNS}"); do measure "${wav}" false "${lang}"; done
+  if (( worst_f < base_f || worst_v < base_v )); then
+    echo "  ✗ $(basename "${wav}") 低于基线（finals ${worst_f}<${base_f} 或 valid ${worst_v}<${base_v}）" >&2
+    FAIL=1
+  fi
+}
+for pair in "20261215_102114.wav:zh:55:53" "20261215_223505.wav:en:26:26"; do
+  IFS=: read -r name lang base_f base_v <<< "${pair}"
+  wav="${AUDIO_DIR}/${name}"
+  if [[ ! -r "${wav}" ]]; then
+    echo "  ✗ 找不到历史录音：${wav}（门禁不允许跳过）" >&2
+    FAIL=1
+    continue
+  fi
+  check_history "${wav}" "${lang}" "${base_f}" "${base_v}"
 done
 
 if [[ "${FAIL}" -ne 0 ]]; then

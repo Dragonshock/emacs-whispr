@@ -229,8 +229,19 @@ static void noise_track_update(whispr_farfield_dsp_t *dsp, float rms, float zcr,
         tau    = (dsp->zcr_high_run >= WHISPR_FARFIELD_NOISE_ZCR_RUN)
                      ? WHISPR_FARFIELD_NOISE_RISE_FAST_SEC
                      : WHISPR_FARFIELD_NOISE_RISE_SEC;
+    } else {
+        /*
+         * 明显高于底噪 4 倍 = 大声语音：**不更新底噪**（否则说 2 秒话就把
+         * 底噪抬到语音电平），并且要把“高过零率连续计数”复位。
+         *
+         * V4-5 R4：这个复位不能省 —— 计数原来只在“允许上爬”的分支里维护，
+         * 大声块既不增加也不清零，于是「3 块噪样 → 1 块大声语音 → 1 块耳语」
+         * 里那块耳语仍会看到 run>=3 而走 1.5 s 快 tau，单块就把底噪顶到
+         * +15% 封顶、连续几次就把唤醒增益关掉。大声语音必须打断这个序列。
+         */
+        dsp->zcr_high_run = 0;
     }
-    /* 明显高于底噪（就是语音）：不更新，否则说 2 秒话就把底噪抬到语音电平 */
+
     if (update) {
         float next = nf + (rms - nf) * block_coeff(n, tau, sr);
         if (next > nf) {
