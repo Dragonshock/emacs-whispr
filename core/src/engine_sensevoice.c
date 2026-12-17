@@ -363,6 +363,11 @@ whispr_asr_engine_t *whispr_asr_engine_create(whispr_engine_t kind)
 #endif
     case WHISPR_ENGINE_FIRERED:
         return whispr_engine_firered_create();
+    case WHISPR_ENGINE_APPLE:
+        /* V4：Apple SpeechAnalyzer（ANE）。WHISPR_HAS_APPLE_SPEECH=0 时
+         * apple_init 会返回 MODEL_LOAD 并带可读原因，这里照样返回引擎对象
+         * （而不是 NULL），让上层能拿到 whispr_engine_apple_last_error()。 */
+        return whispr_engine_apple_create();
     }
     return NULL;
 }

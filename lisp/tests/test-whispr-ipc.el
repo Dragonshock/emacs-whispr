@@ -161,7 +161,14 @@
       (should (equal (plist-get reply :proto) 1))
       (should (stringp (plist-get reply :version)))
       (should (not (string-empty-p (plist-get reply :version))))
-      (should (equal (plist-get reply :engines) '("firered" "sensevoice" "whisper")))
+      ;; V4 起 hello 的 engines 在基线三引擎之后可能追加运行期可用的 "apple"
+      ;; （macOS 26+ 且 SpeechTranscriber 可用），因此这里校验：基线三引擎按
+      ;; 原顺序占前三位，其余只允许已知引擎名 —— 而不是把整张表写死。
+      (let ((engines (plist-get reply :engines)))
+        (should (listp engines))
+        (should (equal (seq-take engines 3) '("firered" "sensevoice" "whisper")))
+        (dolist (name engines)
+          (should (member name '("firered" "sensevoice" "whisper" "apple")))))
       (let ((permissions (plist-get reply :permissions)))
         (should (listp permissions))
         (should (member (plist-get permissions :mic)

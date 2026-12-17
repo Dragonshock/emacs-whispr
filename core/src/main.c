@@ -37,6 +37,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "apple_speech_bridge.h"
 #include "asr_engine.h"
 #include "audio_capture.h"
 #include "audio_mic.h"
@@ -113,15 +114,17 @@ typedef struct {
     whispr_config_t      cfg;
 
     /*
-     * 引擎缓存：按 kind 懒加载并缓存三个引擎实例。
-     * 模型加载很贵（SenseVoice 237 MB / Whisper 几百 MB / FireRedASR-2 ~1.2 GB），
-     * 所以进程内只加载一次；切 engine 只改 s->asr 指向，不重建另一个。
-     *   idx 0 = sensevoice, idx 1 = whisper, idx 2 = firered。
+     * 引擎缓存：按 kind 懒加载并缓存引擎实例（V4 起 4 槽位）。
+     * 模型加载很贵（SenseVoice 237 MB / Whisper 几百 MB / FireRedASR-2 ~1.2 GB /
+     * apple 0 MB），所以进程内只加载一次；切 engine 只改 s->asr 指向。
+     *   idx 0 = sensevoice, idx 1 = whisper, idx 2 = firered, idx 3 = apple。
+     * 仍然坚持**单槽位驻留**：切到 "apple" 时会先销毁 firered（连同
+     * online_preview），瞬间归还 ~1.5 GB ONNX 内存。
      *   asr_failed 只记录上一次加载失败（诊断/日志用）：失败不缓存成“永久失败”，
      *   下一条命令仍会重试（用户可能刚跑完 fetch-models.sh）。
      */
-    whispr_asr_engine_t *asr_cache[3];
-    bool                 asr_failed[3];
+    whispr_asr_engine_t *asr_cache[WHISPR_ENGINE_COUNT];
+    bool                 asr_failed[WHISPR_ENGINE_COUNT];
     whispr_asr_engine_t *asr;       /* 当前引擎 = asr_cache[idx]，可能为 NULL */
     /*
      * V2-3 真流式预览器（480 ms Zipformer）：engine == "firered" 时懒加载，
@@ -433,6 +436,7 @@ static int engine_index(whispr_engine_t kind)
     switch (kind) {
     case WHISPR_ENGINE_WHISPER:  return 1;
     case WHISPR_ENGINE_FIRERED:  return 2;
+    case WHISPR_ENGINE_APPLE:    return 3;
     case WHISPR_ENGINE_SENSEVOICE:
     default:                     return 0;
     }
@@ -443,6 +447,7 @@ static const char *engine_name(whispr_engine_t kind)
     switch (kind) {
     case WHISPR_ENGINE_WHISPER: return "whisper";
     case WHISPR_ENGINE_FIRERED: return "firered";
+    case WHISPR_ENGINE_APPLE:   return "apple";
     case WHISPR_ENGINE_SENSEVOICE:
     default:                     return "sensevoice";
     }
@@ -451,6 +456,15 @@ static const char *engine_name(whispr_engine_t kind)
 /* 模型加载失败时给用户看的提示（区分“没编进来”与“没下载模型”） */
 static const char *engine_load_hint(whispr_engine_t kind)
 {
+    if (kind == WHISPR_ENGINE_APPLE) {
+        /* 透传桥接层的可读资产下载 / 不支持原因 */
+        const char *why = whispr_engine_apple_last_error();
+        if (why != NULL && why[0] != '\0') {
+            return why;
+        }
+        return "Apple SpeechAnalyzer 不可用（需要 macOS 26+ 且语种离线模型已安装；"
+               "首次选择该引擎会自动在后台下载，稍后重试即可）";
+    }
     if (kind == WHISPR_ENGINE_FIRERED) {
         return "FireRedASR-2 模型加载失败（检查 ~/.whispr/models/firered-asr2/，"
                "可运行 scripts/fetch-models.sh --firered --punct）";
@@ -535,7 +549,7 @@ static whispr_error_t session_ensure_asr(whispr_session_t *s)
     int idx = engine_index(s->cfg.engine);
 
     if (s->asr_cache[idx] != NULL) {
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < WHISPR_ENGINE_COUNT; i++) {
             if (i != idx && s->asr_cache[i] != NULL) {
                 session_destroy_asr_slot(s, i);
             }
@@ -553,7 +567,7 @@ static whispr_error_t session_ensure_asr(whispr_session_t *s)
     }
 
     /* 加载新引擎前，先清掉其它槽位里已加载的旧主引擎，保证单槽位驻留 */
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < WHISPR_ENGINE_COUNT; i++) {
         if (i != idx && s->asr_cache[i] != NULL) {
             session_destroy_asr_slot(s, i);
         }
@@ -638,7 +652,7 @@ static whispr_diarizer_t *session_ensure_diarizer(whispr_session_t *s)
 /* 进程退出时释放所有已加载的模型（空闲回收 / shutdown 共用） */
 static void session_release_engines(whispr_session_t *s)
 {
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < WHISPR_ENGINE_COUNT; i++) {
         session_destroy_asr_slot(s, i);
     }
     session_drop_online_preview(s);
@@ -922,12 +936,20 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
     yyjson_mut_obj_add_int(doc, root, "proto", WHISPR_PROTO_VERSION);
     yyjson_mut_obj_add_str(doc, root, "version", WHISPR_VERSION);
 
+    /* V4：Apple SpeechAnalyzer（ANE）是否可用决定了 "apple" 是否出现在
+     * engines 里；运行期判定（macOS 26+ 且 SpeechTranscriber 可用），
+     * 与编译期 WHISPR_HAS_APPLE_SPEECH 的 stub 双保险。 */
+    const bool apple_ready = whispr_apple_is_available() == 1;
+
     yyjson_mut_val *engines = yyjson_mut_arr(doc);
     yyjson_mut_arr_add_str(doc, engines, "firered");
     yyjson_mut_arr_add_str(doc, engines, "sensevoice");
 #if defined(WHISPR_HAS_WHISPER_CPP) && WHISPR_HAS_WHISPER_CPP
     yyjson_mut_arr_add_str(doc, engines, "whisper");
 #endif
+    if (apple_ready) {
+        yyjson_mut_arr_add_str(doc, engines, "apple");
+    }
     yyjson_mut_obj_add_val(doc, root, "engines", engines);
 
     /* 每个引擎模型是否已加载（懒加载后可能只加载了其中一个） */
@@ -935,6 +957,7 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
     yyjson_mut_obj_add_bool(doc, loaded, "firered", s->asr_cache[2] != NULL);
     yyjson_mut_obj_add_bool(doc, loaded, "sensevoice", s->asr_cache[0] != NULL);
     yyjson_mut_obj_add_bool(doc, loaded, "whisper", s->asr_cache[1] != NULL);
+    yyjson_mut_obj_add_bool(doc, loaded, "apple", s->asr_cache[3] != NULL);
     yyjson_mut_obj_add_val(doc, root, "engines_loaded", loaded);
 
     /* 上次加载失败的引擎（Emacs 的 doctor 可以据此提示跑 fetch-models.sh） */
@@ -942,6 +965,7 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
     yyjson_mut_obj_add_bool(doc, failed, "firered", s->asr_failed[2]);
     yyjson_mut_obj_add_bool(doc, failed, "sensevoice", s->asr_failed[0]);
     yyjson_mut_obj_add_bool(doc, failed, "whisper", s->asr_failed[1]);
+    yyjson_mut_obj_add_bool(doc, failed, "apple", s->asr_failed[3]);
     yyjson_mut_obj_add_val(doc, root, "engines_failed", failed);
 
     yyjson_mut_obj_add_bool(doc, root, "running", s->running);
@@ -970,6 +994,32 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
     yyjson_mut_obj_add_bool(doc, root, "voice_processing", s->cfg.voice_processing);
     yyjson_mut_obj_add_bool(doc, root, "realtime_safe_sink_node",
                             whispr_mac_has_realtime_safe_sink_node());
+
+    /* ---- V4：Apple SpeechAnalyzer（ANE）离线语种资产详情 ----
+     * apple_speech 直接内嵌桥接层返回的规范化 JSON 对象（installed_locales /
+     * zh_cn_status / en_us_status / yue_cn_status），失败时给一个最小合法对象，
+     * 保证客户端拿到的永远是合法 JSON。 */
+    yyjson_mut_obj_add_bool(doc, root, "apple_speech_ready", apple_ready);
+    char apple_assets[8192];
+    apple_assets[0] = '\0';
+    if (whispr_apple_query_assets_json(apple_assets, sizeof(apple_assets)) <= 0
+        || apple_assets[0] != '{') {
+        snprintf(apple_assets, sizeof(apple_assets),
+                 "{\"available\":%s,\"installed_locales\":[],"
+                 "\"zh_cn_status\":\"unknown\",\"en_us_status\":\"unknown\","
+                 "\"yue_cn_status\":\"unknown\"}",
+                 apple_ready ? "true" : "false");
+    }
+    /* 只有能解析成 JSON 对象才内嵌，避免把坏字符串写进 NDJSON 把整条 hello 打死 */
+    yyjson_doc *apple_doc = yyjson_read(apple_assets, strlen(apple_assets), 0);
+    if (apple_doc != NULL
+        && yyjson_is_obj(yyjson_doc_get_root(apple_doc))) {
+        yyjson_mut_obj_add_val(doc, root, "apple_speech",
+                               yyjson_mut_raw(doc, apple_assets));
+    }
+    if (apple_doc != NULL) {
+        yyjson_doc_free(apple_doc);
+    }
 
     if (whispr_ipc_send_doc(client, doc) != WHISPR_OK) {
         /* 连接已坏，调用方会在事件循环里回收 */
@@ -1347,6 +1397,8 @@ static void apply_start_options(whispr_session_t *s, const whispr_ipc_request_t 
             s->cfg.engine = WHISPR_ENGINE_SENSEVOICE;
         } else if (strcmp(value, "firered") == 0) {
             s->cfg.engine = WHISPR_ENGINE_FIRERED;
+        } else if (strcmp(value, "apple") == 0) {
+            s->cfg.engine = WHISPR_ENGINE_APPLE;
         }
     }
 
@@ -1964,6 +2016,13 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
         yyjson_mut_obj_add_real(doc, root, "last_end",
                                 (double)last_end_ms / 1000.0);
         yyjson_mut_obj_add_bool(doc, root, "farfield_agc", tf_farfield);
+        /* V4：Apple 引擎把可读的资产下载 / 报错原因透传给客户端 */
+        if (s->cfg.engine == WHISPR_ENGINE_APPLE) {
+            const char *why = whispr_engine_apple_last_error();
+            if (why != NULL && why[0] != '\0') {
+                yyjson_mut_obj_add_str(doc, root, "engine_error", why);
+            }
+        }
         (void)whispr_ipc_send_doc(client, doc);
         yyjson_mut_doc_free(doc);
     }

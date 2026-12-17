@@ -175,13 +175,18 @@ has_rpath() {
   rpaths_of "$1" | grep -qxF "$2"
 }
 
-# 删掉所有绝对路径的 LC_RPATH（构建目录残留），只保留 @executable_path / @loader_path 形式
+# 删掉所有绝对路径的 LC_RPATH（构建目录残留），只保留
+#   * @executable_path / @loader_path 形式（包内相对查找）；
+#   * /usr/lib/swift —— macOS 系统固定的 Swift 并发运行时目录（V4-3 起 Swift
+#     静态库需要它解析 libswiftCore / libswift_Concurrency），与 /usr/lib 下其它
+#     系统库一样属于“系统路径”，不是构建机残留。
 strip_absolute_rpaths() {
   local f="$1" rp
   while IFS= read -r rp; do
     [[ -z "${rp}" ]] && continue
     case "${rp}" in
-      @*) ;;                                   # 相对形式，保留
+      @*)            ;;                       # 相对形式，保留
+      /usr/lib/swift) ;;                      # 系统 Swift 运行时，保留
       *)  install_name_tool -delete_rpath "${rp}" "${f}" 2>/dev/null || true ;;
     esac
   done < <(rpaths_of "${f}")
@@ -323,15 +328,18 @@ codesign -d --entitlements :- "${STAGED_BUNDLE}" 2>/dev/null | grep -q "audio-in
 
 # ---------------------------------------------------------------- 6. 自包含性断言
 # 只允许三类依赖路径：包内相对的 @rpath/@executable_path 形式、
-# /System/ 与 /usr/lib/（macOS 系统库）。其余任何绝对路径（构建目录、
-# third_party、/opt/homebrew、/nix/store …）都视为不自包含。
+# /System/ 与 /usr/lib/（macOS 系统库），以及 /usr/lib/swift 这条系统 Swift
+# 运行时 rpath。其余任何绝对路径（构建目录、third_party、/opt/homebrew、
+# toolchain、/nix/store …）都视为不自包含。
 log "otool -L 自包含性检查"
 LEAK=0
 check_leaks() {
   local f="$1" bad badextra
   bad="$(otool -L "${f}" | tail -n +2 | awk '{print $1}' \
         | grep -vE '^@|^/System/|^/usr/lib/' || true)"
-  badextra="$(rpaths_of "${f}" | grep -vE '^@' || true)"
+  # rpath 白名单：@… 相对形式 + /usr/lib/swift（系统 Swift 运行时，固定路径，
+  # 不随构建机变化；Xcode toolchain 下的 …/lib/swift/macosx 不在白名单内）。
+  badextra="$(rpaths_of "${f}" | grep -vE '^@|^/usr/lib/swift$' || true)"
   if [[ -n "${bad}" || -n "${badextra}" ]]; then
     printf '%s  LEAK %s %s\n' "${C_RED}" "${C_RESET}" "${f}" >&2
     [[ -n "${bad}" ]]      && printf '       依赖: %s\n' "${bad}" >&2

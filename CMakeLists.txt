@@ -19,7 +19,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(emacs-whispr
-        VERSION 0.3.0
+        VERSION 0.4.0
         DESCRIPTION "emacs-whispr native realtime speech-to-text core"
         LANGUAGES C CXX OBJC)
 
@@ -66,7 +66,11 @@ endif()
 
 # --------------------------------------------------------------- 项目选项
 option(WHISPR_ENABLE_ASAN "开启 AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
+option(WHISPR_ENABLE_APPLE_SPEECH "在 macOS 26+ SDK 上启用 Apple SpeechAnalyzer ANE 引擎" ON)
 option(WHISPR_BUILD_TESTS "构建 core/tests 下的离线单测" ON)
+# 单个 CTest 用例的硬超时（秒）。既覆盖正常加载 1.2 GB ONNX 模型的最慢用例，
+# 又保证任何“挂死”都会在有限时长内变成 FAIL 而不是让门禁卡住。
+set(WHISPR_TEST_TIMEOUT_SEC 900 CACHE STRING "单个 CTest 用例的硬超时（秒）")
 option(WHISPR_WERROR "把编译警告视为错误" OFF)
 
 # --------------------------------------------------------------- 依赖存在性检查
@@ -111,14 +115,26 @@ if(_missing)
 endif()
 
 # --------------------------------------------------------------- 编译选项
-add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+# **关键：所有 Clang 专属选项都必须用 $<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>
+# 包起来。** 一旦启用 Swift（WHISPR_ENABLE_APPLE_SPEECH=ON），add_compile_options
+# 会把选项原样交给 swiftc，而 swiftc 完全不认识 -Wall / -Wno-unused-parameter /
+# -Werror / -O0 -g3 / -fsanitize=address,undefined 里的 Clang 语法（直接报
+# "unknown argument" 编译失败）。Swift 侧需要的 ASan 开关单独映射。
+set(_whispr_clang_langs "$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>")
+
+add_compile_options(
+    $<${_whispr_clang_langs}:-Wall>
+    $<${_whispr_clang_langs}:-Wextra>
+    $<${_whispr_clang_langs}:-Wno-unused-parameter>
+    $<${_whispr_clang_langs}:-Wno-missing-field-initializers>)
 
 if(WHISPR_WERROR)
-    add_compile_options(-Werror)
+    add_compile_options($<${_whispr_clang_langs}:-Werror>)
 endif()
 
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    add_compile_options(-O0 -g3)
+    add_compile_options($<${_whispr_clang_langs}:-O0>
+                        $<${_whispr_clang_langs}:-g3>)
 endif()
 
 # Objective-C 一律启用 ARC（M0-B 起的 audio_sys_mac.m 依赖它）
@@ -126,8 +142,53 @@ add_compile_options($<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
 
 if(WHISPR_ENABLE_ASAN)
     message(STATUS "WHISPR_ENABLE_ASAN=ON -> -fsanitize=address,undefined")
-    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
+    add_compile_options(
+        $<${_whispr_clang_langs}:-fsanitize=address,undefined>
+        $<${_whispr_clang_langs}:-fno-omit-frame-pointer>
+        $<${_whispr_clang_langs}:-fno-sanitize-recover=undefined>)
     add_link_options(-fsanitize=address,undefined)
+endif()
+
+# ------------------------------------------------- Swift / Apple Speech 探测
+# 第 4 引擎 "apple" 需要 macOS 26+ 的 Speech.framework Swift 接口
+# （SpeechAnalyzer / SpeechTranscriber / AssetInventory），因此：
+#   * 部署目标保持 14.0 不变（Swift 侧全部 @available(macOS 26.0, *) 守卫）；
+#   * 只有 swiftc + SDK >= 26 同时满足时才 enable_language(Swift)，
+#     老 SDK 上自动降级为 WHISPR_HAS_APPLE_SPEECH=0，零破坏编译。
+set(WHISPR_HAS_APPLE_SPEECH 0)
+
+if(WHISPR_ENABLE_APPLE_SPEECH AND APPLE)
+    find_program(WHISPR_SWIFTC NAMES swiftc)
+    execute_process(COMMAND xcrun --show-sdk-version
+                    OUTPUT_VARIABLE _whispr_sdk_version
+                    OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET)
+    if(NOT _whispr_sdk_version)
+        set(_whispr_sdk_version "0")
+    endif()
+    # SDK 版本主号（"27.3" -> "27"）：>= 26 才有 SpeechAnalyzer Swift 接口
+    string(REGEX MATCH "^[0-9]+" _whispr_sdk_major "${_whispr_sdk_version}")
+
+    if(WHISPR_SWIFTC AND _whispr_sdk_major GREATER_EQUAL 26)
+        enable_language(Swift)
+        set(WHISPR_HAS_APPLE_SPEECH 1)
+
+        # 只记录 swiftc 路径用于日志；刻意不推导、不注入 toolchain 的
+        # lib/swift/macosx 链接目录（那会变成交付物里的绝对 LC_RPATH）。
+        execute_process(COMMAND xcrun --toolchain default --find swiftc
+                        OUTPUT_VARIABLE _whispr_xcrun_swiftc
+                        OUTPUT_STRIP_TRAILING_WHITESPACE
+                        ERROR_QUIET)
+        if(NOT _whispr_xcrun_swiftc)
+            set(_whispr_xcrun_swiftc "${WHISPR_SWIFTC}")
+        endif()
+
+        message(STATUS "Apple SpeechAnalyzer : ON（swiftc=${_whispr_xcrun_swiftc}, SDK=${_whispr_sdk_version}）")
+    else()
+        message(STATUS "Apple SpeechAnalyzer : OFF（swiftc=${WHISPR_SWIFTC}, SDK=${_whispr_sdk_version} < 26）")
+    endif()
+else()
+    message(STATUS "Apple SpeechAnalyzer : OFF（WHISPR_ENABLE_APPLE_SPEECH=OFF 或非 Apple 平台）")
 endif()
 
 # --------------------------------------------------------------- 核心静态库
@@ -155,6 +216,14 @@ add_library(whispr_core STATIC
     ${WHISPR_CORE_SOURCES}
     ${WHISPR_YYJSON_DIR}/yyjson.c)
 
+# **链接/归档语言必须是 C。** whispr_core 链接了 Swift 静态库
+# whispr_apple_speech，若不锁定，CMake 会把 libwhispr_core.a 的归档步骤交给
+# swift-driver（Swift_STATIC_LIBRARY_LINKER），于是 PUBLIC 的 C 宏
+# （-DWHISPR_SAMPLE_RATE=16000 等）被喂给 swiftc，每个都刷一条
+# “conditional compilation flags do not have values in Swift”警告。
+# 纯 C 源文件就应该用 libtool 归档。
+set_target_properties(whispr_core PROPERTIES LINKER_LANGUAGE C)
+
 target_include_directories(whispr_core PUBLIC
     ${WHISPR_ROOT}/core/include
     ${WHISPR_YYJSON_DIR}
@@ -168,9 +237,67 @@ target_compile_definitions(whispr_core PUBLIC
     WHISPR_SAMPLE_RATE=16000
     _DARWIN_C_SOURCE)
 
+# ------------------------------------------------- 第 4 引擎：Swift 独立静态库
+# 把 Swift 桥接完全隔离在独立静态库里：
+#   * 只编 core/src/apple_speech_bridge.swift，绝不把 -DWHISPR_PROTO_VERSION=1
+#     等 C 宏、-I 路径或 Clang 警告选项泄漏给 swiftc；
+#   * 只对 whispr_core PRIVATE 链接，whisper-core 与 core/tests/test_* 通过
+#     whispr_core 的链接接口自动拿到 Swift 运行时的解析信息；
+#   * 弱链接 Speech.framework（部署目标 14.0 上老系统照样能启动）并加
+#     /usr/lib/swift rpath（系统固定路径，install-helper 白名单放行）。
+if(WHISPR_HAS_APPLE_SPEECH)
+    add_library(whispr_apple_speech STATIC
+        ${WHISPR_ROOT}/core/src/apple_speech_bridge.swift)
+
+    set_target_properties(whispr_apple_speech PROPERTIES
+        OUTPUT_NAME "whispr_apple_speech")
+
+    # **Swift 侧必须显式带部署目标。** CMake 的 Swift 规则不会把
+    # CMAKE_OSX_DEPLOYMENT_TARGET 自动翻译成 -target，swiftc 于是按宿主机
+    # 版本（实测 macOS 27.3）编出的 .o 里记的是 minos=27.3；随后每个 C 目标
+    # 以 14.0 链接时都会报 “built for newer 'macOS' version (27.3)”。
+    # 显式写 -target 后 Swift 对象与 C 对象的最低系统版本一致（14.0）。
+    target_compile_options(whispr_apple_speech PRIVATE
+        "$<$<COMPILE_LANGUAGE:Swift>:-target;${CMAKE_OSX_ARCHITECTURES}-apple-macos${CMAKE_OSX_DEPLOYMENT_TARGET}>")
+
+    # 刻意**不**把 toolchain 的 lib/swift/macosx 加进链接目录：CMake 会把它变成
+    # 下游可执行文件里的一条绝对 LC_RPATH（/Applications/Xcode.app/…），而这
+    # 正是交付物要排除的构建机路径。Swift 运行时的 autolink 条目由 SDK 里的
+    # stub（MacOSX.sdk/usr/lib/swift）解析，运行期再走下面这条系统 rpath。
+
+    target_link_options(whispr_apple_speech INTERFACE
+        "-Wl,-weak_framework,Speech"
+        "-Wl,-rpath,/usr/lib/swift")
+
+    if(WHISPR_ENABLE_ASAN)
+        # swiftc 只认 -sanitize=address（不认 -fsanitize=address,undefined）
+        target_compile_options(whispr_apple_speech PRIVATE
+            $<$<COMPILE_LANGUAGE:Swift>:-sanitize=address>)
+        # -sanitize=address 是 Swift 驱动的私有语法，clang 不认识。下游可执行
+        # 文件一律用 C 驱动链接（-fsanitize=address,undefined 由全局
+        # add_link_options 给出），所以这条只能对真正的 Swift 链接步骤生效。
+        target_link_options(whispr_apple_speech INTERFACE
+            "$<$<LINK_LANG_AND_ID:Swift,AppleClang>:-sanitize=address>")
+    endif()
+
+    target_link_libraries(whispr_core PRIVATE whispr_apple_speech)
+
+    target_compile_definitions(whispr_core PUBLIC
+        WHISPR_HAS_APPLE_SPEECH=1)
+else()
+    # stub（core/src/apple_speech_bridge_stub.c）随 glob 编进 whispr_core
+    target_compile_definitions(whispr_core PUBLIC
+        WHISPR_HAS_APPLE_SPEECH=0)
+endif()
+
 add_executable(whisper-core ${WHISPR_ENTRY_SOURCE})
 
+# 链接语言**必须是 C**：一旦 CMake 把 Swift 当成链接驱动（因为链了 Swift
+# 静态库），它会把 -D/-I 与环境里的 C 宏重新喂给 swiftc，并让 -Wl,xxx 变成
+# "unknown argument"。C 驱动 + 纯 C 源文件才是正确组合；Swift 运行时的
+# autolink（libswiftCore / libswift_Concurrency）由 clang 正常解析。
 set_target_properties(whisper-core PROPERTIES
+    LINKER_LANGUAGE C
     OUTPUT_NAME "whisper-core"
     # 保证 ./build/whisper-core 能直接跑（找到 third_party 里的 sherpa dylib）
     BUILD_RPATH "${WHISPR_SHERPA_LIBDIR}"
@@ -301,8 +428,14 @@ if(WHISPR_BUILD_TESTS AND EXISTS ${WHISPR_ROOT}/core/tests)
             whispr_core
             ${WHISPR_SYSTEM_FRAMEWORKS})
         set_target_properties(${_test_name} PROPERTIES
+            LINKER_LANGUAGE C          # 同上：链了 Swift 静态库也保持 clang 驱动
             BUILD_RPATH "${WHISPR_SHERPA_LIBDIR}")
         add_test(NAME ${_test_name} COMMAND ${_test_name})
+        # **每个单测都带硬超时。** 单测内部含有起子进程 / 等 ANE 转写的同步
+        # 等待，任何一处回归成无界阻塞时，CTest 必须能在有限时长内失败退出，
+        # 而不是让门禁永久挂住（V4-3 曾出现父进程卡 wait4 的收尾竞态）。
+        set_tests_properties(${_test_name} PROPERTIES
+            TIMEOUT ${WHISPR_TEST_TIMEOUT_SEC})
     endforeach()
 endif()
 
@@ -337,5 +470,10 @@ if(WHISPR_HAS_WHISPER_CPP)
     message(STATUS "  whisper.cpp  : ${WHISPR_WHISPER_DIR}（WHISPR_HAS_WHISPER_CPP=1, Metal=ON, embed=ON）")
 else()
     message(STATUS "  whisper.cpp  : 不可用（WHISPR_HAS_WHISPER_CPP=0）")
+endif()
+if(WHISPR_HAS_APPLE_SPEECH)
+    message(STATUS "  apple(ANE)   : ON（WHISPR_HAS_APPLE_SPEECH=1, Speech 弱链接, /usr/lib/swift）")
+else()
+    message(STATUS "  apple(ANE)   : 不可用（WHISPR_HAS_APPLE_SPEECH=0）")
 endif()
 message(STATUS "")

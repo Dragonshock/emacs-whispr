@@ -56,7 +56,7 @@ typedef struct {
 typedef struct whispr_asr_engine whispr_asr_engine_t;
 
 struct whispr_asr_engine {
-    const char *name;       /* "sensevoice" / "whisper" / "firered" */
+    const char *name;       /* "sensevoice" / "whisper" / "firered" / "apple" */
 
     /*
      * 流式策略（由引擎自己声明，上层不按名字判断）：
@@ -112,6 +112,14 @@ whispr_asr_engine_t *whispr_asr_engine_create(whispr_engine_t kind);
 whispr_asr_engine_t *whispr_engine_sensevoice_create(void);
 whispr_asr_engine_t *whispr_engine_whisper_create(void);
 whispr_asr_engine_t *whispr_engine_firered_create(void);
+whispr_asr_engine_t *whispr_engine_apple_create(void);
+
+/*
+ * 第 4 引擎 "apple"（Apple SpeechAnalyzer / ANE）的最后一条可读错误：
+ * 语种离线资产正在下载、系统不支持、转写超时等。返回的字符串永不为 NULL
+ * 且以 '\0' 结尾（无错误时是空串），可直接放进 IPC error 的 message。
+ */
+const char *whispr_engine_apple_last_error(void);
 
 /* 便捷封装：destroy 并置空指针 */
 void whispr_asr_engine_destroy(whispr_asr_engine_t **engine);

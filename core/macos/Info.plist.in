@@ -10,6 +10,8 @@
    * LSUIElement = true —— 后台 Helper，不显示 Dock 图标、不进 Cmd-Tab。
    * NSMicrophoneUsageDescription / NSAudioCaptureUsageDescription 必须有中文说明，
      否则系统在请求权限时直接终止进程。
+   * V4 起新增 NSSpeechRecognitionUsageDescription：engine="apple" 走系统
+     SpeechAnalyzer / SpeechTranscriber，缺这个键系统会直接拒绝而不是弹窗。
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -73,6 +75,9 @@
 
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>WhisperCore 需要捕获系统音频，以便在会议模式下同时转写会议中其他参与者（例如腾讯会议、Zoom 或浏览器视频）的声音。音频仅在本机处理，不会上传到任何服务器。</string>
+
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>WhisperCore 需要调用系统语音识别（Apple SpeechAnalyzer）以便用本机神经网络引擎离线转写录音。音频与识别结果仅在本机处理，不会上传到任何服务器。</string>
 
 	<key>NSHumanReadableCopyright</key>
 	<string>emacs-whispr — 本地实时语音转写 Helper</string>
