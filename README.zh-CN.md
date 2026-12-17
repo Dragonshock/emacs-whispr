@@ -411,6 +411,19 @@ bash scripts/gate-v4-farfield.sh --runs 2
 - 一条 **抽吸伪影** = 文本里含子串「嗯，好的」或「嗯好的」（门禁要求为 0）；
 - 每条用例跑两次，上报**最差一次**。
 
+**0.4.0 验收结果（2026-12-17，MacBook Pro M2 Pro / macOS 27.3）**：
+
+- CTest **14/14**（默认与 ASan/UBSan）、ERT **130/130**、GNU Emacs 31.1
+  `byte-compile-error-on-warn t` 严格字节编译零警告；
+- 远场门禁：65 s `true` **9 valid / 0 伪影**（同切片 `false` 10/1）、60 s `true`
+  **8/0**（`false` 9/1）、三种 30 s 静音/底噪全部 **0**、`20261215_102114.wav`
+  55 finals（53 valid）、`20261215_223505.wav` 26/26；
+- `engine="apple"`：60 s 文件端到端 **2.70–2.79 s**（RTF ≈ 0.045），240 s 压测
+  RTF 0.037，30 s 静音 0 finals；
+- `WhisperCore.app` 0.4.0：`codesign --verify --deep --strict` 通过、`otool -L`
+  无任何构建目录/Toolchain 路径、`CFBundleIdentifier` 保持
+  `com.emacs-whispr.whispercore`（不重新弹 TCC）。
+
 ## 九、目录结构
 
 ```
@@ -446,3 +459,32 @@ code-root/emacs-whispr/
 - **内存占用偏高**：关闭 `whispr-streaming-preview`（设为 `nil`）可省约 540 MB；
   确认 `whispr-idle-disconnect-seconds` 未被设为 `nil`，停录 60 秒后核心会自动退出归零。
   也可在空闲时通过核心 IPC 命令 `unload_models` 手动卸载模型。
+
+---
+
+## 十一、V4 已知取舍（0.4.0）
+
+这一版按蓝图把远场召回门禁与工程红线全部跑通（`bash scripts/gate-v4-farfield.sh --runs 2`
+可复现），但有下面几条实测取舍，使用前应当知道：
+
+1. **100 Hz 高通会削掉部分低音男声**：Stage-A 是蓝图钉死的 100 Hz 二阶 Butterworth
+   （对 50 Hz 衰减 ≥ 12 dB）。85–110 Hz 的男声基频正好落在过渡带——
+   `20261217_084431.wav` 的 `[0..60s]` 切片上 `farfield=true` 会漏掉 4–28 s 那一段
+   （`false` 能出字）。这是设计口径的固有代价而非 bug；需要该段完整时，可对同一个
+   WAV 关掉远场再转一次。
+2. **高底噪房间里远场增强会「什么都不做」**：底噪高于约 -41 dBFS（即 `0.009`）时
+   侧链唤醒增益不启用，Stage-B 也只在帧级 SNR 足够时均衡；效果与关闭远场等价，
+   **绝不会比关闭更差**。安静会议室收益最大。
+3. **65 s 门禁用例没有余量**：`[380..445s]` 历史最差正好 7 条有效（门禁线就是 7）。
+   任何 DSP / VAD / ASR 改动都必须先跑 `bash scripts/gate-v4-farfield.sh --runs 2`，
+   脚本会取两次里最差的一次，历史录音低于写死基线会直接 FAIL。
+
+另外两条使用提示：
+
+- `apple` 引擎走 ANE、0 MB 模型，60 s 文件端到端 < 3 s（RTF ≈ 0.045）；但长句标点与
+  中英混说弱于 `firered`。会议主力仍建议 `firered`，`apple` 适合快速离线转写、粤语
+  （`yue_CN`）与多语种。
+- 会中 `C-c C-f` 远场热切**立即生效、不需要重开录音**；`C-c C-a` 的场景切换只把采集
+  通道（内置麦 vs 系统内录）留到下一次 `M-x whispr-meeting`，远场部分当场生效。
+  会中重启录音会截断正在写的 WAV，所以命令回显会明确提示这一点。
+

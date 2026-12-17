@@ -280,6 +280,19 @@ bash scripts/gate-v4-farfield.sh --runs 2
 - one **pumping artifact** = text containing the substring `嗯，好的` or `嗯好的` (must be 0);
 - every case runs twice and the **worst run** is reported.
 
+**0.4.0 acceptance results (2026-12-17, MacBook Pro M2 Pro / macOS 27.3)**:
+
+- CTest **14/14** (default and ASan/UBSan), ERT **130/130**, strict byte-compilation
+  with GNU Emacs 31.1 and `byte-compile-error-on-warn t` produces zero warnings;
+- Far-field gate: 65 s `true` **9 valid / 0 artifacts** (same slice `false` 10/1),
+  60 s `true` **8/0** (`false` 9/1), all three 30 s silence/noise slices **0**,
+  `20261215_102114.wav` 55 finals (53 valid), `20261215_223505.wav` 26/26;
+- `engine="apple"`: a 60 s file transcribes end-to-end in **2.70–2.79 s**
+  (RTF ≈ 0.045), a 240 s stress run is RTF 0.037, 30 s silence yields 0 finals;
+- `WhisperCore.app` 0.4.0: `codesign --verify --deep --strict` passes, `otool -L`
+  shows no build/Toolchain paths, and `CFBundleIdentifier` remains
+  `com.emacs-whispr.whispercore` (no new TCC prompt).
+
 ---
 
 ## 8. Repository Layout
@@ -301,3 +314,42 @@ emacs-whispr/
 │   └── tests/              ERT test suites
 └── third_party/        Fetched dependencies (gitignored)
 ```
+
+---
+
+## 9. V4 Known Trade-offs (0.4.0)
+
+The far-field recall gate and all engineering red lines pass in this release
+(reproduce with `bash scripts/gate-v4-farfield.sh --runs 2`), but a few measured
+trade-offs are worth knowing before use:
+
+1. **The 100 Hz high-pass trims some low male voices.** Stage-A is the 100 Hz
+   second-order Butterworth fixed by the blueprint (≥ 12 dB attenuation at 50 Hz).
+   A male fundamental of 85–110 Hz sits in the transition band: on the `[0..60s]`
+   slice of `20261217_084431.wav`, `farfield=true` misses the 4–28 s segment
+   (while `false` transcribes it). This is an inherent cost of the specified
+   design, not a bug; if that segment matters, transcribe the same WAV once more
+   with far-field disabled.
+2. **In loud rooms far-field enhancement degrades to a no-op.** Above roughly
+   -41 dBFS of noise floor (`0.009`) the side-chain wake-up gain stays off and
+   Stage-B only normalizes frames with sufficient SNR; the result is equivalent
+   to far-field off, never worse. Quiet meeting rooms benefit the most.
+3. **The 65 s gate case has zero headroom.** `[380..445s]` historically bottoms
+   out at exactly 7 valid finals (the gate line). Any DSP / VAD / ASR change
+   must re-run `bash scripts/gate-v4-farfield.sh --runs 2` first; the script
+   reports the worse of two runs and FAILs if a historical recording drops
+   below its hard-coded baseline.
+
+Two usage notes:
+
+- The `apple` engine runs on the ANE with 0 MB of models and transcribes a 60 s
+  file end-to-end in < 3 s (RTF ≈ 0.045), but its long-sentence punctuation and
+  code-switched Chinese/English are weaker than `firered`. Keep `firered` as the
+  meeting default; use `apple` for fast offline passes, Cantonese (`yue_CN`) and
+  other installed locales.
+- `C-c C-f` hot-toggles far-field AGC with **immediate effect and no need to
+  restart recording**; `C-c C-a` switches scene and only defers the capture
+  channel change (built-in mic vs system audio) to the next `M-x whispr-meeting`,
+  while the far-field part applies immediately. Restarting mid-meeting would
+  truncate the WAV being written, so the command echo says so explicitly.
+
