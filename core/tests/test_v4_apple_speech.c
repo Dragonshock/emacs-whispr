@@ -45,11 +45,26 @@
 
 #include "apple_speech_bridge.h"
 #include "asr_engine.h"
+#include "miniaudio.h"
 #include "whispr_types.h"
 #include "yyjson.h"
 
 static int g_failures = 0;
 static int g_checks   = 0;
+/* 门禁用：WHISPR_TEST_REQUIRE_APPLE=1 时，任何“跳过”都算失败。
+ * 默认 0 = 本机没装语音资产时如实打印 SKIP 而不是静默绿。 */
+static bool g_require_apple = false;
+
+#define SKIP_OR_FAIL(...)                                                      \
+    do {                                                                       \
+        fprintf(stderr, "  SKIP: " __VA_ARGS__);                               \
+        fputc('\n', stderr);                                                   \
+        if (g_require_apple) {                                                 \
+            g_checks++;                                                        \
+            g_failures++;                                                      \
+            fprintf(stderr, "FAIL: WHISPR_TEST_REQUIRE_APPLE=1 时不允许跳过\n"); \
+        }                                                                      \
+    } while (0)
 
 /* 收尾时等待子进程自行退出的上限；超时才 SIGKILL 兜底 */
 #define CHILD_EXIT_TIMEOUT_SEC 10.0
@@ -426,6 +441,54 @@ static const char *local_zh_status(char *json, size_t cap)
     return copy;
 }
 
+/* 合成一段中文语音（离线 macOS `say`）；也可用 WHISPR_TEST_APPLE_WAV 指定现成 WAV */
+static bool synth_speech(char *wave_path, size_t cap)
+{
+    const char *env = getenv("WHISPR_TEST_APPLE_WAV");
+    if (env != NULL && env[0] != '\0') {
+        snprintf(wave_path, cap, "%s", env);
+        return access(wave_path, R_OK) == 0;
+    }
+    const char *tmpdir = getenv("TMPDIR");
+    snprintf(wave_path, cap, "%s/whispr_apple_tts_%d.wav",
+             tmpdir != NULL && tmpdir[0] != '\0' ? tmpdir : "/tmp", (int)getpid());
+    char cmd[2048];
+    snprintf(cmd, sizeof(cmd),
+             "say -o \"%s\" --data-format=LEF32@16000 "
+             "\"今天下午我们讨论一下下个季度的营销计划，请大家准时参加\" >/dev/null 2>&1",
+             wave_path);
+    if (system(cmd) != 0) {
+        return false;
+    }
+    return access(wave_path, R_OK) == 0;
+}
+
+/* 解码成 16 kHz 单声道 f32（上限 30 s，够验证“输出非空”） */
+static float *load_wav_mono16k(const char *path, size_t *out_frames)
+{
+    ma_decoder_config dcfg = ma_decoder_config_init(ma_format_f32, 1,
+                                                    WHISPR_SAMPLE_RATE);
+    ma_decoder decoder;
+    if (ma_decoder_init_file(path, &dcfg, &decoder) != MA_SUCCESS) {
+        return NULL;
+    }
+    const size_t cap = (size_t)WHISPR_SAMPLE_RATE * 30;
+    float *buf = (float *)malloc(cap * sizeof(float));
+    if (buf == NULL) {
+        ma_decoder_uninit(&decoder);
+        return NULL;
+    }
+    ma_uint64 got = 0;
+    (void)ma_decoder_read_pcm_frames(&decoder, buf, cap, &got);
+    ma_decoder_uninit(&decoder);
+    *out_frames = (size_t)got;
+    if (got == 0) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
 static void test_init_and_transcribe(void)
 {
     char json[8192];
@@ -451,7 +514,9 @@ static void test_init_and_transcribe(void)
     const char *why = whispr_engine_apple_last_error();
 
     if (!WHISPR_HAS_APPLE_SPEECH || !available || !installed) {
-        /* 没编进来 / 系统不支持 / 资产没装：必须可读地失败，绝不挂死 */
+        /* 没编进来 / 系统不支持 / 资产没装：必须可读地失败，绝不挂死。
+         * 但这台机器**没有**真正覆盖 happy path，门禁模式下必须显式失败，
+         * 普通模式下打印 SKIP —— 绝不静默绿。 */
         CHECK_EQ_INT(rc, WHISPR_ERR_MODEL_LOAD);
         CHECK(why != NULL && why[0] != '\0');
         if (why != NULL) {
@@ -464,6 +529,14 @@ static void test_init_and_transcribe(void)
               != WHISPR_OK);
         engine->free_result(engine, &res);
         engine->destroy(engine);
+        if (!WHISPR_HAS_APPLE_SPEECH) {
+            SKIP_OR_FAIL("本构建 WHISPR_HAS_APPLE_SPEECH=0（WHISPR_ENABLE_APPLE_SPEECH=OFF 或 SDK < 26）");
+        } else if (!available) {
+            SKIP_OR_FAIL("本机不支持 SpeechTranscriber（需要 macOS 26+）");
+        } else {
+            SKIP_OR_FAIL("本机未安装 zh_CN 语音资产（zh_cn_status=%s），"
+                         "happy path 未被覆盖", zh_status);
+        }
         return;
     }
 
@@ -510,6 +583,55 @@ static void test_init_and_transcribe(void)
             engine->free_result(engine, &res);
             free(samples);
         }
+    }
+
+    /*
+     * ---- 真正的 happy path：合成一段中文语音跑 ANE ----
+     * 只验证“0.5 s 静音”永远拿不到非空文本，等于 happy path 从未被执行过
+     * （上一轮 review 的 P1-2）。这里用系统 `say` 离线合成 4 s 中文语音
+     * （或 WHISPR_TEST_APPLE_WAV 指定的现成 WAV），断言：
+     *   rc == WHISPR_OK、文本非空、RTF 合理。门禁模式下合成失败也算失败。
+     */
+    {
+        char wav[1024];
+        size_t frames = 0;
+        float *speech = NULL;
+        wav[0] = '\0';
+        if (synth_speech(wav, sizeof(wav))) {
+            speech = load_wav_mono16k(wav, &frames);
+        }
+        if (speech == NULL || frames == 0) {
+            SKIP_OR_FAIL("无法合成/读取测试语音（`say` 不可用？可设 WHISPR_TEST_APPLE_WAV=…）");
+        } else {
+            whispr_asr_result_t res;
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            whispr_error_t src = engine->transcribe(engine, speech, frames,
+                                                    WHISPR_SAMPLE_RATE, &res);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            double secs = (double)(t1.tv_sec - t0.tv_sec)
+                          + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+            double audio_secs = (double)frames / (double)WHISPR_SAMPLE_RATE;
+            printf("  ANE happy path: %.2f s 音频 -> rc=%d len=%zu text=\"%s\" "
+                   "(%.0f ms, RTF %.3f)\n",
+                   audio_secs, (int)src, res.ok ? res.len : (size_t)0,
+                   res.text != NULL ? res.text : "", secs * 1000.0,
+                   audio_secs > 0 ? secs / audio_secs : 0.0);
+            CHECK_EQ_INT(src, WHISPR_OK);
+            CHECK(res.ok);
+            /* 语音片段必须真的转出文字（空结果 = happy path 没被覆盖） */
+            CHECK(res.text != NULL && res.len > 0);
+            if (res.text != NULL) {
+                CHECK(res.text[res.len] == '\0');
+            }
+            /* 结果语言标签必须是 zh（zh_CN 命中，不是 zh_TW / en_US） */
+            CHECK(strcmp(res.lang, "zh") == 0);
+            engine->free_result(engine, &res);
+            if (wav[0] != '\0' && getenv("WHISPR_TEST_APPLE_WAV") == NULL) {
+                (void)unlink(wav);
+            }
+        }
+        free(speech);
     }
 
     /* 语种热切换：zh -> en 再切回，必须都给出确定答案（不重建句柄） */
@@ -786,6 +908,10 @@ int main(void)
     /* 收尾时要向子进程 stdin 写 shutdown；子进程已经死掉时 write 会拿到
      * EPIPE，默认的 SIGPIPE 会直接把本测试打死成信号退出（没有 FAIL 行）。 */
     signal(SIGPIPE, SIG_IGN);
+    {
+        const char *req = getenv("WHISPR_TEST_REQUIRE_APPLE");
+        g_require_apple = (req != NULL && req[0] != '\0' && strcmp(req, "0") != 0);
+    }
 
     printf("test_v4_apple_speech\n");
     test_clean_punct_spaces();

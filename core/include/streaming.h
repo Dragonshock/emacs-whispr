@@ -190,6 +190,33 @@ whispr_error_t whispr_stream_feed_ex(whispr_stream_t *s, const float *samples,
                                      size_t n, bool defer_partial);
 
 /*
+ * ---- 离线重叠路径（transcribe_file 专用，V4-3 R2）----
+ *
+ * `transcribe_file` 转 60 s 文件时，GTCRN 侧链（CPU，RTF≈0.043）与 ANE 转写
+ * （声纹/标点紧随其后）是两条互不依赖的流水线，串行跑会把端到端耗时直接相加。
+ * 这两 个入口把它们拆到两个线程上：
+ *
+ *   生产者线程：decode ─► whispr_stream_compute_side() ─► 把 (raw, side) 投队列
+ *   消费者线程：whispr_stream_feed_side_ex() ─► VAD / 切句 / ASR / 声纹
+ *
+ * 两者产生的 VAD 窗口序列、送进 s->utt 的内容、ASR 入参与单线程 feed 路径
+ * 逐样点一致（chunk 划分与侧链批次不变），只是执行顺序重叠了。
+ *
+ * 线程约束：同一 stream 上 compute_side 只能由一个侧链线程调用，且不得与
+ * feed/feed_ex 并发；feed_side_ex 仍由唯一消费线程调用（内部锁同 feed）。
+ */
+whispr_error_t whispr_stream_compute_side(whispr_stream_t *s, const float *samples,
+                                          size_t n, float *out, size_t out_cap);
+
+/*
+ * 喂入“已算好侧链”的音频：samples 是原始 PCM（原样进 s->utt / ASR / 声纹），
+ * side 是给 VAD 的侧链（长度 >= n），行为与 whispr_stream_feed_ex 完全一致。
+ */
+whispr_error_t whispr_stream_feed_side_ex(whispr_stream_t *s, const float *samples,
+                                         const float *side, size_t n,
+                                         bool defer_partial);
+
+/*
  * 启用 GTCRN 神经降噪 VAD 侧链（模型存在时才应调用）。
  * 降噪结果只送进 VAD；s->utt 中送 ASR/声纹的永远是原始未降噪音频。
  * 句柄由 stream 持有并在 destroy 时释放；失败返回错误且 stream 保持无降噪降级。

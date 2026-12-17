@@ -120,23 +120,179 @@ private final class SwBox<T>: @unchecked Sendable {
     }
 }
 
+/// detached Task 句柄盒：超时后必须能 cancel 掉跑飞的任务，否则音频早已作废、
+/// Task 却还抓着 ANE 会话与缓冲区继续跑，多来几次会吃掉并发预算与内存。
+private final class SwTaskRef: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Void, Never>?
+
+    func set(_ t: Task<Void, Never>) {
+        lock.lock()
+        task = t
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        let t = task
+        lock.unlock()
+        t?.cancel()
+    }
+}
+
 /// 在后台 Task 里跑 async body，调用线程用信号量**带超时**地等结果。
-/// 返回 nil 表示超时（调用方必须返回错误而不是继续等，防止挂死 IPC 循环）。
+/// 返回 nil 表示超时：**先 cancel 那个 Task**（body 里的 await 与
+/// `Task.isCancelled` 检查会尽快退出），再返回错误，不留下继续跑的后台任务。
 @inline(__always)
 private func swRunSync<T: Sendable>(timeoutSeconds: Double,
                                     _ body: @escaping @Sendable () async -> T) -> T? {
     let semaphore = DispatchSemaphore(value: 0)
     let box = SwBox<T>()
-    Task.detached(priority: .userInitiated) {
+    let ref = SwTaskRef()
+    let task = Task.detached(priority: .userInitiated) {
         let value = await body()
         box.set(value)
         semaphore.signal()
     }
+    ref.set(task)
     let deadline = DispatchTime.now() + timeoutSeconds
     if semaphore.wait(timeout: deadline) == .timedOut {
+        ref.cancel()
         return nil
     }
     return box.get()
+}
+
+/* ============================== 资产快照缓存 ============================== */
+
+/// 离线语种资产的进程内快照。
+///
+/// `whispr_apple_query_assets_json` 会被 `hello` 在 **IPC 事件循环线程**上调用，
+/// 而底层 `SpeechTranscriber.installedLocales / AssetInventory.status` 都是
+/// async 系统调用（冷启动首次可达数秒）。所以这里维护一份缓存 + 后台刷新：
+///   * 命中缓存 → 立刻返回（30 s 内直接复用，超过 30 s 后台刷新但不阻塞）；
+///   * 未命中   → 最多等 1 s（`waitFor`），等不到就返回“可用性同源 + unknown”
+///     的最小合法 JSON，下一次调用即命中缓存。
+/// 任何情况下都不把 8 s 的系统查询压到主线程上。
+private final class SwAssetCacheBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var json: String?
+    private var stamp: Double = 0
+    private var refreshing = false
+    private var semaphore: DispatchSemaphore?
+
+    private static func now() -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds) / 1e9
+    }
+
+    /// 需要刷新吗？返回 true 表示调用方应立刻拉起后台刷新任务。
+    func needsRefresh() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if refreshing { return false }
+        if let _ = json, SwAssetCacheBox.now() - stamp < 30.0 { return false }
+        refreshing = true
+        return true
+    }
+
+    /// 后台刷新完成后写入快照并唤醒最多 1 s 的等待者。
+    func store(_ newJSON: String) {
+        lock.lock()
+        json = newJSON
+        stamp = SwAssetCacheBox.now()
+        refreshing = false
+        let sem = semaphore
+        semaphore = nil
+        lock.unlock()
+        sem?.signal()
+    }
+
+    /// 刷新任务异常收尾（查询超时/取消）：解除 in-flight 标记，旧快照继续可用。
+    func refreshFailed() {
+        lock.lock()
+        refreshing = false
+        let sem = semaphore
+        semaphore = nil
+        lock.unlock()
+        sem?.signal()
+    }
+
+    /// 有缓存就立刻返回；没有则最多等 timeoutSeconds 秒。
+    func waitFor(timeoutSeconds: Double) -> String? {
+        lock.lock()
+        if let json = json {
+            lock.unlock()
+            return json
+        }
+        let sem = DispatchSemaphore(value: 0)
+        semaphore = sem
+        lock.unlock()
+        _ = sem.wait(timeout: .now() + timeoutSeconds)
+        lock.lock()
+        let result = json
+        semaphore = nil
+        lock.unlock()
+        return result
+    }
+
+    /// 最小合法 JSON（与 `whispr_apple_is_available()` 同源的可用性）。
+    func serialize(available: Bool, installedIDs: [String], supportedIDs: [String],
+                   statuses: [String]) -> String {
+        let installedJSON = installedIDs.map { "\"\(swJSONEscape($0))\"" }.joined(separator: ",")
+        let supportedJSON = supportedIDs.prefix(64).map { "\"\(swJSONEscape($0))\"" }.joined(separator: ",")
+        let zh = statuses.count > 0 ? statuses[0] : "unknown"
+        let en = statuses.count > 1 ? statuses[1] : "unknown"
+        let yue = statuses.count > 2 ? statuses[2] : "unknown"
+        return "{\"available\":\(available ? "true" : "false"),"
+            + "\"installed_locales\":[\(installedJSON)],"
+            + "\"supported_locales\":[\(supportedJSON)],"
+            + "\"zh_cn_status\":\"\(zh)\"," 
+            + "\"en_us_status\":\"\(en)\"," 
+            + "\"yue_cn_status\":\"\(yue)\"," 
+            + "\"requested_locale\":\"zh_CN\"}"
+    }
+}
+
+private let swAssetCache = SwAssetCacheBox()
+
+/// 后台刷新资产快照：不能阻塞调用线程，所以整段查询跑在 detached Task 里。
+private func kickAssetRefreshIfNeeded() {
+    guard swAssetCache.needsRefresh() else { return }
+    Task.detached(priority: .utility) {
+        guard #available(macOS 26.0, *) else {
+            swAssetCache.store(swAssetCache.serialize(available: false,
+                                                      installedIDs: [],
+                                                      supportedIDs: [],
+                                                      statuses: ["unavailable", "unavailable", "unavailable"]))
+            return
+        }
+        let installed = await SpeechTranscriber.installedLocales
+        let supported = await SpeechTranscriber.supportedLocales
+        let installedIDs = installed.map { swNormalizedID($0) }.sorted()
+        let supportedIDs = supported.map { swNormalizedID($0) }.sorted()
+        let available = SpeechTranscriber.isAvailable
+        var statuses: [String] = []
+        for id in ["zh_CN", "en_US", "yue_CN"] {
+            if Task.isCancelled { break }
+            if installedIDs.contains(id) {
+                statuses.append("installed")
+                continue
+            }
+            if !supportedIDs.contains(id) {
+                statuses.append("unsupported")
+                continue
+            }
+            statuses.append(await swAssetStatusString(Locale(identifier: id)))
+        }
+        if statuses.count < 3 || Task.isCancelled {
+            swAssetCache.refreshFailed()
+            return
+        }
+        swAssetCache.store(swAssetCache.serialize(available: available,
+                                                  installedIDs: installedIDs,
+                                                  supportedIDs: supportedIDs,
+                                                  statuses: statuses))
+    }
 }
 
 /* ============================== Locale 归一化 ============================== */
@@ -231,7 +387,7 @@ private func swAssetStatusString(_ locale: Locale) async -> String {
     }
 }
 
-@available(macOS 26.0, *)
+/// 纯字符串处理，与系统版本无关（资产快照缓存在老系统上也要能生成 JSON）
 private func swJSONEscape(_ s: String) -> String {
     var out = ""
     out.reserveCapacity(s.count + 2)
@@ -458,54 +614,28 @@ public func whisprAppleQueryAssetsJson(_ outJson: UnsafeMutablePointer<CChar>?, 
         return 0
     }
 
+    // 老系统：本构建没有 SpeechAnalyzer，可用性与 whispered 的 stub 判定同源。
     guard #available(macOS 26.0, *) else {
-        let json = "{\"available\":false,\"installed_locales\":[],"
-            + "\"zh_cn_status\":\"unavailable\",\"en_us_status\":\"unavailable\","
-            + "\"yue_cn_status\":\"unavailable\",\"requested_locale\":\"zh_CN\"}"
+        let json = swAssetCache.serialize(available: false,
+                                          installedIDs: [],
+                                          supportedIDs: [],
+                                          statuses: ["unavailable", "unavailable", "unavailable"])
         return swWriteJSON(json, outJson, outCap)
     }
 
-    let snapshot = swRunSync(timeoutSeconds: 8.0) { () -> (Bool, [String], [String], [String]) in
-        let installed = await SpeechTranscriber.installedLocales
-        let supported = await SpeechTranscriber.supportedLocales
-        let installedIDs = installed.map { swNormalizedID($0) }.sorted()
-        let supportedIDs = supported.map { swNormalizedID($0) }.sorted()
-        let available = SpeechTranscriber.isAvailable
-        return (available, installedIDs, supportedIDs, await {
-            var statuses: [String] = []
-            for id in ["zh_CN", "en_US", "yue_CN"] {
-                if installedIDs.contains(id) {
-                    statuses.append("installed")
-                    continue
-                }
-                if !supportedIDs.contains(id) {
-                    statuses.append("unsupported")
-                    continue
-                }
-                statuses.append(await swAssetStatusString(Locale(identifier: id)))
-            }
-            return statuses
-        }())
+    // **绝不在这条线程上等 8 秒**：hello 就运行在 IPC 事件循环线程上。
+    // 缓存命中 → 立即返回；未命中 → 后台刷新 + 最多等 1 s，等不到就返回
+    // “可用性同源 + unknown 状态”的最小合法 JSON（绝不谎报 installed）。
+    kickAssetRefreshIfNeeded()
+    if let cached = swAssetCache.waitFor(timeoutSeconds: 1.0) {
+        return swWriteJSON(cached, outJson, outCap)
     }
-
-    guard let snapshot else {
-        let json = "{\"available\":true,\"installed_locales\":[],"
-            + "\"zh_cn_status\":\"unknown\",\"en_us_status\":\"unknown\","
-            + "\"yue_cn_status\":\"unknown\",\"requested_locale\":\"zh_CN\"}"
-        return swWriteJSON(json, outJson, outCap)
-    }
-
-    let (available, installedIDs, supportedIDs, statuses) = snapshot
-    let installedJSON = installedIDs.map { "\"\(swJSONEscape($0))\"" }.joined(separator: ",")
-    let supportedJSON = supportedIDs.prefix(64).map { "\"\(swJSONEscape($0))\"" }.joined(separator: ",")
-
-    let json = "{\"available\":\(available ? "true" : "false"),"
-        + "\"installed_locales\":[\(installedJSON)],"
-        + "\"supported_locales\":[\(supportedJSON)],"
-        + "\"zh_cn_status\":\"\(statuses[0])\","
-        + "\"en_us_status\":\"\(statuses[1])\","
-        + "\"yue_cn_status\":\"\(statuses[2])\","
-        + "\"requested_locale\":\"zh_CN\"}"
+    kickAssetRefreshIfNeeded()
+    let available = SpeechTranscriber.isAvailable
+    let json = swAssetCache.serialize(available: available,
+                                      installedIDs: [],
+                                      supportedIDs: [],
+                                      statuses: ["unknown", "unknown", "unknown"])
     return swWriteJSON(json, outJson, outCap)
 }
 

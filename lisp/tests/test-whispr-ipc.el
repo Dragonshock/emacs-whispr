@@ -162,13 +162,29 @@
       (should (stringp (plist-get reply :version)))
       (should (not (string-empty-p (plist-get reply :version))))
       ;; V4 起 hello 的 engines 在基线三引擎之后可能追加运行期可用的 "apple"
-      ;; （macOS 26+ 且 SpeechTranscriber 可用），因此这里校验：基线三引擎按
-      ;; 原顺序占前三位，其余只允许已知引擎名 —— 而不是把整张表写死。
-      (let ((engines (plist-get reply :engines)))
+      ;; （macOS 26+ 且 SpeechTranscriber 可用），因此这里校验：
+      ;;   1) 长度只能是 3 或 4；2) 基线三引擎按原顺序占前三位；
+      ;;   3) 没有重复项；4) 去重后的集合恰好等于期望集合。
+      (let* ((engines (plist-get reply :engines))
+             (unique (delete-dups (copy-sequence engines))))
         (should (listp engines))
+        (should (<= 3 (length engines) 4))
+        (should (= (length engines) (length unique)))
         (should (equal (seq-take engines 3) '("firered" "sensevoice" "whisper")))
         (dolist (name engines)
-          (should (member name '("firered" "sensevoice" "whisper" "apple")))))
+          (should (member name '("firered" "sensevoice" "whisper" "apple"))))
+        (should (equal (sort (copy-sequence unique) #'string<)
+                       (if (member "apple" engines)
+                           '("apple" "firered" "sensevoice" "whisper")
+                         '("firered" "sensevoice" "whisper")))))
+      ;; apple 增量字段：hello 必须带可用标志与资产对象（键存在且类型正确）
+      ;; json-parse-string 的 :false-object nil 让 JSON 布尔落到 t / nil。
+      (should (memq (plist-get reply :apple_speech_ready) '(t nil)))
+      (let ((speech (plist-get reply :apple_speech)))
+        (should (listp speech))
+        (should (memq (plist-get speech :available) '(t nil)))
+        (should (equal (and (plist-get speech :available) t)
+                       (and (plist-get reply :apple_speech_ready) t))))
       (let ((permissions (plist-get reply :permissions)))
         (should (listp permissions))
         (should (member (plist-get permissions :mic)

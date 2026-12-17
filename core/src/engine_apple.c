@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "apple_speech_bridge.h"
 #include "asr_engine.h"
@@ -327,9 +328,19 @@ static whispr_error_t apple_transcribe(whispr_asr_engine_t *self,
     raw[0] = '\0';
     err[0] = '\0';
 
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     int32_t rc = whispr_apple_transcribe(impl->handle, samples, n_samples,
                                          sample_rate, raw, sizeof(raw),
                                          err, sizeof(err));
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double ane_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0
+                    + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    AP_DEBUG("ane transcribe: %.0f ms audio=%.2f s (RTF %.3f) rc=%d",
+             ane_ms, (double)n_samples / (double)(sample_rate > 0 ? sample_rate : 1),
+             ane_ms / (1000.0 * ((double)n_samples
+                                 / (double)(sample_rate > 0 ? sample_rate : 1))),
+             (int)rc);
     if (rc == WHISPR_APPLE_ERR_ASSETS) {
         ap_set_error(impl, err[0] != '\0' ? err : "Apple 引擎语种资产尚未安装");
         return WHISPR_ERR_MODEL_LOAD;
@@ -353,6 +364,8 @@ static whispr_error_t apple_transcribe(whispr_asr_engine_t *self,
     /* 长句缺句末标点：懒加载 CT-Transformer 补齐（中文语音通常已带标点，
      * 因此这条路径几乎不会真的把标点模型留在内存里）。 */
     if (!ap_has_sentence_end(cleaned) && strlen(cleaned) >= 12) {
+        struct timespec p0, p1;
+        clock_gettime(CLOCK_MONOTONIC, &p0);
         whispr_punct_t *punct = ap_ensure_punct(impl);
         if (punct != NULL) {
             char punctuated[WHISPR_ASR_TEXT_MAX];
@@ -363,6 +376,10 @@ static whispr_error_t apple_transcribe(whispr_asr_engine_t *self,
                 len = strlen(cleaned);
             }
         }
+        clock_gettime(CLOCK_MONOTONIC, &p1);
+        AP_DEBUG("punct: %.0f ms",
+                 (double)(p1.tv_sec - p0.tv_sec) * 1000.0
+                 + (double)(p1.tv_nsec - p0.tv_nsec) / 1e6);
     }
 
     char *copy = (char *)malloc(len + 1);

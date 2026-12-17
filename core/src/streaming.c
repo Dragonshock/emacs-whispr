@@ -23,8 +23,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "farfield_dsp.h"
+
+/* 单调时钟（秒），仅用于 WHISPR_DEBUG 下的阶段耗时统计 */
+static double stream_now_sec(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
 
 /* 排障日志：只有 WHISPR_DEBUG=1 时输出。绝不放在音频回调线程上。 */
 #define STREAM_DEBUG(...)                                                       \
@@ -42,6 +51,9 @@ struct whispr_stream {
     bool                 owns_denoiser; /* true = enable_denoiser 创建，由 stream 销毁 */
     float               *vad_denoise_buf; /* 预分配复用的整批降噪输出 */
     size_t               vad_denoise_cap;
+    bool                 dbg_timing;        /* WHISPR_DEBUG：累计耗时开关 */
+    double               dbg_denoise_sec;   /* 累计 GTCRN 耗时（仅排障） */
+    double               dbg_vad_sec;       /* 累计 Silero VAD 耗时（仅排障） */
 
     /* ---- V4：两级远场 DSP（默认关闭，保证既有行为零偏移） ---- */
     _Atomic bool          farfield_agc;
@@ -217,6 +229,7 @@ whispr_stream_t *whispr_stream_create(whispr_asr_engine_t *asr,
     s->utt_len   = 0;
     s->utt_start = 0;
     s->cum       = 0;
+    s->dbg_timing = getenv("WHISPR_DEBUG") != NULL;
     return s;
 }
 
@@ -224,6 +237,10 @@ void whispr_stream_destroy(whispr_stream_t *s)
 {
     if (s == NULL) {
         return;
+    }
+    if (s->dbg_timing) {
+        STREAM_DEBUG("累计耗时: denoise=%.0f ms vad=%.0f ms",
+                     s->dbg_denoise_sec * 1000.0, s->dbg_vad_sec * 1000.0);
     }
     whispr_la_destroy(&s->la);
     if (s->owns_denoiser) {
@@ -800,13 +817,17 @@ static bool stream_reserve_norm(whispr_stream_t *s, size_t need)
     return true;
 }
 
-static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *samples,
-                                         size_t n, bool defer_partial)
+/*
+ * 侧链计算层（Stage-A 远场预增益 + GTCRN 降噪）：只产出“给 VAD 看的信号”，
+ * 返回值可以是本批输入的指针（无需降噪/降噪失败）或内部复用缓冲。
+ *
+ * **刻意与窗口消费层拆开**：transcribe_file 的离线路径把这一层放生产者线程
+ * （GTCRN 吃 CPU），消费线程同时用 ANE 转写上一句，两条互不依赖的流水线才
+ * 能真正重叠；实时路径仍由 stream_feed_locked 在单线程里串起两层。
+ */
+static const float *stream_side_locked(whispr_stream_t *s, const float *samples,
+                                       size_t n)
 {
-    if (n == 0) {
-        return WHISPR_OK;
-    }
-
     /*
      * Stage-A 远场唤醒预增益（远场开关关闭时完全跳过，零行为偏移）。
      *
@@ -817,7 +838,7 @@ static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *sample
      */
     const float *pregain_base = NULL;
     if (atomic_load_explicit(&s->farfield_agc, memory_order_acquire)) {
-        /* 重置在本线程执行：farfield_dsp 只由消费线程（持有 s->lock）访问。 */
+        /* 重置在本线程执行：farfield_dsp 只由侧链线程访问。 */
         if (atomic_exchange_explicit(&s->farfield_reset_pending, false,
                                      memory_order_acq_rel)) {
             whispr_farfield_dsp_reset(&s->farfield_dsp);
@@ -831,18 +852,34 @@ static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *sample
 
     /* 降噪侧链：整批输入一次送进 GTCRN（内部有 256 样点左上下文），
      * 输出写入预分配复用缓冲，再按 VAD 窗口切片喂给 Silero。 */
-    const float *side_base = pregain_base;
+    const float *side = pregain_base;
     if (s->denoiser != NULL) {
         if (!stream_reserve_denoise(s, n)) {
-            return WHISPR_ERR_OOM;
+            return side;
         }
         const float *denoise_in = pregain_base != NULL ? pregain_base : samples;
-        if (whispr_denoiser_process(s->denoiser, denoise_in, n,
-                                    s->vad_denoise_buf, n) == WHISPR_OK) {
-            side_base = s->vad_denoise_buf;
+        double _t0 = s->dbg_timing ? stream_now_sec() : 0.0;
+        whispr_error_t drc = whispr_denoiser_process(s->denoiser, denoise_in, n,
+                                                    s->vad_denoise_buf, n);
+        if (s->dbg_timing) {
+            s->dbg_denoise_sec += stream_now_sec() - _t0;
+        }
+        if (drc == WHISPR_OK) {
+            side = s->vad_denoise_buf;
         }
     }
+    return side;
+}
 
+/*
+ * 窗口消费层：samples 是原始 PCM（原样进 s->utt / ASR / 声纹），side 是给 VAD
+ * 的侧链（NULL = VAD 直接看原始样点，按窗口 offset 切片）。
+ */
+static whispr_error_t stream_feed_side_locked(whispr_stream_t *s,
+                                              const float *samples,
+                                              const float *side,
+                                              size_t n, bool defer_partial)
+{
     const size_t window = WHISPR_VAD_WINDOW_SAMPLES;
     whispr_error_t last_rc = WHISPR_OK;
     size_t offset = 0;
@@ -852,10 +889,12 @@ static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *sample
 
         /* VAD 侧链：只把降噪/预增益后的块送给 VAD；原始 samples 保持不动，
          * 随后原样追加到 s->utt 交给 ASR / 声纹（绝不破坏音色）。 */
-        const float *vad_samples = side_base != NULL
-                                       ? side_base + offset
-                                       : samples;
+        const float *vad_samples = side != NULL ? side + offset : samples;
+        double _tv0 = s->dbg_timing ? stream_now_sec() : 0.0;
         s->vad.accept(s->vad.ctx, vad_samples, take);
+        if (s->dbg_timing) {
+            s->dbg_vad_sec += stream_now_sec() - _tv0;
+        }
         if (!stream_append(s, samples, take)) {
             return WHISPR_ERR_OOM;
         }
@@ -927,6 +966,17 @@ static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *sample
     return last_rc;
 }
 
+/* 实时路径：单线程算侧链 + 消费窗口（与 V3 逐字节同行为） */
+static whispr_error_t stream_feed_locked(whispr_stream_t *s, const float *samples,
+                                         size_t n, bool defer_partial)
+{
+    if (n == 0) {
+        return WHISPR_OK;
+    }
+    return stream_feed_side_locked(s, samples, stream_side_locked(s, samples, n),
+                                   n, defer_partial);
+}
+
 whispr_error_t whispr_stream_flush(whispr_stream_t *s)
 {
     if (s == NULL) {
@@ -944,6 +994,38 @@ whispr_error_t whispr_stream_flush(whispr_stream_t *s)
     }
     pthread_mutex_unlock(&s->lock);
     return rc;
+}
+
+whispr_error_t whispr_stream_feed_side_ex(whispr_stream_t *s, const float *samples,
+                                         const float *side, size_t n,
+                                         bool defer_partial)
+{
+    if (s == NULL || (samples == NULL && n > 0) || (side == NULL && n > 0)) {
+        return WHISPR_ERR_INVALID_ARG;
+    }
+    if (n == 0) {
+        return WHISPR_OK;
+    }
+    pthread_mutex_lock(&s->lock);
+    whispr_error_t rc = stream_feed_side_locked(s, samples, side, n, defer_partial);
+    pthread_mutex_unlock(&s->lock);
+    return rc;
+}
+
+whispr_error_t whispr_stream_compute_side(whispr_stream_t *s, const float *samples,
+                                          size_t n, float *out, size_t out_cap)
+{
+    if (s == NULL || samples == NULL || out == NULL || out_cap < n) {
+        return WHISPR_ERR_INVALID_ARG;
+    }
+    if (n == 0) {
+        return WHISPR_OK;
+    }
+    const float *side = stream_side_locked(s, samples, n);
+    if (side != out) {
+        memcpy(out, side != NULL ? side : samples, n * sizeof(float));
+    }
+    return WHISPR_OK;
 }
 
 whispr_error_t whispr_stream_feed_ex(whispr_stream_t *s, const float *samples,
