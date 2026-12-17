@@ -32,6 +32,7 @@
 ;;; Code:
 
 (require 'subr-x)
+(require 'seq)
 
 (defgroup whispr-buffer nil
   "转写缓冲区的实时渲染、电平条与静音提醒。"
@@ -181,6 +182,36 @@ insertion-type 为 t 只为一件事：用户在灰字末尾继续打字时（�
 (defvar whispr-buffer--silence-warned nil
   "本次会话是否已经提醒过无声。")
 
+;;;; ---- V4 边沿硬件告警（合盖断麦 / 全零断流 / 语音突显）----
+
+(defconst whispr-buffer-warning-labels
+  '(("clamshell_mic_cut"       . "合盖断麦")
+    ("hardware_zero_stream"    . "麦克风断流")
+    ("voice_isolation_active"  . "语音突显"))
+  "告警码到 mode-line 徽标的映射（顺序即渲染顺序）。
+
+`mic_stream_recovered' 不在这里：它只会恢复（`active' 为 nil），永远不占
+mode-line 位置。")
+
+(defconst whispr-buffer-warning-help
+  '(("clamshell_mic_cut"
+     . "内置麦克风被合上的上盖遮住，正在录到的只是机身结构声与噪声。\
+打开上盖，或在 whispr-mic-uid 里指定外接麦克风。")
+    ("hardware_zero_stream"
+     . "连续 2 秒收到全零音频：麦克风被静音、被其他 App 独占或设备已掉线。\
+检查输入设备（M-x whispr-doctor）与 macOS 控制中心的输入选择。")
+    ("voice_isolation_active"
+     . "系统麦克风模式是「语音突显」，它在开会时会录入附近的噪声。\
+改成「标准」即可：系统设置 > 声音 > 输入 > 麦克风模式（或控制中心 > 麦克风）。"))
+  "告警码到 help-echo 排障指引的映射。")
+
+(defconst whispr-buffer--warning-order
+  '("clamshell_mic_cut" "hardware_zero_stream" "voice_isolation_active")
+  "mode-line 上告警的固定渲染顺序（与到达顺序无关，避免徽标跳行）。")
+
+(defvar whispr-buffer--warnings nil
+  "当前活跃的硬件告警码列表（已去重）。nil 表示无活跃告警。")
+
 (defvar whispr-buffer--last-mode-line nil
   "上一次真正刷新到 mode-line 的渲染字符串。")
 
@@ -243,6 +274,9 @@ POSITION 就是「写入点」：partial 与 final 都从这里开始写，随�
           whispr--partial-anchor nil)
     (setq whispr-buffer--active-buffers
           (delq (current-buffer) whispr-buffer--active-buffers))
+    ;; 会话结束：告警随会话一起消失（下一次会话不会带旧徽标）
+    (when (null whispr-buffer--active-buffers)
+      (whispr-buffer-clear-warnings))
     (whispr-buffer-mode-line-disable)))
 
 (defun whispr-buffer--set-partial-region (beg end)
@@ -610,18 +644,111 @@ EVENT 是 `whispr-ipc' 的 final 事件 plist（:text :start :end :speaker :id�
 (defun whispr-buffer-mode-line-string ()
   "mode-line 上显示的双电平片段，例如 `[REC 🎤▅▃▂▁ 🔊▂▁▁▁]'。
 
-只装在正在转写的缓冲区里（`whispr-buffer-mode-line-enable'），
-其余缓冲区返回空串，保证不会打扰用户原有的 mode-line。"
-  (cond
-   (whispr-buffer--muted " [REC 🔇 静音]")
-   (whispr-buffer--paused " [REC ⏸ 暂停]")
-   (whispr-buffer--recording
-    (concat " [REC 🎤"
-            (whispr-buffer-level-string whispr-buffer-level-history)
-            " 🔊"
-            (whispr-buffer-level-string whispr-buffer-sys-level-history)
-            "]"))
-   (t "")))
+V4：有活跃硬件告警时，在电平条后面追加醒目的徽标，例如
+`[REC ⚠️ 合盖断麦]'（带 help-echo 排障指引，鼠标悬停可看修改路径）；
+**没有告警时输出与 V3 逐字节一致** —— 既有的 mode-line 渲染契约不变。"
+  (let ((base
+         (cond
+          (whispr-buffer--muted " [REC 🔇 静音]")
+          (whispr-buffer--paused " [REC ⏸ 暂停]")
+          (whispr-buffer--recording
+           (concat " [REC 🎤"
+                   (whispr-buffer-level-string whispr-buffer-level-history)
+                   " 🔊"
+                   (whispr-buffer-level-string whispr-buffer-sys-level-history)
+                   "]"))
+          (t ""))))
+    ;; 告警只在会话期间有意义（告警事件只能来自正在采集的核心）。
+    (if (or (null whispr-buffer--warnings)
+            (string-empty-p base))
+        base
+      (concat base (whispr-buffer--warning-badges)))))
+
+(defun whispr-buffer--warning-badges ()
+  "把活跃告警渲染成 ` [REC ⚠️ …]' 串（每条告警一段，带自己的 help-echo）。"
+  (mapconcat
+   (lambda (code)
+     (propertize (concat " [REC ⚠️ " (or (cdr (assoc code
+                                                   whispr-buffer-warning-labels))
+                                         code)
+                         "]")
+                 'face 'error
+                 'help-echo (or (cdr (assoc code whispr-buffer-warning-help))
+                                "whispr：硬件告警（M-x whispr-doctor 查看详情）")))
+   (whispr-buffer-sorted-warnings) ""))
+
+(defun whispr-buffer-sorted-warnings (&optional codes)
+  "按固定顺序返回活跃告警码，未知码附在尾部。
+
+CODES 缺省为 `whispr-buffer--warnings'。固定顺序让 mode-line 不会因为
+事件到达先后而跳行。"
+  (let* ((all (or codes whispr-buffer--warnings))
+         (known (seq-filter (lambda (c) (memq c all)) whispr-buffer--warning-order))
+         (other (seq-filter (lambda (c) (not (memq c whispr-buffer--warning-order)))
+                            all)))
+    (append known other)))
+
+(defun whispr-buffer-active-warnings ()
+  "返回当前活跃告警码列表（给测试/doctor/调试用）。"
+  (whispr-buffer-sorted-warnings whispr-buffer--warnings))
+
+(defun whispr-buffer-clear-warnings (&optional _reason)
+  "清空告警表并立刻恢复正常电平条（停录/拆缓冲区时调用）。"
+  (when whispr-buffer--warnings
+    (setq whispr-buffer--warnings nil)
+    (whispr-buffer-refresh-mode-line t)))
+
+;;;###autoload
+(defun whispr-buffer-note-warning (event)
+  "处理核心的 `warning' 边沿事件 EVENT（V4）。
+
+行为：
+ * `active' 为真：同一个告警码只记一次（**去重**），立即上 mode-line，
+   并在 Echo Area 提示一次（不重复剧屏）；
+ * `active' 为假：即刻从表里移除恢复；`mic_stream_recovered' 还会
+   一并清掉 `clamshell_mic_cut' / `hardware_zero_stream'（核心的
+   `clears' 字段也会被尊重），防止“已经恢复但徽标还在”；
+ * 有硬件告警时不弹泛化的“3 秒没声音”看门狗提示（见
+   `whispr-buffer--check-silence'）。
+
+返回当前活跃告警码列表。"
+  (let* ((code (plist-get event :code))
+         (active (plist-get event :active))
+         (msg (plist-get event :msg))
+         (clears (plist-get event :clears))
+         (label (cdr (assoc code whispr-buffer-warning-labels))))
+    (when (stringp code)
+      ;; 1) 恢复事件带来的 clears（可能清掉多条）
+      (when (listp clears)
+        (setq whispr-buffer--warnings (seq-difference whispr-buffer--warnings
+                                                      clears)))
+      ;; 2) 本条自己的边沿
+      (cond
+       (active
+        (unless (member code whispr-buffer--warnings)
+          (setq whispr-buffer--warnings
+                (append whispr-buffer--warnings (list code)))
+          ;; **只提示一次**：同一告警码重复上报不再剧 Echo Area
+          (message "whispr：%s%s"
+                   (or label code)
+                   (if (and (stringp msg) (not (string-empty-p msg)))
+                       (concat " —— " msg)
+                     ""))))
+       (t
+        ;; 用 `delete'（equal）而不是 `delq'（eq）：告警码是字符串，
+        ;; 不同事件里的同名码未必是同一个 Lisp 对象。
+        (setq whispr-buffer--warnings (delete code whispr-buffer--warnings))
+        ;; “音频流恢复”语义上同时意味着两条断流告警结束
+        (when (equal code "mic_stream_recovered")
+          (setq whispr-buffer--warnings
+                (seq-difference whispr-buffer--warnings
+                                '("clamshell_mic_cut"
+                                  "hardware_zero_stream"))))))
+      (unless (null whispr-buffer--warnings)
+        ;; 有硬件告警时，不重复提示泛化的“没声音”
+        (setq whispr-buffer--silence-warned t))
+      (whispr-buffer-refresh-mode-line t))
+    (whispr-buffer-sorted-warnings whispr-buffer--warnings)))
 
 (defun whispr-buffer-mode-line-enable ()
   "在 mode-line 最前面装上实时电平指示。"
@@ -697,8 +824,11 @@ FORCE 为 nil 时只有渲染后的字符串与上次不同、且距上次刷新
     (when (and (not whispr-buffer--silence-warned)
                (>= whispr-buffer--silent-samples (whispr-buffer--silence-samples)))
       (setq whispr-buffer--silence-warned t)
-      (message "whispr：已连续 %.1f 秒没有任何声音 —— 检查输入设备（M-x whispr-doctor）或系统静音键"
-               whispr-silence-warning-seconds)))
+      ;; V4：已经有具体硬件告警时，不再弹泛化的“没声音”提示：告警徽标已经在
+      ;; mode-line 上告诉用户真正原因（合盖断麦 / 全零断流）。
+      (unless whispr-buffer--warnings
+        (message "whispr：已连续 %.1f 秒没有任何声音 —— 检查输入设备（M-x whispr-doctor）或系统静音键"
+                 whispr-silence-warning-seconds))))
    (t
     (setq whispr-buffer--silent-samples 0))))
 

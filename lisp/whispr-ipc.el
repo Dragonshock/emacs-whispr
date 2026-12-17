@@ -125,14 +125,22 @@ nil 表示自动探测：优先仓库内 `build/whisper-core`（开发时的最�
     ("mute" . ("status" "muted"))
     ("stop" . ("status" "stopped"))
     ("transcribe_file" . ("status" "transcribe_done"))
+    ("set_options" . ("status" "options_updated"))
     ("rename_speaker" . "speaker_renamed")
     ("enroll_speaker" . "speaker_enrolled")
     ("list_speakers" . "speakers"))
   "同步请求和回复事件的对应关系。")
 
 (defconst whispr-ipc--stream-events
-  '("level" "partial" "final" "status")
-  "流式事件：不是任何请求的回复，同步等待时必须跳过。")
+  '("level" "partial" "final" "status" "warning")
+  "流式事件：不是任何请求的回复，同步等待时必须跳过。
+
+`warning' 是 V4 的边沿硬件告警（合盖断麦 / 全零断流 / 语音突显），
+固定字段：`code'（`clamshell_mic_cut' / `hardware_zero_stream' /
+`voice_isolation_active' / `mic_stream_recovered'）、`active'（t/nil）、
+`severity'（error/warn/info）、`msg'（可直接展示的中文），恢复事件额外带
+`clears'（需要一并清掉的告警码列表）。它永远不是任何命令的回复，
+所以同步 `whispr-ipc-call' 等待时必须跳过。")
 
 (defun whispr-ipc--reply-p (expected event)
   "EVENT 是否就是 EXPECTED 描述的那条回复。
@@ -402,6 +410,22 @@ stdio 模式下子进程会被结束。"
 (defun whispr-ipc-ping ()
   "发一个 ping，返回是否收到 pong。"
   (equal (plist-get (whispr-ipc-call "ping") :ev) "pong"))
+
+(defun whispr-ipc-set-options (&rest options)
+  "同步发一条 `set_options' 并把 OPTIONS（plist）原样带上。
+
+OPTIONS 与 `whispr-ipc-call' 的 PARAMS 一致，典型用法：
+
+  (whispr-ipc-set-options :farfield_agc t)        ; 强制开
+  (whispr-ipc-set-options :farfield_agc :false)   ; 强制关
+  (whispr-ipc-set-options :farfield_agc \"auto\")   ; 回到自动推导
+
+成功时回复是 `(:ev \"status\" :state \"options_updated\" :farfield_agc BOOL)'，
+其中 `:farfield_agc' 是**核心实际生效**的值（auto 已被推导成 t/nil）。
+未连接或超时时返回带 `:ev \"error\"' 的 plist，不抛异常（会中热切不该把
+用户甩进 debugger）。V4 之前的核心不认识这条命令，会回 unknown_command，
+调用方按 `:ev' 判断即可，不会影响任何旧流程。"
+  (whispr-ipc-call "set_options" options whispr-ipc-request-timeout))
 
 (defun whispr-ipc-shutdown ()
   "请求 Helper 优雅退出（清理 socket 文件）并断开连接。

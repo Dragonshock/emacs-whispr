@@ -38,7 +38,19 @@
   "start 时使用的 ASR 引擎。"
   :type '(choice (const :tag "SenseVoice（默认，中英混说）" "sensevoice")
                  (const :tag "Whisper（M3 起可用）" "whisper")
-                 (const :tag "FireRedASR-2 + 480ms 流式预览（V2 推荐）" "firered"))
+                 (const :tag "FireRedASR-2 + 480ms 流式预览（V2 推荐）" "firered")
+                 (const :tag "Apple SpeechAnalyzer（ANE，macOS 26+，零模型）" "apple"))
+  :group 'whispr)
+
+(defcustom whispr-farfield-agc 'auto
+  "会议远场增强（两级 DSP）的缺省开关，V4 起会中可用 C-c C-f 热切换。
+
+`auto' 表示交给核心推导（目前等价于「线下圆桌会议时开启」）；
+t 强制开启；nil 强制关闭。会中热切换用 `set_options' 实现，0 ms 生效、
+不重启音频设备、不截断正在录制的 WAV。"
+  :type '(choice (const :tag "自动（线下会议时开启）" auto)
+                 (const :tag "强制开启" t)
+                 (const :tag "强制关闭" nil))
   :group 'whispr)
 
 (defcustom whispr-language "auto"
@@ -285,21 +297,38 @@ TRANSPORT 为 nil 时用 `whispr-ipc-transport'；不过非交互（`emacs
             (when hotwords-file
               (list :hotwords_file hotwords-file)))))
 
-(defun whispr--start-params (audio &optional mode)
+(defun whispr--start-params (audio &optional mode scene)
   "构造 start 命令的参数；AUDIO 为 nil 时不带 `save_audio_path'。
 
-MODE 为 `meeting' 且 `whispr-meeting-system-audio' 非 nil 时请求系统
-音频内录（混音在核心 mixer 里完成）。"
-  (append (list :engine whispr-engine :lang whispr-language
-                :system_audio (if (and (eq mode 'meeting)
-                                       whispr-meeting-system-audio)
-                                  t :false)
-                :streaming_preview (if whispr-streaming-preview t :false))
-          (whispr--hotword-params)
-          (when (and whispr-mic-uid (not (string-empty-p whispr-mic-uid)))
-            (list :mic_uid whispr-mic-uid))
-          (when audio
-            (list :save_audio_path audio))))
+MODE 为 `meeting' 时会议相关字段才会下发。
+
+SCENE（`offline' / `online' / `auto' / nil）是 V4 的会议场景：
+  * `offline' —— 显式发 `meeting_mode: \"offline\"' 且 system_audio 恒为假
+    （核心另有硬短路，这里只是不白白请求一次）；
+  * `online'  —— 发 `meeting_mode: \"online\"'，system_audio 按
+    `whispr-meeting-system-audio' 决定；
+  * `auto' / nil —— **与 V3 逐字段一致**：不发 meeting_mode，system_audio
+    直接跟随 `whispr-meeting-system-audio'（核心据此推导 online/dictation）。
+    `auto' 在调用这里之前就该用 `whispr-meeting--resolve-scene' 解析掉，
+    保留这条分支只是为了不破坏既有调用方（测试里只传两个参数）。"
+  (let* ((online (pcase scene
+                   ;; 线上会议是否真的内录仍由用户配置决定（offline 恒不内录）
+                   ('online (and whispr-meeting-system-audio t))
+                   ('offline nil)
+                   (_ (and whispr-meeting-system-audio t)))))
+    (append (list :engine whispr-engine :lang whispr-language
+                  :system_audio (if (and (eq mode 'meeting) online) t :false)
+                  :streaming_preview (if whispr-streaming-preview t :false))
+            (when (and (eq mode 'meeting) (memq scene '(offline online)))
+              (list :meeting_mode (symbol-name scene)))
+            ;; 远场增强：auto 交给核心推导（线下会议自动开启），其余显式下发
+            (when (and (eq mode 'meeting) (not (eq whispr-farfield-agc 'auto)))
+              (list :farfield_agc (if whispr-farfield-agc t :false)))
+            (whispr--hotword-params)
+            (when (and whispr-mic-uid (not (string-empty-p whispr-mic-uid)))
+              (list :mic_uid whispr-mic-uid))
+            (when audio
+              (list :save_audio_path audio)))))
 
 (defun whispr--next-audio-path (mode)
   "按 MODE 决定这次会话的原声路径；不保存原声时返回 nil。
@@ -410,6 +439,8 @@ MODE 为 `meeting' 且 `whispr-meeting-system-audio' 非 nil 时请求系统
     ("partial" (whispr--on-partial (plist-get event :text)))
     ("final" (whispr--on-final event))
     ("status" (when whispr--session (whispr--handle-status event)))
+    ;; V4：硬件边沿告警（合盖断麦 / 全零断流 / 语音突显）→ mode-line 徽标
+    ("warning" (when whispr--session (whispr-buffer-note-warning event)))
     ("error" (when whispr--session (whispr--handle-error event)))
     ;; M2-A：CoreAudio 设备列表变更。核心用非阻塞方式广播，**不打断**正在
     ;; 进行的音频流；这里只转给可选 hook，默认什么也不做。
@@ -444,8 +475,11 @@ NOTE 非空时在 minibuffer 里额外说一句。可以重复调用。"
 
 ;;;; ============================== 启动与命令 ==============================
 
-(defun whispr--begin-session (mode buffer audio)
+(defun whispr--begin-session (mode buffer audio &optional scene)
   "在 BUFFER 里开始 MODE 会话，原声写进 AUDIO（可为 nil）。
+
+SCENE 是 V4 的会议场景（`offline' / `online' / nil），直接决定 start 请求
+里的 `meeting_mode' 与 system_audio；听写恒为 nil。
 
 听写的写入点永远是「当前光标处」（蓝图 4.2 / `whispr-dictate' 的承诺）：
 即使光标在文档中间，语音文字也从那里插入，而不是追到文件末尾。会议模式
@@ -470,9 +504,11 @@ NOTE 非空时在 minibuffer 里额外说一句。可以重复调用。"
         (list :mode mode :buffer buffer :state 'starting
               :paused nil :mic-muted nil :sys-muted nil :core-paused nil
               :engine whispr-engine :audio audio
+              ;; V4：本场会议场景（会中 C-c C-a 会翻转它）
+              :scene (and (eq mode 'meeting) (or scene 'online))
               :started (float-time)))
   (whispr-buffer-reset-level t nil nil)
-  (let ((reply (whispr-ipc-call "start" (whispr--start-params audio mode)
+  (let ((reply (whispr-ipc-call "start" (whispr--start-params audio mode scene)
                                 whispr-start-timeout)))
     (if (equal (plist-get reply :ev) "status")
         (progn
@@ -527,24 +563,100 @@ resume 实现：静音麦克风时对方的声音与主时钟都要继续。"
     (message "whispr：开始听写 —— 停顿会自动定稿；再执行一次或 M-x whispr-stop 结束"))))
 
 ;;;###autoload
-(defun whispr-meeting ()
-  "新建会议缓冲区 `*Whispr: MM-DD HH:MM*' 并开始实时转写。
+(defun whispr-meeting (&optional flip)
+  "新建会议缓冲区并开始实时转写（**零提问**，按下即开录）。
+
+缺省场景取 `whispr-meeting-default-scene'：
+  * `auto'（代码默认）跟随 `whispr-meeting-system-audio' —— 与 V3 完全一致；
+  * `offline' 线下圆桌远场（单麦直录、硬短路系统内录）；
+  * `online' 线上会议（可选系统内录 + 双轨混音）。
+
+FLIP 非 nil（`C-u M-x whispr-meeting'）时**翻转本次场景**：
+`offline' ↔ `online'，仍然零提问、不改用户配置。两条显式命令
+`whispr-meeting-offline' / `whispr-meeting-online' 等价于直接指定场景。
 
 缓冲区自带 `#+TITLE:' / `#+ENGINE:' / `#+AUDIO:' 元信息头、
 `* 转写正文' 与 `* AI 会议纪要'；原声默认写到
 `~/.whispr/audio/YYYYMMDD_HHMMSS.wav'。定稿文字按
 `- [HH:MM:SS] [我/对方] 文本' 落进正文区。快捷键：C-c C-p 暂停/继续、
 C-c C-m 麦克风静音、C-c C-y 电脑系统音频静音、C-c C-s 停止、
-RET / C-c C-o 回放该句原声、C-c C-g 生成 AI 纪要、C-c C-e 导出、
-C-c C-h 打开历史库。"
-  (interactive)
+C-c C-f 远场增强热开关、C-c C-a 切换场景、RET / C-c C-o 回放该句原声、
+C-c C-g 生成 AI 纪要、C-c C-e 导出、C-c C-h 打开历史库。"
+  (interactive "P")
+  (let* ((base (whispr-meeting--resolve-scene whispr-meeting-default-scene))
+         (scene (if flip
+                    (if (eq base 'online) 'offline 'online)
+                  base)))
+    (whispr--meeting-start scene)))
+
+(defun whispr--meeting-start (&optional scene)
+  "以 SCENE（`offline' / `online'）开始一场会议；SCENE 为 nil 时按缺省值。"
   (when (whispr--session-active-p)
     (user-error "whispr：已有转写在进行中，先 M-x whispr-stop"))
-  (let* ((audio (whispr--next-audio-path 'meeting))
-         (buffer (whispr-meeting-create whispr-engine audio whispr-language)))
+  (let* ((scene (or scene
+                    (whispr-meeting--resolve-scene whispr-meeting-default-scene)))
+         (audio (whispr--next-audio-path 'meeting))
+         (buffer (whispr-meeting-create whispr-engine audio whispr-language))
+         (scene-name (if (eq scene 'offline) "线下圆桌（远场单麦）" "线上会议")))
     (pop-to-buffer buffer)
-    (whispr--begin-session 'meeting buffer audio)
-    (message "whispr：会议转写已开始（C-c C-p 暂停 / C-c C-m 麦克风 / C-c C-y 系统音频 / C-c C-s 停止）")))
+    (whispr--begin-session 'meeting buffer audio scene)
+    (message "whispr：%s转写已开始（C-c C-f 远场 / C-c C-a 场景 / C-c C-p 暂停 / C-c C-s 停止）"
+             scene-name)))
+
+;;;###autoload
+(defun whispr-toggle-farfield (&optional state)
+  "会中热开关远场增强（经 `set_options'，0 ms 生效、不重启音频设备）。
+
+STATE 为 nil 时在「开 / 关」之间翻转；也可传 t / :false / \"auto\"。
+没有会话时只修改 `whispr-farfield-agc'，下一次 start 生效。"
+  (interactive)
+  (let* ((target (cond ((eq state t) t)
+                       ((memq state '(:false off)) nil)
+                       ((equal state "auto") 'auto)
+                       (t (not (whispr--sget :farfield)))))
+         (value (if (eq target 'auto) "auto" (if target t :false))))
+    (setq whispr-farfield-agc (if (eq target 'auto) 'auto target))
+    (if (not (whispr-ipc-connected-p))
+        (message "whispr：尚未连接 Helper，远场增强已记为 %s（下一次开录生效）"
+                 (if target "开启" "关闭"))
+      (let ((reply (whispr-ipc-set-options :farfield_agc value)))
+        (if (equal (plist-get reply :ev) "status")
+            (let ((actual (and (plist-get reply :farfield_agc) t)))
+              ;; 没有会话时绝不写会话 plist（否则会把 nil 变成半个会话）
+              (when whispr--session
+                (whispr--sput :farfield actual))
+              (message "whispr：远场增强 %s（0 ms 生效，录音与 WAV 不受影响）"
+                       (if actual "已开启" "已关闭")))
+          (message "whispr：切换远场失败（%s）"
+                   (or (plist-get reply :message)
+                       (plist-get reply :code)
+                       "未知原因")))))))
+
+;;;###autoload
+(defun whispr-meeting-switch-scene (&optional scene)
+  "切换会议场景（`offline' 线下圆桌 ↔ `online' 线上会议）。
+
+SCENE 为 nil 时翻转当前场景。没有会话时直接以该场景开一场会议。
+
+**会中调用不会重启采集**：系统内录通道无法在录音中途无损加入或移出
+（重启会截断正在写的 WAV、清空 streaming 时间轴），所以这里只把场景记为
+目标值、并用 `set_options' 立刻把远场增强热切到该场景的缺省值；采集通道
+的切换从下一次开录生效 —— 提示里会明确说明这一点，不假装已经换好。"
+  (interactive)
+  (let* ((current (whispr--sget :scene))
+         (target (or scene
+                     (if (eq current 'online) 'offline 'online)))
+         (name (if (eq target 'offline) "线下圆桌（远场单麦）" "线上会议")))
+    (cond
+     ((not (whispr--session-active-p))
+      (whispr--meeting-start target))
+     (t
+      (when whispr--session
+        (whispr--sput :scene target))
+      ;; 线下圆桌：远场 auto（核心据此开启）；线上：关闭远场
+      (whispr-toggle-farfield (if (eq target 'offline) "auto" :false))
+      (message "whispr：场景已切到%s —— 远场增强已即时生效；系统内录通道要到下一次 M-x whispr-meeting 才切换（会中重启会截断正在录的 WAV）"
+               name)))))
 
 ;;;###autoload
 (defun whispr-stop ()
@@ -926,6 +1038,82 @@ PROCS 来自 `list_devices` 的 `audio_processes'（Helper 只下发正在发声
 
 ;;; ============================== 报告 ==============================
 
+;;;; ============================== V4 诊断段 ==============================
+
+(defconst whispr-doctor--mic-mode-names
+  '(("standard" . "标准")
+    ("voice_isolation" . "语音突显")
+    ("wide_spectrum" . "宽谱")
+    ("raw" . "原始（无处理）")
+    ("unknown" . "未知"))
+  "系统麦克风模式的显示名。")
+
+(defun whispr-doctor--mic-mode-name (mode)
+  "把核心上报的 MODE 字符串翻成可读中文。"
+  (or (cdr (assoc mode whispr-doctor--mic-mode-names))
+      (or mode "未知")))
+
+(defun whispr-doctor--v4-section (&optional hello)
+  "返回「V4 macOS 27.3 远场与 ANE 诊断」段。
+
+HELLO 是核心的 hello 回复（nil 表示没连上）：字段全部来自核心的增量上报
+（mic_mode / preferred_mic_mode / clamshell_closed / farfield_agc /
+realtime_safe_sink_node / apple_speech_ready / apple_speech）。"
+  (let* ((mic-mode (plist-get hello :mic_mode))
+         (preferred (plist-get hello :preferred_mic_mode))
+         (clamshell (plist-get hello :clamshell_closed))
+         (has-clamshell (plist-get hello :has_clamshell))
+         (farfield (plist-get hello :farfield_agc))
+         (rt-safe (plist-get hello :realtime_safe_sink_node))
+         (apple-ready (plist-get hello :apple_speech_ready))
+         (speech (plist-get hello :apple_speech))
+         (installed (plist-get speech :installed_locales))
+         (requested (plist-get speech :requested_locale))
+         (apple-available (plist-get speech :available)))
+    (with-temp-buffer
+      (insert "V4 macOS 27.3 远场与 ANE\n")
+      (insert (format "  %-24s: %s\n" "麦克风模式（系统）"
+                      (if hello (whispr-doctor--mic-mode-name mic-mode) "未连接")))
+      (insert (format "  %-24s: %s\n" "期望模式"
+                      (if hello (whispr-doctor--mic-mode-name preferred) "未连接")))
+      (insert (format "  %-24s: %s\n" "上盖状态"
+                      (cond
+                       ((or (null hello) (not has-clamshell)) "无合盖传感器（台式机/外接）")
+                       (clamshell "已合盖 —— 内置麦克风被遮挡")
+                       (t "已打开（内置麦克风可用）"))))
+      (insert (format "  %-24s: %s\n" "远场增强 (farfield_agc)"
+                      (if (null hello) "未连接"
+                        (if farfield "已生效（100 Hz 高通 + 句级均衡）" "未生效"))))
+      (insert (format "  %-24s: %s\n" "AVAudioSinkNode 实时安全"
+                      (cond ((null hello) "未连接")
+                            (rt-safe "支持（RealtimeSafe 接收器）")
+                            (t "不支持（退回普通接收器）"))))
+      (insert (format "  %-24s: %s\n" "Apple SpeechAnalyzer (ANE)"
+                      (cond ((null hello) "未连接")
+                            (apple-ready "可用 —— engine \"apple\" 已注册")
+                            (t "不可用（需 macOS 26+ 且系统语音模型可用）"))))
+      (insert (format "  %-24s: %s\n" "已装离线语种"
+                      (if (and installed (listp installed))
+                          (string-join installed ", ")
+                        (if hello "（无）" "未连接"))))
+      (dolist (pair '(("zh_cn_status" . "zh_CN")
+                      ("en_us_status" . "en_US")
+                      ("yue_cn_status" . "yue_CN")))
+        (insert (format "  %-24s: %s\n"
+                        (format "%s 状态" (cdr pair))
+                        (or (plist-get speech (intern (concat ":" (car pair))))
+                            (if hello "unknown" "未连接")))))
+      (when (or requested apple-available)
+        (insert (format "  %-24s: %s（requested_locale %s）\n"
+                        "语种资产可用性"
+                        (if apple-available "可用" "不可用")
+                        (or requested "zh_CN"))))
+      (when (and hello (equal mic-mode "voice_isolation"))
+        (insert "\n  提示：系统麦克风当前是「语音突显」，开会时会连环境噪声一起录入。\n")
+        (insert "        改成「标准」：系统设置 > 声音 > 输入 > 麦克风模式\n")
+        (insert "        （或菜单栏控制中心 > 麦克风 > 取消「语音突显」）。\n"))
+      (buffer-string))))
+
 (defun whispr-doctor--report ()
   "采集并返回完整的诊断报告字符串（不打印）。"
   (let* ((app-path (whispr-ipc--expand whispr-helper-app-path))
@@ -1096,6 +1284,10 @@ PROCS 来自 `list_devices` 的 `audio_processes'（Helper 只下发正在发声
                           (format "%.0f 秒后断开 socket（核心空闲自动退出释放内存）"
                                   whispr-idle-disconnect-seconds)
                         "关闭")))
+      (insert "\n")
+
+      ;; V4：macOS 27.3 远场 / 合盖 / 语音突显 / ANE 诊断
+      (insert (whispr-doctor--v4-section (and transport hello)))
       (insert "\n")
 
       ;; 只在真的需要用户动手时才给提示

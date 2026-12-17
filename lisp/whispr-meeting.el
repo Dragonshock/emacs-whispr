@@ -35,6 +35,9 @@
                   (session-id old-speaker new-speaker))
 (defvar whispr-storage--session-id)
 (defvar whispr-language)
+;; 定义在 whispr.el；本文件被它在运行时 require，编译时只需要声明
+(defvar whispr-meeting-system-audio)
+(defvar whispr-engine)
 
 (defgroup whispr-meeting nil
   "会议实时转写缓冲区。"
@@ -45,7 +48,24 @@
   "会议模式默认使用的 ASR 引擎。"
   :type '(choice (const :tag "SenseVoice" "sensevoice")
                  (const :tag "Whisper" "whisper")
-                 (const :tag "FireRedASR-2 + 480ms 流式预览（V2 推荐）" "firered"))
+                 (const :tag "FireRedASR-2 + 480ms 流式预览（V2 推荐）" "firered")
+                 (const :tag "Apple SpeechAnalyzer（ANE，macOS 26+，零模型）" "apple"))
+  :group 'whispr-meeting)
+
+(defcustom whispr-meeting-default-scene 'auto
+  "`M-x whispr-meeting' 缺省的会议场景。
+
+`offline' 线下圆桌远场（单麦直录、硬短路系统内录，无菜单栏紫点）；
+`online' 线上会议（可选系统音频内录与双轨混音）；
+`auto' 跟随旧版 `whispr-meeting-system-audio'：开启则 `online'，否则
+`offline'。
+
+代码默认值就是 `auto'（而不是蓝图里描述的 `offline'），因为这是 100%
+向后兼容的选项：既有用户的 `whispr-meeting-system-audio' 配置与既有
+单元测试的语义一字不变。想要默认线下开会，把它设为 `offline' 即可。"
+  :type '(choice (const :tag "跟随系统内录开关（兼容 V3）" auto)
+                 (const :tag "线下圆桌远场（单麦）" offline)
+                 (const :tag "线上会议（可选系统内录）" online))
   :group 'whispr-meeting)
 
 (defcustom whispr-meeting-audio-directory (expand-file-name "~/.whispr/audio")
@@ -106,6 +126,9 @@
     (define-key map (kbd "C-c C-y") 'whispr-toggle-system-audio-mute)
     (define-key map (kbd "C-c C-o") 'whispr-meeting-play-at-point)
     (define-key map (kbd "C-c C-r") 'whispr-meeting-rename-speaker)
+    ;; V4：会中热开关
+    (define-key map (kbd "C-c C-f") 'whispr-toggle-farfield)
+    (define-key map (kbd "C-c C-a") 'whispr-meeting-switch-scene)
     (define-key map (kbd "C-c C-g") 'whispr-summary-generate)
     (define-key map (kbd "C-c C-k") 'whispr-summary-abort)
     (define-key map (kbd "C-c C-e") 'whispr-export)
@@ -117,12 +140,16 @@
 C-c C-p 暂停/继续、C-c C-s 停止、C-c C-m 麦克风静音、C-c C-y 电脑系统
 音频静音、C-c C-r 给说话人改名并可选注册声纹、C-c C-g 生成 AI 会议纪要、
 C-c C-k 中断流式生成、C-c C-e 导出、C-c C-h 打开历史库、RET / C-c C-o
-回放光标所在句的原声（再按一次停止）。")
+回放光标所在句的原声（再按一次停止）、C-c C-f 热切远场增强（set_options，
+0 ms 生效不重启设备）、C-c C-a 在线下圆桌 / 线上会议之间切换。")
 
 (declare-function whispr-pause-or-resume "whispr" ())
 (declare-function whispr-stop "whispr" ())
 (declare-function whispr-toggle-mute "whispr" ())
 (declare-function whispr-toggle-system-audio-mute "whispr" ())
+(declare-function whispr-toggle-farfield "whispr" (&optional state))
+(declare-function whispr-meeting-switch-scene "whispr" (&optional scene))
+(declare-function whispr--meeting-start "whispr" (&optional scene))
 (declare-function whispr-summary-generate "whispr-summary" (&optional kind))
 (declare-function whispr-summary-abort "whispr-summary" ())
 (declare-function whispr-export "whispr" (&optional format output session))
@@ -138,6 +165,40 @@ C-c C-k 中断流式生成、C-c C-e 导出、C-c C-h 打开历史库、RET / C-
   (setq-local truncate-lines nil)
   (when (boundp 'org-hide-emphasis-markers)
     (setq-local org-hide-emphasis-markers nil)))
+
+;;;; ------------------------------ 会议场景 ------------------------------
+
+(defun whispr-meeting--resolve-scene (scene)
+  "把 SCENE（`auto' / `offline' / `online'）解析成实际场景。
+
+返回 `offline' 或 `online'。`auto'（以及任何未知值）跟随旧版
+`whispr-meeting-system-audio'：开启则线上，否则线下 —— 这就是 V3 行为，
+所以把默认值设为 `auto' 不会改变任何现有用户的行为。"
+  (pcase scene
+    ('offline 'offline)
+    ('online 'online)
+    (_ (if whispr-meeting-system-audio 'online 'offline))))
+
+(defun whispr-meeting--start-with-autoload (scene)
+  "调用 whispr.el 里的会议启动器；被 autoload 单独加载时先 require。"
+  (unless (fboundp 'whispr--meeting-start)
+    (require 'whispr))
+  (whispr--meeting-start scene))
+
+;;;###autoload
+(defun whispr-meeting-offline ()
+  "零提问开一场线下圆桌会议（远场单麦，硬短路系统内录）。
+
+不等价于把 `whispr-meeting-default-scene' 改成 `offline'：本条只影响
+本次会话，下一次 `M-x whispr-meeting' 仍按用户配置。"
+  (interactive)
+  (whispr-meeting--start-with-autoload 'offline))
+
+;;;###autoload
+(defun whispr-meeting-online ()
+  "零提问开一场线上会议（按 `whispr-meeting-system-audio' 请求系统内录）。"
+  (interactive)
+  (whispr-meeting--start-with-autoload 'online))
 
 ;;;; ------------------------------ 元信息头 ------------------------------
 
