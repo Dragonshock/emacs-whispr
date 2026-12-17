@@ -177,6 +177,54 @@ typedef enum {
     WHISPR_RUN_SOCKET,              /* 默认：Unix Domain Socket 守护进程 */
 } whispr_run_mode_t;
 
+/* ============================== V4 会议场景 ============================== */
+
+/*
+ * 会议场景（IPC start 的 "meeting_mode"）。它决定的是**采集链路拓扑**，
+ * 而不仅是 DSP 开关：
+ *   dictation 单麦听写：只跑 100 Hz 高通防喷麦，增益恒 1.0x（键盘/呼吸声
+ *             不能被放大），不碰 system_audio 语义；
+ *   offline   线下圆桌远场：单麦直录，强制不拉系统内录 / 不建聚合设备，
+ *             Stage-A 预增益 + Stage-B 句级均衡默认开启；
+ *   online    线上会议：麦克风（+ 可选系统内录）双轨，默认关闭远场增强。
+ */
+typedef enum {
+    WHISPR_MEETING_DICTATION = 0,   /* 默认：听写 / 零问候快速录入 */
+    WHISPR_MEETING_OFFLINE,         /* 线下圆桌会议（远场） */
+    WHISPR_MEETING_ONLINE,          /* 线上远程会议（可能带系统内录） */
+} whispr_meeting_mode_t;
+
+const char *whispr_meeting_mode_str(whispr_meeting_mode_t m);
+
+/*
+ * 远场增强开关（IPC 的 "farfield_agc"）。
+ * AUTO 的语义：只有 meeting_mode == offline 时才真正启用 Stage-A 预增益与
+ * Stage-B 句级均衡；dictation / online 一律视为 OFF（仅保留 100 Hz 高通）。
+ * 用户在任意模式下都可以显式 ON / OFF 覆盖。
+ */
+typedef enum {
+    WHISPR_FARFIELD_AUTO = 0,       /* 默认：按会议场景自动推导 */
+    WHISPR_FARFIELD_ON,             /* 强制开启 */
+    WHISPR_FARFIELD_OFF,            /* 强制关闭 */
+} whispr_farfield_setting_t;
+
+const char *whispr_farfield_setting_str(whispr_farfield_setting_t f);
+
+/*
+ * 系统麦克风模式（对应 AVCaptureDevice activeMicrophoneMode /
+ * preferredMicrophoneMode，macOS 12+）。
+ * 远场会议里用户误在控制中心开「语音突显」会被系统波束成形抹掉 1.5 米外
+ * 同事的人声，所以核心层要能读到它并告警。
+ */
+typedef enum {
+    WHISPR_MIC_MODE_UNKNOWN = 0,    /* 查询失败 / 系统不支持 */
+    WHISPR_MIC_MODE_STANDARD,       /* 标准 */
+    WHISPR_MIC_MODE_WIDE_SPECTRUM,  /* 宽谱（远场会议推荐） */
+    WHISPR_MIC_MODE_VOICE_ISOLATION, /* 语音突显（近讲波束成形，远场禁用） */
+} whispr_mic_mode_t;
+
+const char *whispr_mic_mode_str(whispr_mic_mode_t m);
+
 /* VAD / 滑窗参数（首版默认值，M1 起可实测微调） */
 typedef struct {
     float   vad_threshold;          /* 语音概率阈值，Silero 默认 0.5 */
@@ -226,6 +274,13 @@ typedef struct {
     bool  streaming_preview;
     int   level_hz;                          /* 音量电平推送频率上限（默认 10） */
     int   idle_exit_seconds;                 /* 空闲自动退出秒数，0 = 不退出 */
+
+    /* ---- V4：会议场景与远场增强（默认值与 V3 行为逐字节等价）---- */
+    whispr_meeting_mode_t      meeting_mode;   /* 默认 dictation */
+    whispr_farfield_setting_t  farfield_agc;   /* 默认 auto（仅 offline 生效） */
+    /* 可选 AVAudioEngine + VoiceProcessingIO 外放回声消除采集后端。
+     * 默认 false：线下会议与戴耳机线上会议都走轻量 miniaudio AUHAL。 */
+    bool                       voice_processing;
 
     whispr_vad_config_t vad;
 } whispr_config_t;

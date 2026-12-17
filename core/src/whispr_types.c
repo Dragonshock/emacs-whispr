@@ -45,6 +45,37 @@ const char *whispr_transport_str(whispr_transport_t t)
     return "unknown";
 }
 
+const char *whispr_meeting_mode_str(whispr_meeting_mode_t m)
+{
+    switch (m) {
+    case WHISPR_MEETING_DICTATION: return "dictation";
+    case WHISPR_MEETING_OFFLINE:   return "offline";
+    case WHISPR_MEETING_ONLINE:    return "online";
+    }
+    return "dictation";
+}
+
+const char *whispr_farfield_setting_str(whispr_farfield_setting_t f)
+{
+    switch (f) {
+    case WHISPR_FARFIELD_AUTO: return "auto";
+    case WHISPR_FARFIELD_ON:   return "on";
+    case WHISPR_FARFIELD_OFF:  return "off";
+    }
+    return "auto";
+}
+
+const char *whispr_mic_mode_str(whispr_mic_mode_t m)
+{
+    switch (m) {
+    case WHISPR_MIC_MODE_UNKNOWN:         return "unknown";
+    case WHISPR_MIC_MODE_STANDARD:        return "standard";
+    case WHISPR_MIC_MODE_WIDE_SPECTRUM:   return "wide_spectrum";
+    case WHISPR_MIC_MODE_VOICE_ISOLATION: return "voice_isolation";
+    }
+    return "unknown";
+}
+
 const char *whispr_error_str(whispr_error_t e)
 {
     switch (e) {
@@ -111,6 +142,13 @@ void whispr_config_defaults(whispr_config_t *cfg)
     cfg->streaming_preview = true;
     cfg->level_hz          = 10;
     cfg->idle_exit_seconds = 60;
+
+    /* V4 默认值与 V3 行为等价：听写模式、远场增强 auto（不生效）、
+     * 不启用 VoiceProcessingIO。IPC start 未显式传 meeting_mode 时由
+     * main.c 按 system_audio 自动推导，单测/脚本行为零偏移。 */
+    cfg->meeting_mode     = WHISPR_MEETING_DICTATION;
+    cfg->farfield_agc     = WHISPR_FARFIELD_AUTO;
+    cfg->voice_processing = false;
 
     cfg->vad.vad_threshold     = 0.5f;
     cfg->vad.vad_min_silence_ms = 500;

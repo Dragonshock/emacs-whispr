@@ -237,6 +237,116 @@ uint64_t whispr_sys_audio_overflow_samples(const whispr_sys_audio_t *sa);
 /* 最近一次 start 失败的可读原因（成功时为空串）。 */
 const char *whispr_sys_audio_detail(const whispr_sys_audio_t *sa);
 
+/* =============== V4：macOS 27.3 平台能力底座（硬件健康） =============== */
+
+/*
+ * 系统当前生效的麦克风模式 / 用户偏好的麦克风模式
+ * （AVCaptureDevice activeMicrophoneMode / preferredMicrophoneMode）。
+ *
+ * 远场会议最怕用户在控制中心误开「语音突显」：系统会在硬件层做近讲
+ * 波束成形，1.5 米外同事的人声直接被抹掉，而界面仍显示录音正常。
+ * 查询失败或系统 < 12.0 时返回 WHISPR_MIC_MODE_UNKNOWN，绝不崩溃。
+ */
+whispr_mic_mode_t whispr_mac_active_mic_mode(void);
+whispr_mic_mode_t whispr_mac_preferred_mic_mode(void);
+
+/*
+ * 笔记本上盖开合状态（IOKit IOPMrootDomain 的 "AppleClamshellState"）。
+ *
+ * 存在该属性时写入 *out_closed 并返回 true；无盖台式机 / Mac mini /
+ * 查询失败时返回 false 且不修改 *out_closed。不触发任何 TCC 授权，
+ * 单次调用约 70 µs（实测 M2 Pro）。
+ */
+bool whispr_mac_clamshell_state(bool *out_closed);
+
+/*
+ * 按 CoreAudio UID 查询输入设备的物理传输类型（用于区分「内置麦」与
+ * 「外接 USB / 蓝牙 / 显示器麦」：只有内置麦在合盖时会被硬件切断）。
+ *
+ * uid == NULL 或空串时查系统默认输入设备。设备不存在或查询失败返回
+ * WHISPR_TRANSPORT_UNKNOWN。
+ */
+whispr_transport_t whispr_mac_input_device_transport(const char *uid);
+
+/*
+ * 防休眠 + 防 App Nap 守护句柄。
+ *
+ * acquire 同时获取 IOPMAssertion（kIOPMAssertionTypePreventUserIdleSystemSleep）
+ * 与 NSProcessInfo 的 NSActivityUserInitiated | NSActivityLatencyCritical 活动；
+ * 任一失败不影响另一个，仍返回可用句柄（失败细节见详情），分配失败返回 NULL。
+ *
+ * release 是 NULL 安全且**幂等**的：重复释放同一个句柄只会生效一次，
+ * 绝不会二次释放 IOPMAssertion ID 或重复 endActivity（ASan 下零泄漏）。
+ */
+typedef struct whispr_power_guard whispr_power_guard_t;
+
+whispr_power_guard_t *whispr_mac_power_guard_acquire(const char *reason);
+void whispr_mac_power_guard_release(whispr_power_guard_t *g);
+
+/* 守护句柄是否真的拿到了 IOPMAssertion（失败时为 false，可继续录音） */
+bool whispr_mac_power_guard_holds_assertion(const whispr_power_guard_t *g);
+
+/*
+ * 当前系统是否支持 macOS 27.0+ 的
+ * `-[AVAudioSinkNode initWithRealtimeSafeReceiverBlock:]`
+ * （CA_REALTIME_API 实时安全回调）。旧系统返回 false，调用方据此决定
+ * 走 voice_processing 后端还是退回 miniaudio AUHAL。
+ */
+bool whispr_mac_has_realtime_safe_sink_node(void);
+
+/* ============ V4：可选 AVAudioEngine + VoiceProcessingIO 采集 ============ */
+
+/*
+ * 外放免提回声消除采集器（线上会议不戴耳机时按需创建）。
+ *
+ * 拓扑：AVAudioEngine.inputNode（setVoiceProcessingEnabled:YES）
+ *        -> AVAudioSinkNode（macOS 27.0+ 实时安全回调）
+ *        -> 无锁 SPSC ringbuf（纯 C）
+ *        -> 消费线程下混 + ma_resampler 重采样到 16 kHz mono float32
+ *
+ * 硬性约束：
+ *   - 强制 voiceProcessingOtherAudioDuckingConfiguration =
+ *     { enableAdvancedDucking: NO, duckingLevel: ...LevelMin }，
+ *     绝不压低线上会议里对方的声音；
+ *   - 关闭 voiceProcessingAGCEnabled（避免与 farfield_dsp 双重增益）；
+ *   - 实时回调块内零 ObjC 消息、零 malloc、零锁、零日志、零重采样。
+ */
+typedef struct whispr_vp_mic whispr_vp_mic_t;
+
+/* 创建（此时不打开任何音频设备、不分配 ringbuf）；失败返回 NULL。 */
+whispr_vp_mic_t *whispr_vp_mic_create(void);
+
+/*
+ * 启动：启用 VoiceProcessingIO、接入 SinkNode 并开始渲染。
+ * 返回 WHISPR_OK / WHISPR_ERR_INVALID_ARG / WHISPR_ERR_AUDIO_DEVICE
+ * （不支持或 AVFoundation 报错）/ WHISPR_ERR_PERM_MIC / WHISPR_ERR_OOM。
+ * 重复调用幂等。失败原因见 whispr_vp_mic_detail()。
+ */
+whispr_error_t whispr_vp_mic_start(whispr_vp_mic_t *vp);
+
+/* 停止并拆掉引擎（幂等）；不释放结构体本身。 */
+void whispr_vp_mic_stop(whispr_vp_mic_t *vp);
+
+/* 停止并释放结构体。NULL 安全。 */
+void whispr_vp_mic_destroy(whispr_vp_mic_t *vp);
+
+/*
+ * 消费者侧读取：ringbuf 里的原生交错 float32 PCM -> 单声道 -> 16 kHz。
+ * 返回实际写入 dst 的帧数（最多 max_frames；未启动时返回 0）。
+ * 只能在单一消费者线程里调用。
+ */
+size_t whispr_vp_mic_read_16k(whispr_vp_mic_t *vp, float *dst, size_t max_frames);
+
+uint32_t whispr_vp_mic_native_rate(const whispr_vp_mic_t *vp);
+uint32_t whispr_vp_mic_native_channels(const whispr_vp_mic_t *vp);
+bool     whispr_vp_mic_running(const whispr_vp_mic_t *vp);
+
+/* 累计因写满被丢弃的原生采样点数（正常应恒为 0） */
+uint64_t whispr_vp_mic_overflow_samples(const whispr_vp_mic_t *vp);
+
+/* 最近一次 start 失败的可读原因（成功时为空串）。 */
+const char *whispr_vp_mic_detail(const whispr_vp_mic_t *vp);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

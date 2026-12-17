@@ -200,6 +200,7 @@ set(WHISPR_SYSTEM_FRAMEWORKS
     "-framework Accelerate"
     "-framework CoreMedia"
     "-framework ScreenCaptureKit"
+    "-framework IOKit"              # IOPMAssertion 防休眠 + AppleClamshellState 合盖查询
     "-framework Metal"               # whisper.cpp ggml-metal 后端
     "-framework MetalKit")
 

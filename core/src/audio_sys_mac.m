@@ -25,12 +25,15 @@
  *   放在消费者侧（whispr_sys_audio_read_16k）。
  */
 #import <AVFoundation/AVFoundation.h>
+#import <AVFAudio/AVFAudio.h>
 #import <CoreAudio/CoreAudio.h>
 #import <CoreAudio/AudioHardware.h>
 #import <CoreAudio/AudioHardwareTapping.h>
 #import <CoreAudio/CATapDescription.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 
 #include <libproc.h>
 #include <math.h>
@@ -1357,4 +1360,776 @@ uint64_t whispr_sys_audio_overflow_samples(const whispr_sys_audio_t *sa)
 const char *whispr_sys_audio_detail(const whispr_sys_audio_t *sa)
 {
     return sa != NULL ? sa->detail : "";
+}
+
+/* ==========================================================================
+ * V4：macOS 27.3 平台能力底座
+ *
+ *   1. AVCaptureDevice 麦克风模式（标准 / 宽谱 / 语音突显）
+ *   2. IOKit AppleClamshellState 合盖查询
+ *   3. 输入设备传输类型（按 UID，区分内置麦与外接麦）
+ *   4. IOPMAssertion + NSProcessInfo Activity 防休眠 / 防 App Nap 守护句柄
+ *   5. 可选 AVAudioEngine + VoiceProcessingIO 采集（macOS 27.0+ 实时安全回调）
+ *
+ * 本段全部导出函数都包裹 @autoreleasepool，且 IOKit / CoreFoundation 对象
+ * 严格成对释放（IOObjectRelease / CFRelease / CFBridgingRelease），
+ * 在 ASan 下零泄漏。
+ * ========================================================================== */
+
+/* ------------------------------ 麦克风模式 ------------------------------ */
+
+static whispr_mic_mode_t map_mic_mode(AVCaptureMicrophoneMode mode)
+{
+    switch (mode) {
+    case AVCaptureMicrophoneModeStandard:       return WHISPR_MIC_MODE_STANDARD;
+    case AVCaptureMicrophoneModeWideSpectrum:   return WHISPR_MIC_MODE_WIDE_SPECTRUM;
+    case AVCaptureMicrophoneModeVoiceIsolation: return WHISPR_MIC_MODE_VOICE_ISOLATION;
+    }
+    return WHISPR_MIC_MODE_UNKNOWN;
+}
+
+whispr_mic_mode_t whispr_mac_active_mic_mode(void)
+{
+    @autoreleasepool {
+        /* 类属性，不依赖任何捕捉会话，也不需要 TCC 授权 */
+        return map_mic_mode([AVCaptureDevice activeMicrophoneMode]);
+    }
+}
+
+whispr_mic_mode_t whispr_mac_preferred_mic_mode(void)
+{
+    @autoreleasepool {
+        return map_mic_mode([AVCaptureDevice preferredMicrophoneMode]);
+    }
+}
+
+/* -------------------------------- 合盖状态 -------------------------------- */
+
+bool whispr_mac_clamshell_state(bool *out_closed)
+{
+    @autoreleasepool {
+        /*
+         * 用 IOServiceGetMatchingService 按类名找 IOPMrootDomain，而不是写死
+         * IORegistryEntryFromPath 路径：root domain 在 Intel 机上是
+         * "IOService:/IOResources/IOPMrootDomain"，Apple Silicon 上却是
+         * "IOService:/AppleARMPE/IOPMrootDomain"，写死路径在 M 系列上会
+         * 直接查不到（返回 MACH_PORT_NULL）。按类名匹配两边都命中。
+         */
+        io_service_t root = IOServiceGetMatchingService(kIOMainPortDefault,
+                                                        IOServiceMatching("IOPMrootDomain"));
+        if (root == MACH_PORT_NULL) {
+            return false;
+        }
+
+        bool found = false;
+        CFTypeRef value = IORegistryEntryCreateCFProperty(root, CFSTR("AppleClamshellState"),
+                                                          kCFAllocatorDefault, 0);
+        if (value != NULL) {
+            if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+                if (out_closed != NULL) {
+                    *out_closed = CFBooleanGetValue((CFBooleanRef)value) ? true : false;
+                }
+                found = true;
+            } else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+                /* 某些机型/虚拟机会把它存成 CFNumber(0/1) */
+                int32_t n = 0;
+                if (CFNumberGetValue((CFNumberRef)value, kCFNumberSInt32Type, &n)) {
+                    if (out_closed != NULL) {
+                        *out_closed = (n != 0);
+                    }
+                    found = true;
+                }
+            }
+            CFRelease(value);       /* 与 IORegistryEntryCreateCFProperty 成对 */
+        }
+        IOObjectRelease(root);       /* 与 IORegistryEntryFromPath 成对 */
+        return found;
+    }
+}
+
+/* ---------------------------- 输入设备传输类型 ---------------------------- */
+
+/* 按 CoreAudio UID 查设备 ID；优先返回带输入声道的那个同名设备 */
+static AudioDeviceID device_by_uid(const char *uid)
+{
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &size) != noErr
+        || size == 0) {
+        return kAudioObjectUnknown;
+    }
+    size_t count = (size_t)size / sizeof(AudioDeviceID);
+    AudioDeviceID *ids = (AudioDeviceID *)calloc(count, sizeof(AudioDeviceID));
+    if (ids == NULL) {
+        return kAudioObjectUnknown;
+    }
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, ids) != noErr) {
+        free(ids);
+        return kAudioObjectUnknown;
+    }
+    count = (size_t)size / sizeof(AudioDeviceID);
+
+    AudioDeviceID fallback = kAudioObjectUnknown;
+    for (size_t i = 0; i < count; i++) {
+        char buf[WHISPR_UID_MAX];
+        ca_copy_cfstring(ids[i], kAudioDevicePropertyDeviceUID, kAudioObjectPropertyScopeGlobal,
+                         buf, sizeof(buf));
+        if (buf[0] == '\0' || strcmp(buf, uid) != 0) {
+            continue;
+        }
+        if (device_input_channels(ids[i]) > 0) {
+            fallback = ids[i];
+            break;      /* 有输入声道的直接命中，不再继续找 */
+        }
+        if (fallback == kAudioObjectUnknown) {
+            fallback = ids[i];
+        }
+    }
+    free(ids);
+    return fallback;
+}
+
+whispr_transport_t whispr_mac_input_device_transport(const char *uid)
+{
+    @autoreleasepool {
+        AudioDeviceID dev = kAudioObjectUnknown;
+        if (uid == NULL || uid[0] == '\0') {
+            dev = default_input_device();
+        } else {
+            dev = device_by_uid(uid);
+        }
+        if (dev == kAudioObjectUnknown) {
+            return WHISPR_TRANSPORT_UNKNOWN;
+        }
+
+        UInt32 transport = kAudioDeviceTransportTypeUnknown;
+        if (!ca_get_data(dev, kAudioDevicePropertyTransportType,
+                         kAudioObjectPropertyScopeGlobal, &transport, (UInt32)sizeof(transport))) {
+            return WHISPR_TRANSPORT_UNKNOWN;
+        }
+        return map_transport(transport);
+    }
+}
+
+/* ---------------------- 防休眠 / 防 App Nap 守护句柄 ---------------------- */
+
+/*
+ * 句柄同时持有 IOPMAssertion ID 与 NSProcessInfo Activity。
+ *
+ * NSProcessInfoActivity 是 ObjC 对象，而 ARC 不允许 C 结构体里放强引用
+ * 对象指针，所以用 void* + CFBridgingRetain/CFBridgingRelease 手动管理一次
+ * +1 所有权 —— 这是本结构体唯一的 ObjC 生命周期，release 时严格配对。
+ *
+ * 幂等释放靠一个受互斥锁保护的活跃链表：release 只在链表里找到该指针时
+ * 才真正执行，重复释放（或释放一个已释放的旧地址）会静默忽略，绝不会
+ * 二次 IOPMAssertionRelease 或二次 endActivity。
+ */
+struct whispr_power_guard {
+    IOPMAssertionID          assertion;
+    bool                     assertion_valid;
+    void                    *activity;      /* id<NSObject>，+1 持有 */
+    struct whispr_power_guard *next;        /* 活跃链表（只在 acquire/release 里动） */
+};
+
+static pthread_mutex_t        g_power_guard_lock = PTHREAD_MUTEX_INITIALIZER;
+static whispr_power_guard_t  *g_power_guards;
+
+whispr_power_guard_t *whispr_mac_power_guard_acquire(const char *reason)
+{
+    const char *why = (reason != NULL && reason[0] != '\0')
+                          ? reason
+                          : "emacs-whispr active audio recording";
+
+    whispr_power_guard_t *g = (whispr_power_guard_t *)calloc(1, sizeof(*g));
+    if (g == NULL) {
+        return NULL;
+    }
+    g->assertion = 0;
+
+    @autoreleasepool {
+        NSString *ns_reason = [NSString stringWithUTF8String:why];
+        if (ns_reason == nil) {
+            free(g);
+            return NULL;
+        }
+
+        IOPMAssertionID assertion_id = 0;
+        IOReturn st = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep,
+                                                  kIOPMAssertionLevelOn,
+                                                  (__bridge CFStringRef)ns_reason,
+                                                  &assertion_id);
+        if (st == kIOReturnSuccess) {
+            g->assertion       = assertion_id;
+            g->assertion_valid = true;
+        }
+
+        /*
+         * NSActivityUserInitiated 已经内含 NSActivityIdleSystemSleepDisabled；
+         * 再加 LatencyCritical 让调度器别在 ASR 推理时把我们压到低 QoS 核上。
+         */
+        id<NSObject> activity =
+            [[NSProcessInfo processInfo]
+                beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
+                                  reason:ns_reason];
+        if (activity != nil) {
+            g->activity = (void *)CFBridgingRetain(activity);   /* +1，release 时平衡 */
+        }
+
+        if (!g->assertion_valid && g->activity == NULL) {
+            /* 两条路都失败：仍然返回句柄会让调用方误以为受保护，直接失败 */
+            free(g);
+            return NULL;
+        }
+    }
+
+    pthread_mutex_lock(&g_power_guard_lock);
+    g->next        = g_power_guards;
+    g_power_guards = g;
+    pthread_mutex_unlock(&g_power_guard_lock);
+    return g;
+}
+
+void whispr_mac_power_guard_release(whispr_power_guard_t *g)
+{
+    if (g == NULL) {
+        return;
+    }
+
+    /* 先从活跃链表摘下来：只有摘成功的那一次才真正释放 */
+    bool found = false;
+    pthread_mutex_lock(&g_power_guard_lock);
+    for (whispr_power_guard_t **pp = &g_power_guards; *pp != NULL; pp = &(*pp)->next) {
+        if (*pp == g) {
+            *pp   = g->next;
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_power_guard_lock);
+    if (!found) {
+        return;         /* 已释放过 / 非本模块分配：幂等忽略 */
+    }
+
+    @autoreleasepool {
+        if (g->assertion_valid) {
+            (void)IOPMAssertionRelease(g->assertion);
+            g->assertion_valid = false;
+            g->assertion       = 0;
+        }
+        if (g->activity != NULL) {
+            id<NSObject> activity = (__bridge id<NSObject>)g->activity;
+            [[NSProcessInfo processInfo] endActivity:activity];
+            CFBridgingRelease(g->activity);     /* 平衡 acquire 时的 CFBridgingRetain */
+            g->activity = NULL;
+        }
+        g->next = NULL;
+        free(g);
+    }
+}
+
+bool whispr_mac_power_guard_holds_assertion(const whispr_power_guard_t *g)
+{
+    return g != NULL && g->assertion_valid;
+}
+
+/* ------------------------ 实时安全 SinkNode 能力 ------------------------ */
+
+bool whispr_mac_has_realtime_safe_sink_node(void)
+{
+    @autoreleasepool {
+        if (@available(macOS 27.0, *)) {
+            /* 只查实例响应，不真的创建节点（创建需要音频设备与 TCC） */
+            return [AVAudioSinkNode instancesRespondToSelector:
+                        @selector(initWithRealtimeSafeReceiverBlock:)] ? true : false;
+        }
+    }
+    return false;
+}
+
+/* ================= AVAudioEngine + VoiceProcessingIO 采集 ================= */
+
+#define VP_MIC_DEFAULT_SECONDS   2u      /* ringbuf 预分配 2 秒原生音频 */
+#define VP_MIC_READ_FRAMES_MAX   8192u   /* 单次交付上限（512 ms @16 kHz） */
+#define VP_MIC_PENDING_MAX       1024u   /* 重采样余量缓存 */
+#define VP_MIC_SCRATCH_FRAMES    8192u   /* 非交错输入的交错暂存帧数 */
+
+struct whispr_vp_mic {
+    void             *engine;       /* AVAudioEngine *（CFBridgingRetain 持有） */
+    void             *sink;         /* AVAudioSinkNode *（CFBridgingRetain 持有） */
+
+    whispr_ringbuf_t *ring;         /* RT 回调 -> 消费者，原生交错 float32 */
+
+    uint32_t          native_rate;
+    uint32_t          channels;
+
+    ma_resampler      resampler;    /* 消费者侧状态化重采样 */
+    bool              resampler_ready;
+
+    float            *raw;          /* 原生交错采样点 */
+    size_t            raw_samples;
+    float            *mono;         /* 原生采样率、单声道 */
+    size_t            mono_frames;
+    float            *out;          /* 重采样后的 16 kHz 帧 */
+    size_t            out_frames;
+    float             pending[VP_MIC_PENDING_MAX];
+    size_t            pending_frames;
+
+    float            *scratch;      /* RT 回调交错暂存（预分配，零热路径分配） */
+    size_t            scratch_samples;
+
+    char              detail[WHISPR_ERRMSG_MAX];
+    _Atomic bool      running;
+};
+
+/*
+ * 实时回调的纯 C 主体。
+ *
+ * **实时上下文**：只允许 memcpy（经 whispr_ringbuf_write）与对上面那几个
+ * 只在 start() 里写一次的只读字段取值。禁止 malloc / 锁 / printf /
+ * ObjC 消息 / 重采样 —— 那些统统在 whispr_vp_mic_read_16k 里做。
+ */
+static void vp_mic_rt_push(whispr_vp_mic_t *vp, const AudioBufferList *abl, size_t frames)
+{
+    if (vp == NULL || abl == NULL || frames == 0) {
+        return;
+    }
+    whispr_ringbuf_t *rb = vp->ring;
+    if (rb == NULL) {
+        return;
+    }
+    size_t ch = (size_t)vp->channels;
+    if (ch == 0) {
+        ch = 1;
+    }
+
+    if (abl->mNumberBuffers == 1) {
+        /* 交错 float32：直接写环形缓冲（最常见路径） */
+        const AudioBuffer *buf = &abl->mBuffers[0];
+        if (buf->mData == NULL) {
+            return;
+        }
+        size_t samples = (size_t)buf->mDataByteSize / sizeof(float);
+        if (samples > frames * ch) {
+            samples = frames * ch;
+        }
+        if (samples != 0) {
+            (void)whispr_ringbuf_write(rb, (const float *)buf->mData, samples);
+        }
+        return;
+    }
+
+    /* 非交错（AVAudioEngine 默认的非交错 float32）：逐帧交错到预分配暂存区 */
+    if (vp->scratch == NULL || ch == 0) {
+        return;
+    }
+    size_t nframes = frames;
+    if (nframes * ch > vp->scratch_samples) {
+        nframes = vp->scratch_samples / ch;
+    }
+    if (nframes == 0) {
+        return;
+    }
+
+    const UInt32 nbuf = abl->mNumberBuffers;
+    for (size_t f = 0; f < nframes; f++) {
+        for (size_t c = 0; c < ch; c++) {
+            float v = 0.0f;
+            if (c < (size_t)nbuf) {
+                const AudioBuffer *b = &abl->mBuffers[c];
+                if (b->mData != NULL && f < (size_t)b->mDataByteSize / sizeof(float)) {
+                    v = ((const float *)b->mData)[f];
+                }
+            }
+            vp->scratch[f * ch + c] = v;
+        }
+    }
+    (void)whispr_ringbuf_write(rb, vp->scratch, nframes * ch);
+}
+
+/* 非 RT 路径的 detail 记录 */
+static void vp_mic_detail(whispr_vp_mic_t *vp, const char *fmt, ...)
+{
+    if (vp == NULL || fmt == NULL) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(vp->detail, sizeof(vp->detail), fmt, ap);
+    va_end(ap);
+}
+
+/* 释放引擎 / 缓冲。幂等，可在 start() 的任意失败分支上调用。 */
+static void vp_mic_release(whispr_vp_mic_t *vp)
+{
+    if (vp == NULL) {
+        return;
+    }
+
+    atomic_store_explicit(&vp->running, false, memory_order_release);
+
+    if (vp->engine != NULL) {
+        AVAudioEngine *engine = (__bridge AVAudioEngine *)vp->engine;
+        if (vp->sink != NULL) {
+            AVAudioSinkNode *sink = (__bridge AVAudioSinkNode *)vp->sink;
+            [engine stop];
+            [engine disconnectNodeOutput:engine.inputNode];
+            [engine detachNode:sink];
+            CFBridgingRelease(vp->sink);        /* 平衡 create 时的 retain */
+            vp->sink = NULL;
+        } else {
+            [engine stop];
+        }
+        CFBridgingRelease(vp->engine);
+        vp->engine = NULL;
+    }
+
+    if (vp->resampler_ready) {
+        (void)ma_resampler_uninit(&vp->resampler, NULL);
+        vp->resampler_ready = false;
+    }
+
+    free(vp->raw);
+    vp->raw         = NULL;
+    vp->raw_samples = 0;
+    free(vp->mono);
+    vp->mono        = NULL;
+    vp->mono_frames = 0;
+    free(vp->out);
+    vp->out         = NULL;
+    vp->out_frames  = 0;
+
+    whispr_ringbuf_destroy(vp->ring);
+    vp->ring = NULL;
+
+    free(vp->scratch);
+    vp->scratch         = NULL;
+    vp->scratch_samples = 0;
+
+    vp->pending_frames = 0;
+    vp->native_rate    = 0;
+    vp->channels       = 0;
+}
+
+whispr_vp_mic_t *whispr_vp_mic_create(void)
+{
+    whispr_vp_mic_t *vp = (whispr_vp_mic_t *)calloc(1, sizeof(*vp));
+    if (vp == NULL) {
+        return NULL;
+    }
+    atomic_init(&vp->running, false);
+    return vp;
+}
+
+whispr_error_t whispr_vp_mic_start(whispr_vp_mic_t *vp)
+{
+    if (vp == NULL) {
+        return WHISPR_ERR_INVALID_ARG;
+    }
+    if (atomic_load_explicit(&vp->running, memory_order_acquire)) {
+        return WHISPR_OK;           /* 幂等 */
+    }
+
+    vp->detail[0] = '\0';
+
+    /* 显式权限预检：拒绝时不打开引擎（避免 AVFoundation 抛异常式失败） */
+    whispr_perm_status_t perm = whispr_mac_mic_permission();
+    if (perm == WHISPR_PERM_DENIED || perm == WHISPR_PERM_RESTRICTED) {
+        vp_mic_detail(vp, "麦克风权限被拒绝：请在「系统设置 > 隐私与安全性 > 麦克风」中允许 WhisperCore");
+        return WHISPR_ERR_PERM_MIC;
+    }
+
+    @autoreleasepool {
+        AVAudioEngine *engine = [[AVAudioEngine alloc] init];
+        if (engine == nil) {
+            vp_mic_detail(vp, "AVAudioEngine 创建失败（内存不足？）");
+            return WHISPR_ERR_OOM;
+        }
+
+        AVAudioInputNode *input = engine.inputNode;
+        if (input == nil) {
+            vp_mic_detail(vp, "AVAudioEngine 没有可用的 inputNode");
+            return WHISPR_ERR_AUDIO_DEVICE;
+        }
+
+        /* 1) 打开 VoiceProcessingIO（AEC + 降噪），失败则明确报错不静默降级 */
+        NSError *err = nil;
+        if (![input setVoiceProcessingEnabled:YES error:&err]) {
+            vp_mic_detail(vp, "setVoiceProcessingEnabled:YES 失败：%s",
+                          err != nil ? err.localizedDescription.UTF8String : "未知错误");
+            return WHISPR_ERR_AUDIO_DEVICE;
+        }
+
+        /*
+         * 2) 绝不压低线上会议软件里对方的声音。
+         *    enableAdvancedDucking = NO + DuckingLevelMin 是"几乎不压"的唯一组合；
+         *    默认的 LevelDefault 在 macOS 上会把其它 App 音量压掉一大截。
+         */
+        AVAudioVoiceProcessingOtherAudioDuckingConfiguration duck;
+        duck.enableAdvancedDucking = NO;
+        duck.duckingLevel = AVAudioVoiceProcessingOtherAudioDuckingLevelMin;
+        input.voiceProcessingOtherAudioDuckingConfiguration = duck;
+
+        /* 3) 关掉系统 AGC：远场增益由 farfield_dsp 统一负责，双重增益会
+         *    把底噪一起顶上去，30 秒静音就开始出幻觉。 */
+        input.voiceProcessingAGCEnabled = NO;
+
+        AVAudioFormat *fmt = [input outputFormatForBus:0];
+        if (fmt == nil || fmt.sampleRate < 8000.0 || fmt.sampleRate > 384000.0
+            || fmt.channelCount == 0 || fmt.channelCount > 8
+            || fmt.commonFormat != AVAudioPCMFormatFloat32) {
+            vp_mic_detail(vp, "inputNode 输出格式不受支持（%.0f Hz / %u 声道 / format=%ld）",
+                          fmt != nil ? fmt.sampleRate : 0.0,
+                          fmt != nil ? (unsigned)fmt.channelCount : 0u,
+                          fmt != nil ? (long)fmt.commonFormat : -1L);
+            return WHISPR_ERR_AUDIO_DEVICE;
+        }
+
+        const uint32_t native_rate = (uint32_t)llround(fmt.sampleRate);
+        const uint32_t channels    = (uint32_t)fmt.channelCount;
+
+        /* 4) 全部缓冲在 AudioEngineStart 之前分配好（RT 回调里零分配） */
+        size_t ring_samples = (size_t)native_rate * VP_MIC_DEFAULT_SECONDS * channels;
+        vp->ring = whispr_ringbuf_create(ring_samples);
+        if (vp->ring == NULL) {
+            vp_mic_detail(vp, "环形缓冲分配失败");
+            vp_mic_release(vp);
+            return WHISPR_ERR_OOM;
+        }
+
+        size_t native_max = VP_MIC_READ_FRAMES_MAX * (size_t)native_rate
+                            / (size_t)WHISPR_SAMPLE_RATE + 2;
+
+        vp->scratch_samples = VP_MIC_SCRATCH_FRAMES * (size_t)channels;
+        vp->scratch = (float *)calloc(vp->scratch_samples, sizeof(float));
+        vp->raw_samples = native_max * (size_t)channels;
+        vp->raw  = (float *)calloc(vp->raw_samples, sizeof(float));
+        vp->mono_frames = native_max;
+        vp->mono = (float *)calloc(vp->mono_frames, sizeof(float));
+        vp->out_frames = VP_MIC_READ_FRAMES_MAX + VP_MIC_PENDING_MAX;
+        vp->out  = (float *)calloc(vp->out_frames, sizeof(float));
+        if (vp->scratch == NULL || vp->raw == NULL || vp->mono == NULL || vp->out == NULL) {
+            vp_mic_detail(vp, "采集暂存区分配失败");
+            vp_mic_release(vp);
+            return WHISPR_ERR_OOM;
+        }
+
+        vp->native_rate     = native_rate;
+        vp->channels        = channels;
+        vp->pending_frames  = 0;
+        vp->resampler_ready = false;
+
+        if (native_rate != (uint32_t)WHISPR_SAMPLE_RATE) {
+            ma_resampler_config rcfg =
+                ma_resampler_config_init(ma_format_f32, 1, native_rate,
+                                         (ma_uint32)WHISPR_SAMPLE_RATE,
+                                         ma_resample_algorithm_linear);
+            /* 下采样必须抗混叠：低通阶数拉满，阻止 8 kHz 以上能量折回语音带 */
+            rcfg.linear.lpfOrder = MA_MAX_FILTER_ORDER;
+            if (ma_resampler_init(&rcfg, NULL, &vp->resampler) != MA_SUCCESS) {
+                vp_mic_detail(vp, "重采样器初始化失败（%u Hz -> %d Hz）",
+                              (unsigned)native_rate, WHISPR_SAMPLE_RATE);
+                vp_mic_release(vp);
+                return WHISPR_ERR_INTERNAL;
+            }
+            vp->resampler_ready = true;
+        }
+
+        /*
+         * 5) SinkNode：macOS 27.0+ 用实时安全回调（CA_REALTIME_API 保证不会
+         *    被 ObjC runtime 的锁/内存分配打乱时序），旧系统回退普通回调。
+         *
+         *    两个 block 都只捕获 vp 这个纯 C 指针，内部只调用 vp_mic_rt_push()。
+         */
+        AVAudioSinkNode *sink = nil;
+        if (@available(macOS 27.0, *)) {
+            sink = [[AVAudioSinkNode alloc] initWithRealtimeSafeReceiverBlock:
+                ^OSStatus(const AudioTimeStamp *ts, AVAudioFrameCount frameCount,
+                          const AudioBufferList *inputData) {
+                    (void)ts;
+                    vp_mic_rt_push(vp, inputData, (size_t)frameCount);
+                    return noErr;
+                }];
+        } else {
+            sink = [[AVAudioSinkNode alloc] initWithReceiverBlock:
+                ^OSStatus(const AudioTimeStamp *ts, AVAudioFrameCount frameCount,
+                          const AudioBufferList *inputData) {
+                    (void)ts;
+                    vp_mic_rt_push(vp, inputData, (size_t)frameCount);
+                    return noErr;
+                }];
+        }
+        if (sink == nil) {
+            vp_mic_detail(vp, "AVAudioSinkNode 创建失败");
+            vp_mic_release(vp);
+            return WHISPR_ERR_AUDIO_DEVICE;
+        }
+
+        [engine attachNode:sink];
+        [engine connect:input to:sink format:fmt];
+        [engine prepare];
+
+        err = nil;
+        if (![engine startAndReturnError:&err]) {
+            vp_mic_detail(vp, "AVAudioEngine start 失败：%s",
+                          err != nil ? err.localizedDescription.UTF8String : "未知错误");
+            [engine detachNode:sink];
+            vp_mic_release(vp);
+            return WHISPR_ERR_AUDIO_DEVICE;
+        }
+
+        vp->engine = (void *)CFBridgingRetain(engine);   /* +1，release 时平衡 */
+        vp->sink   = (void *)CFBridgingRetain(sink);
+    }
+
+    atomic_store_explicit(&vp->running, true, memory_order_release);
+    return WHISPR_OK;
+}
+
+void whispr_vp_mic_stop(whispr_vp_mic_t *vp)
+{
+    if (vp == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        vp_mic_release(vp);
+    }
+}
+
+void whispr_vp_mic_destroy(whispr_vp_mic_t *vp)
+{
+    if (vp == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        vp_mic_release(vp);
+    }
+    free(vp);
+}
+
+size_t whispr_vp_mic_read_16k(whispr_vp_mic_t *vp, float *dst, size_t max_frames)
+{
+    if (vp == NULL || dst == NULL || max_frames == 0) {
+        return 0;
+    }
+    if (!atomic_load_explicit(&vp->running, memory_order_acquire)) {
+        return 0;
+    }
+    if (max_frames > VP_MIC_READ_FRAMES_MAX) {
+        max_frames = VP_MIC_READ_FRAMES_MAX;
+    }
+
+    size_t written = 0;
+
+    /* 1) 先把上次没搬完的重采样结果交付掉 */
+    if (vp->pending_frames > 0) {
+        size_t n = vp->pending_frames < max_frames ? vp->pending_frames : max_frames;
+        memcpy(dst, vp->pending, n * sizeof(float));
+        if (n < vp->pending_frames) {
+            memmove(vp->pending, vp->pending + n,
+                    (vp->pending_frames - n) * sizeof(float));
+        }
+        vp->pending_frames -= n;
+        written = n;
+        if (written == max_frames) {
+            return written;
+        }
+    }
+
+    size_t ch = (size_t)vp->channels;
+    if (ch == 0 || vp->ring == NULL || vp->raw == NULL) {
+        return written;
+    }
+
+    size_t need_out = max_frames - written;
+    size_t native_frames = need_out * (size_t)vp->native_rate / (size_t)WHISPR_SAMPLE_RATE + 2;
+    size_t native_cap = vp->raw_samples / ch;
+    if (native_frames > native_cap) {
+        native_frames = native_cap;
+    }
+
+    size_t got = whispr_ringbuf_read(vp->ring, vp->raw, native_frames * ch);
+    size_t frames_native = got / ch;
+    if (frames_native == 0) {
+        return written;
+    }
+
+    /* 2) 下混（VoiceProcessingIO 输出通常是单声道，多声道时取平均不削电平） */
+    if (ch == 1) {
+        memcpy(vp->mono, vp->raw, frames_native * sizeof(float));
+    } else {
+        float inv = 1.0f / (float)ch;
+        for (size_t f = 0; f < frames_native; f++) {
+            const float *src = vp->raw + f * ch;
+            float sum = 0.0f;
+            for (size_t c = 0; c < ch; c++) {
+                sum += src[c];
+            }
+            vp->mono[f] = sum * inv;
+        }
+    }
+
+    /* 3) 重采样到 16 kHz（原生已是 16 kHz 时直接拷贝） */
+    size_t produced = 0;
+    if (!vp->resampler_ready) {
+        produced = frames_native < need_out ? frames_native : need_out;
+        memcpy(dst + written, vp->mono, produced * sizeof(float));
+    } else {
+        ma_uint64 in_frames  = (ma_uint64)frames_native;
+        ma_uint64 out_frames = (ma_uint64)vp->out_frames;   /* 入参 = 容量，出参 = 产量 */
+        if (ma_resampler_process_pcm_frames(&vp->resampler, vp->mono, &in_frames,
+                                            vp->out, &out_frames) != MA_SUCCESS) {
+            return written;
+        }
+        produced = (size_t)out_frames;
+        size_t take = produced < need_out ? produced : need_out;
+        if (take > 0) {
+            memcpy(dst + written, vp->out, take * sizeof(float));
+        }
+        if (produced > take) {
+            size_t extra = produced - take;
+            if (extra > VP_MIC_PENDING_MAX) {
+                extra = VP_MIC_PENDING_MAX;
+            }
+            memcpy(vp->pending, vp->out + take, extra * sizeof(float));
+            vp->pending_frames = extra;
+        }
+        produced = take;
+    }
+
+    return written + produced;
+}
+
+uint32_t whispr_vp_mic_native_rate(const whispr_vp_mic_t *vp)
+{
+    return vp != NULL ? vp->native_rate : 0;
+}
+
+uint32_t whispr_vp_mic_native_channels(const whispr_vp_mic_t *vp)
+{
+    return vp != NULL ? vp->channels : 0;
+}
+
+bool whispr_vp_mic_running(const whispr_vp_mic_t *vp)
+{
+    if (vp == NULL) {
+        return false;
+    }
+    return atomic_load_explicit(&((whispr_vp_mic_t *)vp)->running, memory_order_acquire);
+}
+
+uint64_t whispr_vp_mic_overflow_samples(const whispr_vp_mic_t *vp)
+{
+    if (vp == NULL || vp->ring == NULL) {
+        return 0;
+    }
+    return whispr_ringbuf_overflow(vp->ring);
+}
+
+const char *whispr_vp_mic_detail(const whispr_vp_mic_t *vp)
+{
+    return vp != NULL ? vp->detail : "";
 }
