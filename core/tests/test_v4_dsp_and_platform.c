@@ -826,8 +826,9 @@ static void test_types_v4(void)
     CHECK_EQ_INT(cfg.engine, WHISPR_ENGINE_SENSEVOICE);
     CHECK_EQ_INT(cfg.run_mode, WHISPR_RUN_SOCKET);
 
-    /* 版本号哨兵由 V4-3 升到 0.4.0（CMake project(VERSION) 与 whispr_types.h 同源） */
-    CHECK_STR_EQ(WHISPR_VERSION, "0.4.0");
+    /* 版本号哨兵：V4-3 升到 0.4.0，V5-3a 升到 0.5.0
+     * （CMake project(VERSION) 与 whispr_types.h 同源） */
+    CHECK_STR_EQ(WHISPR_VERSION, "0.5.0");
 
     whispr_config_defaults(NULL);   /* NULL 安全 */
 }

@@ -25,7 +25,7 @@ extern "C" {
 /* 默认值仅作兜底：优先用 CMake 传来的 -D（见 target_compile_definitions），
  * 升级时只改 CMakeLists.txt 的 project(VERSION) 一处即可，不会与头文件冲突。 */
 #ifndef WHISPR_VERSION
-#define WHISPR_VERSION           "0.4.0"
+#define WHISPR_VERSION           "0.5.0"
 #endif
 #ifndef WHISPR_PROTO_VERSION
 #define WHISPR_PROTO_VERSION     1     /* NDJSON 协议版本，握手时校验 */
@@ -165,10 +165,11 @@ typedef enum {
     WHISPR_ENGINE_WHISPER,          /* 可选：whisper.cpp large-v3-turbo */
     WHISPR_ENGINE_FIRERED,          /* 推荐：FireRedASR-2 INT8 + CT-Transformer 标点 */
     WHISPR_ENGINE_APPLE,            /* V4：Apple SpeechAnalyzer（ANE，0 MB ONNX 模型） */
+    WHISPR_ENGINE_QWEN3,            /* V5：Qwen3-ASR-0.6B-INT8（原生热词 + 中英标点） */
 } whispr_engine_t;
 
 /* 引擎总数（main.c 的单槽位缓存槽数；新增引擎时同步 +1）。 */
-#define WHISPR_ENGINE_COUNT 4
+#define WHISPR_ENGINE_COUNT 5
 
 typedef enum {
     WHISPR_LANG_AUTO = 0,           /* 自动检测（中英混说） */

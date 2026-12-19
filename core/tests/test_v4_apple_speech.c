@@ -378,9 +378,10 @@ static void test_availability(void)
 
 static void test_engine_shape(void)
 {
-    /* main.c 的 4 槽位缓存靠这两个常量定长，改枚举顺序会静默错位 */
+    /* main.c 的 WHISPR_ENGINE_COUNT 槽位缓存靠这两个常量定长，改枚举顺序会静默错位
+     * （V5-3a：第 5 引擎 qwen3 追加在 apple 之后，apple 仍为 3，槽位总数升到 5） */
     CHECK_EQ_INT(WHISPR_ENGINE_APPLE, 3);
-    CHECK_EQ_INT(WHISPR_ENGINE_COUNT, 4);
+    CHECK_EQ_INT(WHISPR_ENGINE_COUNT, 5);
 
     whispr_asr_engine_t *engine = whispr_asr_engine_create(WHISPR_ENGINE_APPLE);
     CHECK(engine != NULL);

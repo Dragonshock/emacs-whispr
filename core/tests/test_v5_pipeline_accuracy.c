@@ -55,6 +55,17 @@
  *         drain / clear / destroy 零泄漏；Silero（512 窗口）照常可用；
  *      c) `whisper-core --stdio` 的 hello 含 "ten_vad_ready":true。
  *
+ *   6. V5-3a 第 5 引擎 Qwen3-ASR-0.6B-INT8（"qwen3"）与核心 0.5.0
+ *      a) 工厂契约：非 NULL、name == "qwen3"、sliding_window == false、
+ *         word_timestamps == false；缺失模型目录时 init() 返回
+ *         WHISPR_ERR_MODEL_LOAD（可重试、不崩溃），未初始化 transcribe 拒绝；
+ *      b) 热词归一化：换行 / 中文逗号 / 顿号 / ASCII 逗号 -> "A,B,C"，
+ *         去重去空白；超 256 字节长中文词表在 UTF-8 字符边界安全截断；
+ *      c) `--stdio` hello：version == "0.5.0"、engines 含 "qwen3"、
+ *         "qwen3_ready" 是布尔且与本地探测一致；
+ *      d) 有真实模型（~/.whispr/models/qwen3-asr-0.6b-int8/）时加载并
+ *         转写一次（空音频 / 非 16 kHz / 合成语音全覆盖），否则打印 skip。
+ *
  * 模型（GTCRN / CAM++）或真实录音缺失时对应小节打印 skip，其余断言照常执行。
  */
 #include <errno.h>
@@ -162,6 +173,35 @@ static void resolve_model(char *out, size_t cap, const char *rel)
         return;
     }
     snprintf(out, cap, "%s/%s", base, rel);
+}
+
+/* UTF-8 尾部完整性：从头按序列长度切，必须恰好走到 len（末尾不得留半个字符） */
+static bool v5_utf8_complete(const char *s, size_t len)
+{
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        size_t n = 1;
+        if (c >= 0xF0 && c <= 0xF7) {
+            n = 4;
+        } else if (c >= 0xE0) {
+            n = 3;
+        } else if (c >= 0xC2) {
+            n = 2;
+        } else if (c >= 0x80) {
+            return false;                    /* 无前导的续字节 */
+        }
+        if (i + n > len) {
+            return false;                    /* 尾部半个字符 */
+        }
+        for (size_t k = 1; k < n; k++) {
+            if (((unsigned char)s[i + k] & 0xC0) != 0x80) {
+                return false;
+            }
+        }
+        i += n;
+    }
+    return true;
 }
 
 /* ====================== 1a. 任意块长严格 1:1 ====================== */
@@ -2210,6 +2250,426 @@ static void test_ten_vad_hello_field(void)
     close(out_pipe[0]);
 }
 
+/* ================== 6. V5-3a 第 5 引擎 Qwen3-ASR-0.6B-INT8 ================== */
+
+/*
+ * [6a] 工厂契约与缺失模型目录：
+ *   whispr_asr_engine_create(WHISPR_ENGINE_QWEN3) 非 NULL；
+ *   name == "qwen3"、sliding_window == false、word_timestamps == false；
+ *   模型目录不存在时 init() 返回 WHISPR_ERR_MODEL_LOAD（不崩溃、可重试、
+ *   destroy 零泄漏）。
+ */
+static void test_qwen3_engine_factory_and_missing_model(void)
+{
+    printf(" [6a] Qwen3 引擎：工厂契约 + 缺失模型目录 init 返回 MODEL_LOAD\n");
+
+    /* 显式目录不能存在：绝不让环境变量把测试变成“真的能加载” */
+    unsetenv("WHISPR_QWEN3_DIR");
+    CHECK(!whispr_engine_qwen3_available("/nonexistent/v5-3a-models"));
+
+    whispr_asr_engine_t *engine = whispr_asr_engine_create(WHISPR_ENGINE_QWEN3);
+    CHECK(engine != NULL);
+    if (engine == NULL) {
+        return;
+    }
+    CHECK(engine->name != NULL && strcmp(engine->name, "qwen3") == 0);
+    CHECK(engine->sliding_window == false);
+    CHECK(engine->word_timestamps == false);
+    CHECK(engine->init != NULL);
+    CHECK(engine->transcribe != NULL);
+    CHECK(engine->configure != NULL);
+    CHECK(engine->free_result != NULL);
+    CHECK(engine->destroy != NULL);
+
+    whispr_config_t cfg;
+    whispr_config_defaults(&cfg);
+    snprintf(cfg.models_dir, sizeof(cfg.models_dir),
+             "%s", "/nonexistent/v5-3a-models");
+    /* 热词里的换行 / 中文逗号也不该让缺失模型的 init 出岔子 */
+    snprintf(cfg.hotwords_text, sizeof(cfg.hotwords_text),
+             "HTML5\xEF\xBC\x8C" "CSS\xE3\x80\x81" "Claude");
+
+    CHECK_EQ_INT(engine->init(engine, &cfg), WHISPR_ERR_MODEL_LOAD);
+    /* 失败不污染状态：再试一次仍然只是 MODEL_LOAD */
+    CHECK_EQ_INT(engine->init(engine, &cfg), WHISPR_ERR_MODEL_LOAD);
+
+    /* 未初始化时 transcribe 必须拒绝（不能空指针喂 sherpa） */
+    whispr_asr_result_t res;
+    float pcm[160];
+    memset(pcm, 0, sizeof(pcm));
+    CHECK_EQ_INT(engine->transcribe(engine, pcm, 160, WHISPR_SAMPLE_RATE, &res),
+                 WHISPR_ERR_ENGINE);
+    CHECK(res.text == NULL);
+
+    whispr_asr_engine_destroy(&engine);
+    CHECK(engine == NULL);
+}
+
+/* [6b] 热词归一化 / 去重 / 256 字节 UTF-8 安全截断 */
+static void test_qwen3_hotwords_normalization(void)
+{
+    printf(" [6b] Qwen3 热词归一化：中英分隔符统一 + 去重 + UTF-8 安全截断\n");
+
+    char out[1024];
+    size_t n;
+
+    /* 顿号 / 中文逗号 / 换行 -> ASCII 逗号 */
+    n = whispr_qwen3_format_hotwords("HTML5\xE3\x80\x81" "CSS\xEF\xBC\x8C" "Claude\nnpm",
+                                     out, sizeof(out));
+    CHECK(strcmp(out, "HTML5,CSS,Claude,npm") == 0);
+    CHECK_EQ_INT(n, strlen(out));
+
+    /* 首尾空白被去掉，词条内部空格保留，大小写不同的词条不合并 */
+    n = whispr_qwen3_format_hotwords("  GPT  \xEF\xBC\x8C Claude Code \r\n\r\nCLAUDE",
+                                     out, sizeof(out));
+    CHECK(strcmp(out, "GPT,Claude Code,CLAUDE") == 0);
+    CHECK_EQ_INT(n, strlen(out));
+
+    /* 完全重复的词条只保留一个 */
+    n = whispr_qwen3_format_hotwords("CSS,CSS,CSS\xE3\x80\x81" "CSS", out, sizeof(out));
+    CHECK(strcmp(out, "CSS") == 0);
+    CHECK_EQ_INT(n, 3);
+
+    /* 空输入 / 只有分隔符 / NULL：空串且 0 字节 */
+    n = whispr_qwen3_format_hotwords(NULL, out, sizeof(out));
+    CHECK_EQ_INT(n, 0);
+    CHECK(out[0] == '\0');
+    n = whispr_qwen3_format_hotwords("\xEF\xBC\x8C\xE3\x80\x81\n\r", out, sizeof(out));
+    CHECK_EQ_INT(n, 0);
+    CHECK(out[0] == '\0');
+
+    /* 超长多词条中文词表：必须 <= 256 字节、ASCII 逗号分隔、UTF-8 完整 */
+    char big[4096];
+    size_t bo = 0;
+    for (int i = 0; i < 60 && bo + 48 < sizeof(big); i++) {
+        int wrote = snprintf(big + bo, sizeof(big) - bo, "%s\xE4\xB8\xAD\xE6\x96\x87\xE7\x83\xAD\xE8\xAF\x8D\xE6\xB5\x8B\xE8\xAF\x95%d",
+                             i == 0 ? "" : "\xE3\x80\x81", i);
+        if (wrote <= 0) {
+            break;
+        }
+        bo += (size_t)wrote;
+    }
+    n = whispr_qwen3_format_hotwords(big, out, sizeof(out));
+    printf("      60 个中文词条 -> %zu 字节（上限 %d）\n", n,
+           WHISPR_QWEN3_HOTWORDS_MAX);
+    CHECK(n > 0);
+    CHECK(n <= (size_t)WHISPR_QWEN3_HOTWORDS_MAX);
+    CHECK_EQ_INT(n, strlen(out));
+    CHECK(v5_utf8_complete(out, n));
+    /* 截断落在词条边界：最后一个词条完整（以数字结尾） */
+    CHECK(n > 0 && out[n - 1] >= '0' && out[n - 1] <= '9');
+
+    /* 单个超长词条（一个词 > 256 字节）：在 UTF-8 字符边界截断，
+     * 绝不能留半个汉字 */
+    char huge[1024];
+    size_t ho = 0;
+    for (int i = 0; i < 100 && ho + 6 < sizeof(huge); i++) {
+        memcpy(huge + ho, "\xE4\xB8\xAD\xE6\x96\x87", 6); /* 中文 */
+        ho += 6;
+    }
+    huge[ho] = '\0';
+    n = whispr_qwen3_format_hotwords(huge, out, sizeof(out));
+    CHECK(n > 0);
+    CHECK(n <= (size_t)WHISPR_QWEN3_HOTWORDS_MAX);
+    CHECK_EQ_INT(n % 3, 0);            /* 3 字节/汉字，绝不切半个 */
+    CHECK(v5_utf8_complete(out, n));
+
+    /* 调用方给的缓冲小于上限时同样安全 */
+    n = whispr_qwen3_format_hotwords("HTML5,CSS,Claude", out, 8);
+    CHECK(n <= 7);
+    CHECK_EQ_INT(n, strlen(out));
+    CHECK(v5_utf8_complete(out, n));
+    n = whispr_qwen3_format_hotwords("HTML5", out, 0);
+    CHECK_EQ_INT(n, 0);
+}
+
+/* [6b-2] 热词输入含残缺 / 非法 UTF-8 时：输出必须 100% 是合法完整 UTF-8 */
+static void test_qwen3_hotwords_utf8_hardening(void)
+{
+    printf(" [6b-2] Qwen3 热词非法 UTF-8：残缺尾字节 / 非法续字节一律安全丢弃\n");
+
+    char out[2048];
+    size_t n;
+
+    /* 末尾孤立的多字节首字节（0xE4 = 3 字节序列首字节，缺 2 个续字节） */
+    n = whispr_qwen3_format_hotwords("Claude,\xE4", out, sizeof(out));
+    CHECK(strcmp(out, "Claude") == 0);
+    CHECK_EQ_INT(n, strlen(out));
+    CHECK(v5_utf8_complete(out, n));
+
+    n = whispr_qwen3_format_hotwords("\xE4", out, sizeof(out));
+    CHECK_EQ_INT(n, 0);
+    CHECK(out[0] == '\0');
+
+    /* 尾部残缺一半的 3 字节序列（0xE4 0xB8 缺最后一字节） */
+    n = whispr_qwen3_format_hotwords("CSS,\xE4\xB8", out, sizeof(out));
+    CHECK(strcmp(out, "CSS") == 0);
+    CHECK(v5_utf8_complete(out, n));
+
+    /* 完整汉字 + 残缺尾字节：保留“中”，丢掉孤立的 0xE6 */
+    n = whispr_qwen3_format_hotwords("HTML5,\xE4\xB8\xAD\xE6", out, sizeof(out));
+    CHECK(strcmp(out, "HTML5,\xE4\xB8\xAD") == 0);
+    CHECK(v5_utf8_complete(out, n));
+
+    /* 非法续字节："中" 后面跟 ASCII X，整条词条丢弃但不影响其它词条 */
+    n = whispr_qwen3_format_hotwords("CSS,\xE4\xB8X,GPT", out, sizeof(out));
+    CHECK(strcmp(out, "CSS,GPT") == 0);
+    CHECK(v5_utf8_complete(out, n));
+
+    /* 形似合法的非法序列：overlong (E0 80 80) / 孤立续字节 (0x80) /
+     * 超范围 (F5 80 80 80) 全部不得进入输出 */
+    n = whispr_qwen3_format_hotwords("A,\xE0\x80\x80,B,\x80,C,\xF5\x80\x80\x80,D",
+                                     out, sizeof(out));
+    CHECK(strcmp(out, "A,B,C,D") == 0);
+    CHECK(v5_utf8_complete(out, n));
+
+    /* 1022 个逗号 + 中文字符：分隔符不占输出，结果只有合法汉字 */
+    char commas[1200];
+    size_t co = 0;
+    for (int i = 0; i < 1022; i++) {
+        commas[co++] = ',';
+    }
+    memcpy(commas + co, "\xE4\xB8\xAD", 3);      /* 中 */
+    co += 3;
+    commas[co] = '\0';
+    n = whispr_qwen3_format_hotwords(commas, out, sizeof(out));
+    CHECK_EQ_INT(n, 3);
+    CHECK(strcmp(out, "\xE4\xB8\xAD") == 0);
+    CHECK(v5_utf8_complete(out, n));
+
+    /* 1022 组“逗号 + 中英混合词”：输出仍 <= 256 字节且 100% 合法 UTF-8 */
+    char mixed[8192];
+    size_t mo = 0;
+    for (int i = 0; i < 1022 && mo + 16 < sizeof(mixed); i++) {
+        int wrote = snprintf(mixed + mo, sizeof(mixed) - mo, ",A%d\xE4\xB8\xAD", i);
+        if (wrote <= 0) {
+            break;
+        }
+        mo += (size_t)wrote;
+    }
+    n = whispr_qwen3_format_hotwords(mixed, out, sizeof(out));
+    CHECK(n > 0);
+    CHECK(n <= (size_t)WHISPR_QWEN3_HOTWORDS_MAX);
+    CHECK_EQ_INT(n, strlen(out));
+    CHECK(v5_utf8_complete(out, n));
+}
+
+/* 起 `whisper-core --stdio` 发一条 hello，把首行 hello 写进 line */
+static bool v5_stdio_hello_line(char *line, size_t cap)
+{
+    char binary[WHISPR_PATH_MAX];
+    if (!v5_sibling_binary("whisper-core", binary, sizeof(binary))) {
+        return false;
+    }
+
+    int in_pipe[2]  = { -1, -1 };
+    int out_pipe[2] = { -1, -1 };
+    if (pipe(in_pipe) != 0) {
+        return false;
+    }
+    if (pipe(out_pipe) != 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        return false;
+    }
+
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        return false;
+    }
+    if (pid == 0) {
+        dup2(in_pipe[0], STDIN_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        execl(binary, "whisper-core", "--stdio", (char *)NULL);
+        _exit(127);
+    }
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+
+    bool got = false;
+    const char *hello = "{\"cmd\":\"hello\",\"proto\":1}\n";
+    if (write(in_pipe[1], hello, strlen(hello)) == (ssize_t)strlen(hello)) {
+        for (int i = 0; i < 20 && !got; i++) {
+            if (!v5_read_line(out_pipe[0], line, cap, 20.0)) {
+                break;
+            }
+            if (strstr(line, "\"hello\"") != NULL) {
+                got = true;
+            }
+        }
+    }
+
+    kill(pid, SIGKILL);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+        /* EINTR 安全 */
+    }
+    close(in_pipe[1]);
+    close(out_pipe[0]);
+    return got;
+}
+
+/* [6c] hello：version == "0.5.0" / engines 含 "qwen3" / "qwen3_ready" 是布尔 */
+static void test_qwen3_hello_fields(void)
+{
+    printf(" [6c] --stdio hello：version=0.5.0 / engines 含 qwen3 / qwen3_ready 布尔\n");
+
+    static char line[65536];
+    if (!v5_stdio_hello_line(line, sizeof(line))) {
+        printf("      skip: 找不到同目录下的 whisper-core（只在 ctest 下跑）\n");
+        return;
+    }
+
+    yyjson_doc *doc = yyjson_read(line, strlen(line), 0);
+    CHECK(doc != NULL);
+    if (doc == NULL) {
+        return;
+    }
+    const yyjson_val *root = yyjson_doc_get_root(doc);
+
+    const yyjson_val *ver = yyjson_obj_get(root, "version");
+    CHECK(yyjson_is_str(ver));
+    CHECK(yyjson_is_str(ver) && strcmp(yyjson_get_str(ver), "0.5.0") == 0);
+    CHECK(strcmp(WHISPR_VERSION, "0.5.0") == 0);
+
+    const yyjson_val *engines = yyjson_obj_get(root, "engines");
+    CHECK(yyjson_is_arr(engines));
+    bool has_qwen3 = false;
+    if (yyjson_is_arr(engines)) {
+        size_t idx = 0, max = 0;
+        yyjson_val *v = NULL;
+        yyjson_arr_foreach(engines, idx, max, v) {
+            if (yyjson_is_str(v) && strcmp(yyjson_get_str(v), "qwen3") == 0) {
+                has_qwen3 = true;
+            }
+        }
+    }
+    CHECK(has_qwen3);
+
+    const yyjson_val *ready = yyjson_obj_get(root, "qwen3_ready");
+    CHECK(yyjson_is_bool(ready));
+    if (yyjson_is_bool(ready)) {
+        /* 与进程内探测一致（默认模型根目录 ~/.whispr/models） */
+        const bool expect = whispr_engine_qwen3_available(NULL);
+        printf("      qwen3_ready=%s（本机探测 %s）\n",
+               yyjson_get_bool(ready) ? "true" : "false",
+               expect ? "true" : "false");
+        CHECK_EQ_INT(yyjson_get_bool(ready) ? 1 : 0, expect ? 1 : 0);
+    }
+
+    /* 既有字段不得被影响 */
+    CHECK_EQ_INT(yyjson_get_int(yyjson_obj_get(root, "proto")),
+                 WHISPR_PROTO_VERSION);
+    CHECK(yyjson_is_bool(yyjson_obj_get(root, "diarizer")));
+    yyjson_doc_free(doc);
+}
+
+/* [6d] 真实 Qwen3-ASR 模型（存在时）：加载 + 一次转写；不存在打印 skip */
+static void test_qwen3_real_model(void)
+{
+    printf(" [6d] Qwen3 真实模型：加载 + 一次转写（无模型时 skip）\n");
+
+    char dir[WHISPR_PATH_MAX];
+    resolve_model(dir, sizeof(dir), "qwen3-asr-0.6b-int8");
+    char marker[WHISPR_PATH_MAX];
+    marker[0] = '\0';
+    if (dir[0] != '\0') {
+        snprintf(marker, sizeof(marker), "%s/conv_frontend.onnx", dir);
+    }
+    if (marker[0] == '\0' || access(marker, R_OK) != 0) {
+        printf("      skip: 没有 Qwen3-ASR 模型（bash scripts/fetch-models.sh --qwen3）\n");
+        return;
+    }
+
+    /* 引擎自己的目录发现（WHISPR_QWEN3_DIR -> <models_dir>/qwen3-asr-0.6b-int8/）。
+     * cfg.models_dir 必须与 resolve_model() 使用**同一个展开后的模型根目录**：
+     * 遵循 WHISPR_MODELS_DIR（隔离 / CI 目录），否则引擎会去 ~/.whispr/models
+     * 找模型，在隔离环境下误判不可用。 */
+    unsetenv("WHISPR_QWEN3_DIR");
+    whispr_config_t cfg;
+    whispr_config_defaults(&cfg);
+    {
+        const char *env_models = getenv("WHISPR_MODELS_DIR");
+        const char *root_src = (env_models != NULL && env_models[0] != '\0')
+                                   ? env_models
+                                   : WHISPR_DEFAULT_MODELS_DIR;
+        char root[WHISPR_PATH_MAX];
+        root[0] = '\0';
+        CHECK_EQ_INT(whispr_expand_path(root_src, root, sizeof(root)), WHISPR_OK);
+        if (root[0] == '\0') {
+            return;             /* 家目录不可用：当作无模型处理 */
+        }
+        snprintf(cfg.models_dir, sizeof(cfg.models_dir), "%s", root);
+        printf("      模型根目录：%s\n", cfg.models_dir);
+    }
+    CHECK(whispr_engine_qwen3_available(cfg.models_dir));
+
+    whispr_asr_engine_t *engine = whispr_asr_engine_create(WHISPR_ENGINE_QWEN3);
+    CHECK(engine != NULL);
+    if (engine == NULL) {
+        return;
+    }
+    /* 热词：中文顿号 + 换行混排，init 内部归一化为 ASCII 逗号词表 */
+    snprintf(cfg.hotwords_text, sizeof(cfg.hotwords_text),
+             "HTML5\xE3\x80\x81" "CSS\xEF\xBC\x8C" "Claude\nnpm");
+    const whispr_error_t rc_init = engine->init(engine, &cfg);
+    CHECK_EQ_INT(rc_init, WHISPR_OK);
+    if (rc_init != WHISPR_OK) {
+        whispr_asr_engine_destroy(&engine);
+        return;
+    }
+
+    whispr_asr_result_t res;
+
+    /* 空音频 = 空结果（WHISPR_OK + text == NULL），不是错误 */
+    CHECK_EQ_INT(engine->transcribe(engine, NULL, 0, WHISPR_SAMPLE_RATE, &res),
+                 WHISPR_OK);
+    CHECK(res.text == NULL);
+
+    /* 采样率必须是 16 kHz（conv_frontend 只吃这一档） */
+    float tiny[160];
+    memset(tiny, 0, sizeof(tiny));
+    CHECK_EQ_INT(engine->transcribe(engine, tiny, 160, 8000, &res),
+                 WHISPR_ERR_INVALID_ARG);
+    CHECK(res.text == NULL);
+
+    /* 3 s 合成语音：能跑通一次真实的 encoder+decoder 解码 */
+    const size_t n = (size_t)3 * WHISPR_SAMPLE_RATE;
+    float *pcm = (float *)malloc(n * sizeof(float));
+    CHECK(pcm != NULL);
+    if (pcm != NULL) {
+        fill_noisy_speech(pcm, n, 0.25, 0.002, 0);
+        const whispr_error_t rc =
+            engine->transcribe(engine, pcm, n, WHISPR_SAMPLE_RATE, &res);
+        printf("      转写 rc=%d len=%zu text=%s\n", (int)rc, res.len,
+               res.text != NULL ? res.text : "(empty)");
+        CHECK_EQ_INT(rc, WHISPR_OK);
+        CHECK(res.ok == true);
+        CHECK(res.len == (res.text != NULL ? strlen(res.text) : 0));
+        engine->free_result(engine, &res);
+        CHECK(res.text == NULL && res.len == 0);
+        /* 再来一次：证明 stream / result 成对释放、无状态残留 */
+        CHECK_EQ_INT(engine->transcribe(engine, pcm, n, WHISPR_SAMPLE_RATE, &res),
+                     WHISPR_OK);
+        engine->free_result(engine, &res);
+        free(pcm);
+    }
+
+    engine->destroy(engine);
+}
+
 /* ============================== 入口 ============================== */
 
 int main(void)
@@ -2259,6 +2719,13 @@ int main(void)
     test_ten_vad_path_guard();
     test_ten_vad_real_model();
     test_ten_vad_hello_field();
+
+    /* ---- V5-3a：第 5 引擎 Qwen3-ASR-0.6B-INT8（"qwen3"）+ 核心 0.5.0 ---- */
+    test_qwen3_engine_factory_and_missing_model();
+    test_qwen3_hotwords_normalization();
+    test_qwen3_hotwords_utf8_hardening();
+    test_qwen3_hello_fields();
+    test_qwen3_real_model();
 
     if (g_failures == 0) {
         printf("PASSED: %d checks\n", g_checks);

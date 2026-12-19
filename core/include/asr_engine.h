@@ -113,6 +113,29 @@ whispr_asr_engine_t *whispr_engine_sensevoice_create(void);
 whispr_asr_engine_t *whispr_engine_whisper_create(void);
 whispr_asr_engine_t *whispr_engine_firered_create(void);
 whispr_asr_engine_t *whispr_engine_apple_create(void);
+whispr_asr_engine_t *whispr_engine_qwen3_create(void);
+
+/*
+ * 第 5 引擎 "qwen3"（Qwen3-ASR-0.6B-INT8）的两个旁路工具：
+ *
+ *   whispr_engine_qwen3_available()  纯路径探测（不加载模型）：按
+ *     $WHISPR_QWEN3_DIR -> <models_dir>/qwen3-asr-0.6b-int8/ ->
+ *     <models_dir>/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/ 的顺序找
+ *     四件套（conv_frontend / encoder / decoder / tokenizer）是否齐全可读。
+ *     main.c 的 hello 用它填只读诊断字段 "qwen3_ready"。
+ *
+ *   whispr_qwen3_format_hotwords()   把配置里的热词原文（换行 / 中文逗号
+ *     「，」/ 顿号「、」/ ASCII 逗号分隔）归一化成 Qwen3-ASR 要的 ASCII 逗号
+ *     词表（去重、去首尾空白），并**在 UTF-8 字符边界安全截断到最多
+ *     WHISPR_QWEN3_HOTWORDS_MAX 字节**，防止热词 Token 占满 max_total_len。
+ *     返回写入字节数（不含 '\0'），out 始终以 '\0' 结尾。
+ */
+
+/* 热词归一化结果的硬上限（字节，不含 '\0'） */
+#define WHISPR_QWEN3_HOTWORDS_MAX 256
+
+bool whispr_engine_qwen3_available(const char *models_dir);
+size_t whispr_qwen3_format_hotwords(const char *in, char *out, size_t cap);
 
 /*
  * 第 4 引擎 "apple"（Apple SpeechAnalyzer / ANE）的最后一条可读错误：

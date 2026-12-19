@@ -19,7 +19,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(emacs-whispr
-        VERSION 0.4.0
+        VERSION 0.5.0
         DESCRIPTION "emacs-whispr native realtime speech-to-text core"
         LANGUAGES C CXX OBJC)
 

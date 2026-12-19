@@ -117,10 +117,12 @@ typedef struct {
     whispr_config_t      cfg;
 
     /*
-     * 引擎缓存：按 kind 懒加载并缓存引擎实例（V4 起 4 槽位）。
+     * 引擎缓存：按 kind 懒加载并缓存引擎实例（V5 起 5 槽位）。
      * 模型加载很贵（SenseVoice 237 MB / Whisper 几百 MB / FireRedASR-2 ~1.2 GB /
-     * apple 0 MB），所以进程内只加载一次；切 engine 只改 s->asr 指向。
-     *   idx 0 = sensevoice, idx 1 = whisper, idx 2 = firered, idx 3 = apple。
+     * apple 0 MB / Qwen3-ASR-0.6B-INT8 ~957 MB），所以进程内只加载一次；
+     * 切 engine 只改 s->asr 指向。
+     *   idx 0 = sensevoice, idx 1 = whisper, idx 2 = firered, idx 3 = apple,
+     *   idx 4 = qwen3。
      * 仍然坚持**单槽位驻留**：切到 "apple" 时会先销毁 firered（连同
      * online_preview），瞬间归还 ~1.5 GB ONNX 内存。
      *   asr_failed 只记录上一次加载失败（诊断/日志用）：失败不缓存成“永久失败”，
@@ -681,6 +683,7 @@ static int engine_index(whispr_engine_t kind)
     case WHISPR_ENGINE_WHISPER:  return 1;
     case WHISPR_ENGINE_FIRERED:  return 2;
     case WHISPR_ENGINE_APPLE:    return 3;
+    case WHISPR_ENGINE_QWEN3:    return 4;
     case WHISPR_ENGINE_SENSEVOICE:
     default:                     return 0;
     }
@@ -692,6 +695,7 @@ static const char *engine_name(whispr_engine_t kind)
     case WHISPR_ENGINE_WHISPER: return "whisper";
     case WHISPR_ENGINE_FIRERED: return "firered";
     case WHISPR_ENGINE_APPLE:   return "apple";
+    case WHISPR_ENGINE_QWEN3:   return "qwen3";
     case WHISPR_ENGINE_SENSEVOICE:
     default:                     return "sensevoice";
     }
@@ -712,6 +716,11 @@ static const char *engine_load_hint(whispr_engine_t kind)
     if (kind == WHISPR_ENGINE_FIRERED) {
         return "FireRedASR-2 模型加载失败（检查 ~/.whispr/models/firered-asr2/，"
                "可运行 scripts/fetch-models.sh --firered --punct）";
+    }
+    if (kind == WHISPR_ENGINE_QWEN3) {
+        /* Qwen3-ASR 自带中英标点，模型是独立大包（~838 MB） */
+        return "Qwen3-ASR 模型加载失败（检查 ~/.whispr/models/qwen3-asr-0.6b-int8/ "
+               "或环境变量 WHISPR_QWEN3_DIR，可运行 scripts/fetch-models.sh --qwen3）";
     }
     if (kind != WHISPR_ENGINE_WHISPER) {
         return "模型加载失败（检查 ~/.whispr/models/，可运行 scripts/fetch-models.sh）";
@@ -1445,7 +1454,14 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
     if (apple_ready) {
         yyjson_mut_arr_add_str(doc, engines, "apple");
     }
+    /* V5：第 5 引擎 "qwen3"（Qwen3-ASR-0.6B-INT8）。是否出现在 engines 里
+     * 一律带上，实际可用性由下面的 "qwen3_ready" 只读探测字段给出。 */
+    yyjson_mut_arr_add_str(doc, engines, "qwen3");
     yyjson_mut_obj_add_val(doc, root, "engines", engines);
+
+    /* V5：Qwen3-ASR 模型四件套是否就绪（纯路径探测，不加载 838 MB 模型） */
+    yyjson_mut_obj_add_bool(doc, root, "qwen3_ready",
+                            whispr_engine_qwen3_available(s->cfg.models_dir));
 
     /* 每个引擎模型是否已加载（懒加载后可能只加载了其中一个） */
     yyjson_mut_val *loaded = yyjson_mut_obj(doc);
@@ -1453,6 +1469,7 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
     yyjson_mut_obj_add_bool(doc, loaded, "sensevoice", s->asr_cache[0] != NULL);
     yyjson_mut_obj_add_bool(doc, loaded, "whisper", s->asr_cache[1] != NULL);
     yyjson_mut_obj_add_bool(doc, loaded, "apple", s->asr_cache[3] != NULL);
+    yyjson_mut_obj_add_bool(doc, loaded, "qwen3", s->asr_cache[4] != NULL);
     yyjson_mut_obj_add_val(doc, root, "engines_loaded", loaded);
 
     /* 上次加载失败的引擎（Emacs 的 doctor 可以据此提示跑 fetch-models.sh） */
@@ -1461,6 +1478,7 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
     yyjson_mut_obj_add_bool(doc, failed, "sensevoice", s->asr_failed[0]);
     yyjson_mut_obj_add_bool(doc, failed, "whisper", s->asr_failed[1]);
     yyjson_mut_obj_add_bool(doc, failed, "apple", s->asr_failed[3]);
+    yyjson_mut_obj_add_bool(doc, failed, "qwen3", s->asr_failed[4]);
     yyjson_mut_obj_add_val(doc, root, "engines_failed", failed);
 
     yyjson_mut_obj_add_bool(doc, root, "running", s->running);
@@ -1670,6 +1688,57 @@ static void reply_audio_processes(whispr_ipc_client_t *client)
 /* ============================== 命令：start / pause / resume / stop ============================== */
 
 /*
+ * 返回 s[0..len) 中最长的“完整合法 UTF-8 前缀”字节数。
+ *
+ * 严格校验首字节范围 + 后续 0x80..0xBF 续字节（含 overlong / surrogate /
+ * > U+10FFFF 拒绝）。hotwords_text 拿到容量上限被硬截断时，用它回退到
+ * 完整码点边界：绝不把半个多字节字符交给 Whisper prompt / Qwen3 hotwords
+ * （残缺字节会被 tokenizer 当成乱码词）。
+ */
+static size_t hotwords_utf8_safe_prefix(const char *s, size_t len)
+{
+    size_t i = 0;
+    size_t last = 0;
+    while (i < len) {
+        const unsigned char c0 = (unsigned char)s[i];
+        size_t n = 0;
+        if (c0 < 0x80) {
+            n = 1;
+        } else if (c0 >= 0xC2 && c0 <= 0xDF) {
+            n = 2;
+        } else if (c0 >= 0xE0 && c0 <= 0xEF) {
+            n = 3;
+        } else if (c0 >= 0xF0 && c0 <= 0xF4) {
+            n = 4;
+        } else {
+            return last;            /* 非法首字节（含孤立续字节）：停在上一个边界 */
+        }
+        if (i + n > len) {
+            return last;            /* 尾部残缺序列 */
+        }
+        for (size_t k = 1; k < n; k++) {
+            if (((unsigned char)s[i + k] & 0xC0) != 0x80) {
+                return last;        /* 续字节不合法 */
+            }
+        }
+        if (n == 3) {
+            const unsigned char c1 = (unsigned char)s[i + 1];
+            if ((c0 == 0xE0 && c1 < 0xA0) || (c0 == 0xED && c1 >= 0xA0)) {
+                return last;        /* overlong / UTF-16 surrogate */
+            }
+        } else if (n == 4) {
+            const unsigned char c1 = (unsigned char)s[i + 1];
+            if ((c0 == 0xF0 && c1 < 0x90) || (c0 == 0xF4 && c1 >= 0x90)) {
+                return last;        /* overlong / > U+10FFFF */
+            }
+        }
+        i += n;
+        last = i;
+    }
+    return last;
+}
+
+/*
  * 解析 start / transcribe_file 的 "hotwords" 字段并同时填好两份表示：
  *   cfg.hotwords_text  原串（逗号/顿号/换行分隔都接受），供 Whisper 拼
  *                      initial_prompt 与后续术语后处理使用
@@ -1701,6 +1770,9 @@ static void session_set_hotwords(whispr_session_t *s, const char *text)
         }
         s->cfg.hotwords_text[o++] = (char)c;
     }
+    /* 容量边界安全收口：上面是逐字节拷贝，撑满缓冲时可能把最后一个多字节
+     * 字符切成两半。回退到完整 UTF-8 码点边界，绝不留下残字节。 */
+    o = hotwords_utf8_safe_prefix(s->cfg.hotwords_text, o);
     s->cfg.hotwords_text[o] = '\0';
 
     /* 拆词：逗号 / 分号 / 空白都算分隔 */
@@ -1728,6 +1800,12 @@ static void session_set_hotwords(whispr_session_t *s, const char *text)
         }
         if (len >= sizeof(s->cfg.hotwords[0])) {
             len = sizeof(s->cfg.hotwords[0]) - 1;
+        }
+        /* 单热词 63 字节硬上限同样可能把多字节字符切成两半：回退到完整
+         * UTF-8 码点边界；切完一个字都不剩（整段是残序列）就跳过该词条。 */
+        len = hotwords_utf8_safe_prefix(s->cfg.hotwords_text + start, len);
+        if (len == 0) {
+            continue;
         }
         char word[sizeof(s->cfg.hotwords[0])];
         memcpy(word, s->cfg.hotwords_text + start, len);
@@ -1898,6 +1976,10 @@ static void apply_start_options(whispr_session_t *s, const whispr_ipc_request_t 
             s->cfg.engine = WHISPR_ENGINE_FIRERED;
         } else if (strcmp(value, "apple") == 0) {
             s->cfg.engine = WHISPR_ENGINE_APPLE;
+        } else if (strcmp(value, "qwen3") == 0) {
+            /* V5：第 5 引擎（自带中英标点，不挂外部标点器；也不挂 FireRed
+             * 的流式预览器 —— 下面 session_online_preview 只认 firered）。 */
+            s->cfg.engine = WHISPR_ENGINE_QWEN3;
         }
     }
 

@@ -368,6 +368,10 @@ whispr_asr_engine_t *whispr_asr_engine_create(whispr_engine_t kind)
          * apple_init 会返回 MODEL_LOAD 并带可读原因，这里照样返回引擎对象
          * （而不是 NULL），让上层能拿到 whispr_engine_apple_last_error()。 */
         return whispr_engine_apple_create();
+    case WHISPR_ENGINE_QWEN3:
+        /* V5：第 5 引擎 Qwen3-ASR-0.6B-INT8（依赖 sherpa-onnx 已内置的
+         * qwen3_asr 家族，模型缺失时 init 返回 MODEL_LOAD 并给可读提示）。 */
+        return whispr_engine_qwen3_create();
     }
     return NULL;
 }

@@ -14,13 +14,17 @@
 #   punct-zh-en/                     CT-Transformer 中英标点恢复
 #   speaker/campplus_zh_en.onnx      3D-Speaker CAM++ 声纹识别
 #
+# V5 模型（仅 --qwen3 时）：
+#   qwen3-asr-0.6b-int8/             Qwen3-ASR-0.6B-INT8 第 5 引擎（conv_frontend +
+#                                    encoder/decoder + tokenizer，官方包约 838 MB）
+#
 # 幂等：文件已存在且校验通过即跳过；--force 强制重新下载。
 # 全部模型落在用户目录，不进 git，不污染系统。
 #
 # 用法：
 #   bash scripts/fetch-models.sh [--models-dir <dir>] [--force] [--whisper|--whisper-tiny]
 #                                [--ten-vad] [--v2] [--denoiser] [--streaming]
-#                                [--firered] [--punct] [--speaker]
+#                                [--firered] [--punct] [--speaker] [--qwen3]
 #
 #   --models-dir <dir>  模型根目录（默认 ~/.whispr/models 或 $WHISPR_MODELS_DIR）。
 #                       下载缓存随之落到 <dir>/.cache/，方便完全隔离的离线/CI 场景。
@@ -32,6 +36,9 @@
 #   --ten-vad           额外下载官方 TEN-VAD 模型 ten-vad.onnx（约 324 KB），
 #                       放到 <models>/ten-vad.onnx。默认仍用 silero_vad.onnx；
 #                       启用需 WHISPR_VAD_BACKEND=ten 或 IPC 字段 "vad_backend":"ten"。
+#   --qwen3             额外下载 Qwen3-ASR-0.6B-INT8（官方包约 838 MB），
+#                       解压到 <models>/qwen3-asr-0.6b-int8/（第 5 引擎 "qwen3"）。
+#                       也可用环境变量 WHISPR_QWEN3_DIR 指向任意已解压目录。
 #
 # Hugging Face 镜像：设置 HF_ENDPOINT（例如 https://hf-mirror.com）即走镜像；
 # 未设置时用官方 https://huggingface.co。
@@ -51,6 +58,8 @@ FETCH_WHISPER_LARGE=0
 FETCH_WHISPER_TINY=0
 # 可选 VAD 后端：TEN-VAD（--ten-vad）
 FETCH_TEN_VAD=0
+# V5 第 5 引擎：Qwen3-ASR-0.6B-INT8（--qwen3）
+FETCH_QWEN3=0
 # V2 模型开关：--v2 一次性全选，也可单独指定
 FETCH_V2_DENOISER=0
 FETCH_V2_STREAMING=0
@@ -63,6 +72,7 @@ while [[ $# -gt 0 ]]; do
     --whisper)  FETCH_WHISPER_LARGE=1; shift ;;
     --whisper-tiny) FETCH_WHISPER_TINY=1; shift ;;
     --ten-vad)  FETCH_TEN_VAD=1; shift ;;
+    --qwen3)    FETCH_QWEN3=1; shift ;;
     --v2)
       FETCH_V2_DENOISER=1; FETCH_V2_STREAMING=1; FETCH_V2_FIRERED=1
       FETCH_V2_PUNCT=1; FETCH_V2_SPEAKER=1
@@ -135,6 +145,12 @@ PUNCT_SHA="c0d5aa5f8eeb686032345e180bedf39319dc2e0556781c6264bcadba8328a6e1"
 
 SPEAKER_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
 SPEAKER_SHA="53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"
+
+# V5：第 5 引擎 Qwen3-ASR-0.6B-INT8（官方分类包，约 838 MB）
+# SHA-256 为 2026-03 版官方包实测值；上游重打包时会变，届时人工核实并更新。
+QWEN3_DIRNAME="sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
+QWEN3_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${QWEN3_DIRNAME}.tar.bz2"
+QWEN3_SHA="393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96"
 
 # ---------------------------------------------------------------- 工具函数
 C_RESET=$'\033[0m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'; C_BLUE=$'\033[34m'; C_RED=$'\033[31m'
@@ -321,6 +337,39 @@ fetch_v2_speaker() {
     "${SPEAKER_SHA}" "CAM++ 声纹 campplus_zh_en.onnx"
 }
 
+# ---------------------------------------------------------------- V5 qwen3
+# 包内结构：<QWEN3_DIRNAME>/{conv_frontend.onnx,encoder.int8.onnx,
+#            decoder.int8.onnx,tokenizer/{vocab.json,merges.txt,...}}
+# 解压后如果缺四件套（旧版包名/结构变动）直接失败，不留半截目录。
+qwen3_complete() {
+  local d="${MODELS_DIR}/qwen3-asr-0.6b-int8"
+  [[ -f "${d}/conv_frontend.onnx" ]] || return 1
+  [[ -f "${d}/encoder.int8.onnx" || -f "${d}/encoder.onnx" ]] || return 1
+  [[ -f "${d}/decoder.int8.onnx" || -f "${d}/decoder.onnx" ]] || return 1
+  [[ -f "${d}/tokenizer/vocab.json" ]] || return 1
+  [[ -f "${d}/tokenizer/merges.txt" ]] || return 1
+  [[ -f "${d}/tokenizer/tokenizer_config.json" ]] || return 1
+  return 0
+}
+
+fetch_qwen3() {
+  local d="${MODELS_DIR}/qwen3-asr-0.6b-int8"
+  if [[ -d "${d}" ]] && ! qwen3_complete && [[ "${FORCE}" -eq 0 ]]; then
+    # 半截目录（上次解压被中断 / 老包结构）：清掉重建，但保留已下的缓存包
+    log "qwen3-asr-0.6b-int8/ 不完整，重新解压"
+    rm -rf "${d}"
+  fi
+  if qwen3_complete && [[ "${FORCE}" -eq 0 ]]; then
+    skip "Qwen3-ASR-0.6B-INT8 (qwen3-asr-0.6b-int8/ 已完整)"
+    return 0
+  fi
+
+  fetch_v2_tar "${QWEN3_DIRNAME}" "${QWEN3_URL}" "${QWEN3_SHA}" \
+    "qwen3-asr-0.6b-int8" "Qwen3-ASR-0.6B-INT8" "conv_frontend.onnx"
+  qwen3_complete || die "Qwen3-ASR 解压后缺少 conv_frontend/encoder/decoder/tokenizer 四件套"
+  ok "Qwen3-ASR 就绪（设 WHISPR_QWEN3_DIR 可指向别处）"
+}
+
 fetch_v2() {
   if [[ "${FETCH_V2_DENOISER}" -eq 1 ]]; then fetch_v2_denoiser; fi
   if [[ "${FETCH_V2_STREAMING}" -eq 1 ]]; then fetch_v2_streaming; fi
@@ -372,7 +421,8 @@ report() {
   fi
   local v2f
   for v2f in "${MODELS_DIR}/denoiser/gtcrn_simple.onnx" \
-             "${MODELS_DIR}/speaker/campplus_zh_en.onnx"; do
+             "${MODELS_DIR}/speaker/campplus_zh_en.onnx" \
+             "${MODELS_DIR}/qwen3-asr-0.6b-int8/conv_frontend.onnx"; do
     if [[ -f "${v2f}" ]]; then
       printf '  %-52s %8s\n' "${v2f}" "$(du -h "${v2f}" | awk '{print $1}')"
     fi
@@ -381,7 +431,7 @@ report() {
   log "sense-voice/ 目录内容："
   ( cd "${MODELS_DIR}/sense-voice" && ls -1 | sed 's/^/    /' ) || true
   local v2d
-  for v2d in streaming-zh-en firered-asr2 punct-zh-en; do
+  for v2d in streaming-zh-en firered-asr2 punct-zh-en qwen3-asr-0.6b-int8; do
     if [[ -d "${MODELS_DIR}/${v2d}" ]]; then
       echo
       log "${v2d}/ 目录内容："
@@ -411,6 +461,7 @@ main() {
   fetch_whisper
   if [[ "${FETCH_TEN_VAD}" -eq 1 ]]; then fetch_ten_vad; fi
   fetch_v2
+  if [[ "${FETCH_QWEN3}" -eq 1 ]]; then fetch_qwen3; fi
   report
   log "全部模型就绪 ${C_GREEN}✓${C_RESET}"
 }

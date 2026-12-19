@@ -449,7 +449,7 @@ int main(void)
     whispr_config_t defaults;
     whispr_config_defaults(&defaults);
     CHECK(defaults.streaming_preview == true);
-    CHECK(strcmp(WHISPR_VERSION, "0.4.0") == 0);
+    CHECK(strcmp(WHISPR_VERSION, "0.5.0") == 0);
     test_denoiser_v3();
     test_streaming_v3();
 

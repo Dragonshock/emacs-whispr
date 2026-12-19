@@ -162,21 +162,32 @@
       (should (stringp (plist-get reply :version)))
       (should (not (string-empty-p (plist-get reply :version))))
       ;; V4 起 hello 的 engines 在基线三引擎之后可能追加运行期可用的 "apple"
-      ;; （macOS 26+ 且 SpeechTranscriber 可用），因此这里校验：
-      ;;   1) 长度只能是 3 或 4；2) 基线三引擎按原顺序占前三位；
-      ;;   3) 没有重复项；4) 去重后的集合恰好等于期望集合。
+      ;; （macOS 26+ 且 SpeechTranscriber 可用）；V5 起固定追加第 5 引擎
+      ;; "qwen3"。因此这里校验：
+      ;;   1) 长度只能在 3..5；2) 基线顺序不变；3) 没有重复项；
+      ;;   4) "qwen3" 必须在场，"whisper"/"apple" 保留条件判断。
       (let* ((engines (plist-get reply :engines))
-             (unique (delete-dups (copy-sequence engines))))
+             (unique (delete-dups (copy-sequence engines)))
+             ;; 用新鲜列表（list ...）而不是 quoted literal：同进程重复跑 ERT 时
+             ;; push 绝不能去改常量 cons 单元。
+             (expected (list "firered" "sensevoice" "qwen3")))
         (should (listp engines))
-        (should (<= 3 (length engines) 4))
+        (should (<= 3 (length engines) 5))
         (should (= (length engines) (length unique)))
-        (should (equal (seq-take engines 3) '("firered" "sensevoice" "whisper")))
+        (should (equal (seq-take engines 2) '("firered" "sensevoice")))
         (dolist (name engines)
-          (should (member name '("firered" "sensevoice" "whisper" "apple"))))
+          (should (member name '("firered" "sensevoice" "whisper"
+                              "apple" "qwen3"))))
+        ;; qwen3 无条件在场（模型是否就绪由 qwen3_ready 单独报告）
+        (should (member "qwen3" engines))
+        (when (member "whisper" engines)
+          (push "whisper" expected))
+        (when (member "apple" engines)
+          (push "apple" expected))
         (should (equal (sort (copy-sequence unique) #'string<)
-                       (if (member "apple" engines)
-                           '("apple" "firered" "sensevoice" "whisper")
-                         '("firered" "sensevoice" "whisper")))))
+                       (sort (copy-sequence expected) #'string<))))
+      ;; V5 增量字段：qwen3_ready 必须是布尔（模型四件套是否落盘的就绪探测）
+      (should (memq (plist-get reply :qwen3_ready) '(t nil)))
       ;; apple 增量字段：hello 必须带可用标志与资产对象（键存在且类型正确）
       ;; json-parse-string 的 :false-object nil 让 JSON 布尔落到 t / nil。
       (should (memq (plist-get reply :apple_speech_ready) '(t nil)))
