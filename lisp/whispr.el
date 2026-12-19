@@ -39,8 +39,31 @@
   :type '(choice (const :tag "SenseVoice（默认，中英混说）" "sensevoice")
                  (const :tag "Whisper（M3 起可用）" "whisper")
                  (const :tag "FireRedASR-2 + 480ms 流式预览（V2 推荐）" "firered")
-                 (const :tag "Apple SpeechAnalyzer（ANE，macOS 26+，零模型）" "apple"))
+                 (const :tag "Apple SpeechAnalyzer（ANE，macOS 26+，零模型）" "apple")
+                 (const :tag "Qwen3-ASR-0.6B-INT8（V5 第 5 引擎）" "qwen3"))
   :group 'whispr)
+
+(defconst whispr--v5-qwen3-choice
+  '(const :tag "Qwen3-ASR-0.6B-INT8（V5 第 5 引擎）" "qwen3")
+  "V5 新增的第 5 引擎在 Customize `choice' 枚举里的条目。")
+
+(defun whispr--extend-engine-choices ()
+  "把 `qwen3' 补进 `whispr-engine' / `whispr-meeting-engine' 的 choice 枚举。
+
+`whispr-meeting-engine' 定义在 `whispr-meeting'（V5-4a 的文件边界禁止改
+动），因此这里在加载后幂等地补齐它的 Customize 类型；默认值与前四个
+引擎选项一字不变，纯增量。"
+  (dolist (symbol '(whispr-engine whispr-meeting-engine))
+    (let* ((type (get symbol 'custom-type))
+           (choices (and (listp type) (eq (car type) 'choice) (cdr type)))
+           (values (delq nil (mapcar (lambda (entry)
+                                       (and (listp entry) (car (last entry))))
+                                     choices))))
+      (when (and choices (not (member "qwen3" values)))
+        (put symbol 'custom-type
+             (append type (list whispr--v5-qwen3-choice)))))))
+
+(whispr--extend-engine-choices)
 
 (defcustom whispr-farfield-agc 'auto
   "会议远场增强（两级 DSP）的缺省开关，V4 起会中可用 C-c C-f 热切换。
@@ -1025,7 +1048,9 @@ FORMAT 为 nil 时交互选择；OUTPUT 为 nil 时交互选择路径（默认�
 PLIST 形如 (:sensevoice t :whisper nil)；没有任何为真的条目时返回「无」。"
   (let ((names (delq nil (list (when (plist-get plist :sensevoice) "sensevoice")
                               (when (plist-get plist :whisper) "whisper")
-                              (when (plist-get plist :firered) "firered")))))
+                              (when (plist-get plist :firered) "firered")
+                              (when (plist-get plist :apple) "apple")
+                              (when (plist-get plist :qwen3) "qwen3")))))
     (if names (string-join names ", ") "无")))
 
 (defun whispr-doctor--system-audio-line (status)
@@ -1148,6 +1173,46 @@ realtime_safe_sink_node / apple_speech_ready / apple_speech）。"
         (insert "        （或菜单栏控制中心 > 麦克风 > 取消「语音突显」）。\n"))
       (buffer-string))))
 
+(defun whispr-doctor--v5-section (&optional hello)
+  "返回「V5 滑动上下文精修与 VAD」诊断段。
+
+HELLO 是核心 hello 回复（nil 表示没连上）：`qwen3_ready' /
+`ten_vad_ready' 是 V5 核心的增量上报；精修统计来自
+`whispr-refine-stats'（请求 / 成功 / 修正 / 失败 / 最近错误）。"
+  (let* ((qwen3 (and hello (plist-get hello :qwen3_ready)))
+         (ten-vad (and hello (plist-get hello :ten_vad_ready)))
+         (stats (whispr-refine-stats))
+         (last-error (plist-get stats :last-error)))
+    (with-temp-buffer
+      (insert "V5 滑动上下文精修与 VAD\n")
+      (insert (format "  %-24s: %s\n"
+                      "Qwen3-ASR-0.6B-INT8"
+                      (cond
+                       ((null hello) "未连接")
+                       (qwen3 "就绪 —— engine \"qwen3\" 已注册")
+                       (t "未就绪（跑 scripts/fetch-models.sh --qwen3）"))))
+      (insert (format "  %-24s: %s\n"
+                      "TEN-VAD 语音端点"
+                      (cond
+                       ((null hello) "未连接")
+                       (ten-vad "就绪（ten-vad.onnx 可选后端已就绪）")
+                       (t "未启用（可选：scripts/fetch-models.sh --ten-vad）"))))
+      (insert (format "  %-24s: 请求 %d / 成功 %d / 修正 %d / 失败 %d%s\n"
+                      "精修统计"
+                      (or (plist-get stats :requests) 0)
+                      (or (plist-get stats :succeeded) 0)
+                      (or (plist-get stats :changed) 0)
+                      (or (plist-get stats :failed) 0)
+                      (if (and (stringp last-error)
+                               (not (string-empty-p last-error)))
+                          (format " / 最近错误：%s" last-error)
+                        "")))
+      (insert (format "  %-24s: 前文 %d 条 / 每批 %d 条\n"
+                      "全文精修参数"
+                      (or whispr-refine-context-segments 0)
+                      (or whispr-refine-buffer-batch-size 8)))
+      (buffer-string))))
+
 (defun whispr-doctor--report ()
   "采集并返回完整的诊断报告字符串（不打印）。"
   (let* ((app-path (whispr-ipc--expand whispr-helper-app-path))
@@ -1224,7 +1289,7 @@ realtime_safe_sink_node / apple_speech_ready / apple_speech）。"
             (insert (format "  %-18s: %s\n" "已加载模型"
                             (whispr-doctor--engine-list loaded))))
           (when (or (plist-get failed :sensevoice) (plist-get failed :whisper)
-                    (plist-get failed :firered))
+                    (plist-get failed :firered) (plist-get failed :qwen3))
             (insert (format "  %-18s: %s（跑 scripts/fetch-models.sh）\n"
                             "加载失败"
                             (whispr-doctor--engine-list failed)))))
@@ -1331,6 +1396,10 @@ realtime_safe_sink_node / apple_speech_ready / apple_speech）。"
 
       ;; V4：macOS 27.3 远场 / 合盖 / 语音突显 / ANE 诊断
       (insert (whispr-doctor--v4-section (and transport hello)))
+      (insert "\n")
+
+      ;; V5：第 5 引擎 Qwen3-ASR / TEN-VAD / 滑动上下文精修统计
+      (insert (whispr-doctor--v5-section (and transport hello)))
       (insert "\n")
 
       ;; 只在真的需要用户动手时才给提示
