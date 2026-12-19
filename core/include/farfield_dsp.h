@@ -130,6 +130,48 @@ extern "C" {
 #define WHISPR_FARFIELD_SOFT_KNEE_B        0.90f
 #define WHISPR_FARFIELD_SOFT_TOP_B         0.995f
 
+/* --------------------- Stage-B V5（包络保持型线性增益） ---------------------
+ *
+ * V4 的 150 ms 逐帧峰值均衡（TARGET_PEAK = 0.70）在 2 秒短句里会把轻辅音
+ * （/f/、/s/）和混响尾音放大 4~5 倍、元音只放大 1.5 倍，改变 log-Mel 帧间
+ * 相对轮廓 —— 2026-12-18 实测这就是 [3758..3850s] 远场句退化
+ * （「你们可以翻译」→「您不注意防疫」）的直接原因。
+ *
+ * V5 的做法：**整句只取一个常数增益**（或超长句 2 s 宏窗的慢变增益），
+ * 让清辅音 / 元音 / 混响 / 底噪之间的一切包络比 100% 保持不变，在 log-Mel
+ * 域等价于整句平移一个常数 +log G。
+ */
+#define WHISPR_FARFIELD_V5_ACTIVE_RMS_TARGET  0.055f /* 有效帧整体 RMS 目标 */
+#define WHISPR_FARFIELD_V5_ACTIVE_PEAK_TARGET 0.70f  /* 有效帧 P95 峰值目标 */
+/* 绝对增益上限。蓝图给出的初值是 6.0x，但该值同时受 0.030 / noise_rms 的
+ * 底噪天花板约束，在正常房间（noise_rms >= 0.005）下始终由天花板先触发。
+ * 实测（V5-1b）：超低底噪远场句 noise_rms ≈ 0.0028 时天花板算出来是 10.7x，
+ * 若按 6.0x 封顶，0.008 峰值的远场弱语音只能被抬到 0.048 —— 连
+ * test_v4_ipc_and_warnings.c:1019 的既有契约（> 0.05）都过不去。
+ * 因此把绝对上限调到 8.0x（+18 dB），真实房间底噪下仍完全由
+ * NOISE_CEILING_RMS / noise_rms 主导，绝不把底噪抬过 -30 dBFS。 */
+#define WHISPR_FARFIELD_V5_MAX_GAIN           8.0f   /* +18 dB 绝对上限 */
+#define WHISPR_FARFIELD_V5_LONG_UTT_SEC       6.0f   /* 超过它改走 2 s 宏窗 */
+#define WHISPR_FARFIELD_V5_MACRO_MS           2000   /* 宏窗长度（ms） */
+#define WHISPR_FARFIELD_V5_KNEE               0.90f  /* 软膝点（|y| 以下严格线性） */
+#define WHISPR_FARFIELD_V5_TOP                0.995f /* 软膝点渐近顶限 */
+/* 已做过 100 Hz 高通的音频：低频带（15~45 Hz）与人声基频带（100~400 Hz）的
+ * **能量**比会塌到 0.045 以下；未滤波的空调/桌面轰鸣录音这一比值高达 0.24~0.61。
+ *
+ * 为什么低频带上沿必须收到 45 Hz 而不是 60 Hz（V5-1b R2 修正）：
+ * 100 Hz 二阶 Butterworth 对 50 Hz 只剩 5.88% 功率、60 Hz 只剩 11.47% 功率，
+ * 若带通上限停在 60 Hz 且门限 0.03，"等幅 50/60 Hz + 250 Hz" 经过一次 HPF
+ * 后探针仍会算出 > 0.03 而被误判成"未滤波"（二次 HPF 白白施加）。
+ * 收到 45 Hz 后：40 Hz 剩 0.015、50 Hz 剩 0.026、60 Hz 剩 0.027，
+ * 全部稳低于 0.045 -> 正确返回 false；而未滤过的 40/50/60 Hz 强干扰仍然
+ * 是 0.24~0.61，全部稳高于 0.045 -> 正确返回 true。 */
+#define WHISPR_FARFIELD_HPF_PROBE_LOW_HZ      15.0    /* 低频带下沿 */
+#define WHISPR_FARFIELD_HPF_PROBE_LOW_TOP_HZ  45.0    /* 低频带上沿 */
+#define WHISPR_FARFIELD_HPF_PROBE_MID_HZ      100.0   /* 人声带下沿 */
+#define WHISPR_FARFIELD_HPF_PROBE_MID_TOP_HZ  400.0   /* 人声带上沿 */
+#define WHISPR_FARFIELD_HPF_PROBE_MID_MIN_RMS 0.004f  /* 人声带至少要这么响 */
+#define WHISPR_FARFIELD_HPF_PROBE_RATIO       0.045f  /* 能量比低于它就跳过 */
+
 /*
  * 两级远场 DSP 的全部状态。调用方（audio_mic / streaming）把它内嵌进自己
  * 的会话结构体，init 之后再也不会重新分配 —— 热路径零堆分配。
@@ -206,10 +248,42 @@ void whispr_farfield_normalize_utterance(const float *in, float *out, size_t n,
  * 1.0x，只有真正高于环境噪声的语音帧才被均衡（远场弱语音照常受益）。
  *
  * NOISE_RMS <= 0 时行为与旧接口逐比特一致（V4-1 的既有断言不变）。
+ *
+ * NOISE_RMS > 0 时走 V5「包络保持型整句 / 2 s 宏窗线性增益」：
+ *   a) 噪声主导块判定：150 ms 帧里 >= 60% 的帧 RMS 低于
+ *      max(SILENT_RMS, noise_rms * 2.0) 时整段原样返回（30 s 静音 0 幻觉）；
+ *   b) 整句增益上限 gain_cap = clamp(0.030 / noise_rms, 1.0, 8.0)
+ *      （蓝图初值 6.0 已按实测上调，见 V5_MAX_GAIN 注释）；
+ *   c) 常规单句（<= 6.0 s）：只统计有效人声帧（RMS >= 上述门限且
+ *      peak >= SILENT_PEAK）的整体 RMS 与 P95 峰值，算出**单一常数**
+ *      g = min(0.055 / active_rms, 0.70 / peak95, gain_cap)，钳在
+ *      [1.0, gain_cap]；整句所有样点乘同一个 g（包络比 100% 保持），
+ *      只在 |y| > 0.90 时过软膝点（顶限 0.995）；g == 1.0 时逐比特透传；
+ *   d) 超长多轮句（> 6.0 s）：2.0 s 宏窗各自按同一规则算目标增益（无有效
+ *      人声的纯底噪宏窗锁 1.0x），经 [0.25, 0.5, 0.25] 3 抽头对称平滑后
+ *      帧间余弦插值逐样点相乘并做 0.90 软膝点限幅。
  */
 whispr_error_t whispr_farfield_normalize_utterance_ex(const float *in, float *out,
                                                       size_t n, int sample_rate,
                                                       float noise_rms);
+
+/*
+ * 判断一段 PCM 是否**还需要**施加 Stage-A 100 Hz 高通滤波。
+ *
+ * 离线重转写的历史 WAV 多数已经过实时采集端的 100 Hz 高通，再滤一次只会
+ * 带来多余的相位移动与低频衰减（V5 §2.2.3）。这里用两级无堆分配的二阶
+ * 双二次滤波器（而不是 FFT）测算两个频带的**能量**：
+ *   - 低频带 15~45 Hz（空调 / 桌面震动 / 手持轰鸣）；
+ *   - 人声基频带 100~400 Hz。
+ * 当人声带足够响（mid_rms >= 0.004）且 low_energy / mid_energy < 0.045 时
+ * 认为该音频已被高通处理过，返回 false（跳过二次 HPF）。
+ * 其余情况（静音、没测出人声、或低频能量占比 >= 0.045 的原始轰鸣录音）
+ * 一律返回 true，保持 V4 的原有行为。
+ *
+ * samples == NULL / n == 0 / 采样率过低时保守返回 true。
+ */
+bool whispr_farfield_should_apply_hpf(const float *samples, size_t n,
+                                      int sample_rate);
 
 /* ------------------------------ 诊断接口 ------------------------------ */
 

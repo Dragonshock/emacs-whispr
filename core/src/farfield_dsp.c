@@ -441,6 +441,299 @@ static void gauss_kernel(float *k, float *sum_out)
     *sum_out = (float)sum;
 }
 
+/* ============ Stage-B V5：包络保持型整句 / 2 s 宏窗线性增益 ============ */
+/*
+ * V4 的逐帧峰值均衡（150 ms × TARGET_PEAK）在句内对不同幅度的音节施加
+ * 不同增益，直接改写清辅音 / 元音 / 混响的包络比例。V5 只在"整句"或
+ * "2 s 宏窗"这个尺度上给一个慢变增益，句内包络 100% 保持。
+ */
+
+enum {
+    /* 单句路径最多统计的子帧数（6 s / 150 ms = 40，留出余量） */
+    V5_SUB_SLOTS     = 64,
+    /* 宏窗增益栈缓冲：256 × 2 s = 512 s 以内全部零堆分配 */
+    V5_STACK_WINDOWS = 256
+};
+
+static int v5_cmp_float_asc(const void *a, const void *b)
+{
+    const float x = *(const float *)a;
+    const float y = *(const float *)b;
+    if (x < y) {
+        return -1;
+    }
+    return x > y ? 1 : 0;
+}
+
+/* 95 分位（最近秩插值），会就地排序传入数组 */
+static float v5_percentile95(float *v, size_t n)
+{
+    if (v == NULL || n == 0) {
+        return 0.0f;
+    }
+    qsort(v, n, sizeof(float), v5_cmp_float_asc);
+    size_t idx = (size_t)(0.95f * (float)(n - 1) + 0.5f);
+    if (idx >= n) {
+        idx = n - 1;
+    }
+    return v[idx];
+}
+
+/* 整句增益上限：绝不把本场底噪抬到 NOISE_CEILING_RMS 以上，且不超过 8x */
+static float v5_gain_cap(float noise_rms)
+{
+    if (!(noise_rms > 0.0f)) {
+        return WHISPR_FARFIELD_V5_MAX_GAIN;
+    }
+    const float cap = WHISPR_FARFIELD_NOISE_CEILING_RMS / noise_rms;
+    return clampf(cap, 1.0f, WHISPR_FARFIELD_V5_MAX_GAIN);
+}
+
+/* 一段 PCM 的帧 RMS / 峰值 */
+static void v5_frame_stats(const float *p, size_t len, float *peak_out,
+                          double *sum_out)
+{
+    float peak = 0.0f;
+    double sum = 0.0;
+    for (size_t k = 0; k < len; k++) {
+        const float a = fabsf(p[k]);
+        if (a > peak) {
+            peak = a;
+        }
+        const double v = (double)p[k];
+        sum += v * v;
+    }
+    if (peak_out != NULL) {
+        *peak_out = peak;
+    }
+    if (sum_out != NULL) {
+        *sum_out = sum;
+    }
+}
+
+/*
+ * 一段 PCM（整句或一个宏窗）的恒定目标增益。
+ *
+ * 只统计"有效人声帧"（150 ms 子帧 RMS >= gate 且 peak >= SILENT_PEAK）：
+ *   active_rms = 有效帧整体 RMS（跨帧能量 / 有效样点数）
+ *   peak95     = 有效帧峰值的 95 分位
+ *   g = clamp(min(0.055 / active_rms, 0.70 / peak95, cap), 1.0, cap)
+ *
+ * 完全没有有效人声（纯底噪宏窗）时返回 1.0f（绝不放大）。
+ */
+static float v5_segment_gain(const float *p, size_t len, int sr, float gate,
+                             float cap)
+{
+    if (p == NULL || len == 0 || sr <= 0) {
+        return 1.0f;
+    }
+    size_t sub = (size_t)(((long long)sr * (long long)WHISPR_FARFIELD_FRAME_MS) / 1000);
+    if (sub < 1) {
+        sub = 1;
+    }
+
+    double energy = 0.0;
+    size_t active = 0;
+    float  peaks[V5_SUB_SLOTS];
+    size_t np = 0;
+
+    for (size_t start = 0; start < len; start += sub) {
+        size_t l = len - start;
+        if (l > sub) {
+            l = sub;
+        }
+        float peak = 0.0f;
+        double sum = 0.0;
+        v5_frame_stats(p + start, l, &peak, &sum);
+        const float rms = (float)sqrt(sum / (double)l);
+        if (!(rms >= gate) || peak < WHISPR_FARFIELD_SILENT_PEAK) {
+            continue;
+        }
+        energy += sum;
+        active += l;
+        if (np < V5_SUB_SLOTS) {
+            peaks[np++] = peak;
+        } else if (peak > peaks[V5_SUB_SLOTS - 1]) {
+            peaks[V5_SUB_SLOTS - 1] = peak;   /* 只保留最响的 64 个 */
+        }
+    }
+    if (active == 0 || np == 0) {
+        return 1.0f;
+    }
+
+    const float active_rms = (float)sqrt(energy / (double)active);
+    if (!(active_rms > 0.0f) || !isfinite(active_rms)) {
+        return 1.0f;
+    }
+    const float peak95 = v5_percentile95(peaks, np);
+
+    float g = WHISPR_FARFIELD_V5_ACTIVE_RMS_TARGET / active_rms;
+    if (peak95 > 0.0f) {
+        const float by_peak = WHISPR_FARFIELD_V5_ACTIVE_PEAK_TARGET / peak95;
+        if (by_peak < g) {
+            g = by_peak;
+        }
+    }
+    if (!isfinite(g)) {
+        return 1.0f;
+    }
+    return clampf(g, 1.0f, cap);
+}
+
+/* 原样拷贝（in == out 时无需动作） */
+static inline void v5_passthrough(const float *in, float *out, size_t n)
+{
+    if (out != in) {
+        memmove(out, in, n * sizeof(float));
+    }
+}
+
+/*
+ * V5 Stage-B 主路径（noise_rms > 0）。
+ * 名称保持与旧 normalize_core 平行，供上方入口函数分派。
+ */
+static void normalize_v5(const float *in, float *out, size_t n, int sample_rate,
+                        float noise_rms)
+{
+    if (in == NULL || out == NULL || n == 0) {
+        return;
+    }
+    if (sample_rate <= 0) {
+        sample_rate = WHISPR_SAMPLE_RATE;
+    }
+    const int sr = sample_rate;
+
+    size_t frame = (size_t)(((long long)sr * (long long)WHISPR_FARFIELD_FRAME_MS) / 1000);
+    if (frame < 1) {
+        frame = 1;
+    }
+    const size_t m = (n + frame - 1) / frame;
+
+    /* 有效人声门限：绝对静音门与相对底噪门取大者 */
+    const float gate = fmaxf(WHISPR_FARFIELD_SILENT_RMS,
+                             noise_rms * WHISPR_FARFIELD_NOISE_SNR_GATE);
+
+    /* --- a) 噪声主导块判定：>= 60% 帧低于人声门限则整段不放大 --- */
+    size_t gated = 0;
+    for (size_t i = 0; i < m; i++) {
+        const size_t start = i * frame;
+        size_t len = n - start;
+        if (len > frame) {
+            len = frame;
+        }
+        float peak = 0.0f;
+        double sum = 0.0;
+        v5_frame_stats(in + start, len, &peak, &sum);
+        const float rms = (float)sqrt(sum / (double)len);
+        if (rms < gate) {
+            gated++;
+        }
+    }
+    if (m > 0 && gated * 10 >= m * 6) {
+        /* 30 s 静音 / 纯底噪 / 噪声里夹一点人声：原样返回（0 幻觉的关键） */
+        v5_passthrough(in, out, n);
+        return;
+    }
+
+    const float cap = v5_gain_cap(noise_rms);
+    const double dur = (double)n / (double)sr;
+
+    /* --- c) 常规单句：整句一个常数增益（包络比 100% 保持） --- */
+    if (dur <= (double)WHISPR_FARFIELD_V5_LONG_UTT_SEC && m <= V5_SUB_SLOTS) {
+        const float g = v5_segment_gain(in, n, sr, gate, cap);
+        if (g <= 1.0f) {
+            /* 不需要放大：逐比特透传，绝不因为软膝点去碰近讲大声样本 */
+            v5_passthrough(in, out, n);
+            return;
+        }
+        for (size_t i = 0; i < n; i++) {
+            out[i] = soft_clip(in[i] * g, WHISPR_FARFIELD_V5_KNEE,
+                               WHISPR_FARFIELD_V5_TOP);
+        }
+        return;
+    }
+
+    /* --- d) 超长多轮句：2 s 宏窗 + 3 抽头对称平滑 + 余弦插值 --- */
+    size_t flen = (size_t)(((long long)sr * WHISPR_FARFIELD_V5_MACRO_MS) / 1000);
+    if (flen < 1) {
+        flen = 1;
+    }
+    const size_t mw = (n + flen - 1) / flen;
+
+    float  stack_gain[V5_STACK_WINDOWS];
+    float *gains = stack_gain;
+    if (mw > V5_STACK_WINDOWS) {
+        gains = (float *)malloc(mw * sizeof(float));
+        if (gains == NULL) {
+            v5_passthrough(in, out, n);   /* OOM：只失真不爆音，绝不静音 */
+            return;
+        }
+    }
+
+    for (size_t w = 0; w < mw; w++) {
+        const size_t start = w * flen;
+        size_t len = n - start;
+        if (len > flen) {
+            len = flen;
+        }
+        /* 纯底噪宏窗内没有有效人声帧 -> 1.0x（v5_segment_gain 内部判定） */
+        gains[w] = v5_segment_gain(in + start, len, sr, gate, cap);
+    }
+
+    /* [0.25, 0.5, 0.25] 对称平滑（原地，边界钳位延拓） */
+    float prev = gains[0];
+    for (size_t w = 0; w < mw; w++) {
+        const float cur = gains[w];
+        const float next = (w + 1 < mw) ? gains[w + 1] : cur;
+        gains[w] = 0.25f * prev + 0.5f * cur + 0.25f * next;
+        prev = cur;
+    }
+
+    /* 帧间余弦插值权重表（每样点查表，避免热路径 cosf） */
+    enum { WTAB = 257 };
+    float wtab[WTAB];
+    for (int t = 0; t < WTAB; t++) {
+        const float tt = (float)t / (float)(WTAB - 1);
+        wtab[t] = 0.5f - 0.5f * cosf((float)kPi * tt);
+    }
+
+    const float inv = 1.0f / (float)flen;
+    for (size_t w = 0; w < mw; w++) {
+        const size_t start = w * flen;
+        size_t len = n - start;
+        if (len > flen) {
+            len = flen;
+        }
+        const float g0 = gains[w];
+        const float g1 = (w + 1 < mw) ? gains[w + 1] : g0;
+        const float *src = in + start;
+        float       *dst = out + start;
+
+        if (g0 <= 1.0f && g1 <= 1.0f) {
+            /* 整窗都是 1.0x：逐比特透传，不引入任何软膝点失真 */
+            if (dst != src) {
+                memmove(dst, src, len * sizeof(float));
+            }
+            continue;
+        }
+        for (size_t k = 0; k < len; k++) {
+            int ti = (int)((float)k * inv * (float)(WTAB - 1));
+            if (ti < 0) {
+                ti = 0;
+            } else if (ti >= WTAB) {
+                ti = WTAB - 1;
+            }
+            const float g = g0 + (g1 - g0) * wtab[ti];
+            dst[k] = soft_clip(src[k] * g, WHISPR_FARFIELD_V5_KNEE,
+                               WHISPR_FARFIELD_V5_TOP);
+        }
+    }
+
+    if (gains != stack_gain) {
+        free(gains);
+    }
+}
+
 static void normalize_core(const float *in, float *out, size_t n,
                            int sample_rate, float noise_rms)
 {
@@ -449,6 +742,15 @@ static void normalize_core(const float *in, float *out, size_t n,
     }
     if (sample_rate <= 0) {
         sample_rate = WHISPR_SAMPLE_RATE;
+    }
+
+    /*
+     * V5：带本场底噪估计时走「包络保持型整句 / 2 s 宏窗线性增益」。
+     * noise_rms <= 0（旧 4 参接口）仍走下面 V4 的高斯窗路径，逐比特不变。
+     */
+    if (noise_rms > 0.0f) {
+        normalize_v5(in, out, n, sample_rate, noise_rms);
+        return;
     }
 
     size_t frame = (size_t)(((long long)sample_rate * (long long)WHISPR_FARFIELD_FRAME_MS) / 1000);
@@ -659,4 +961,115 @@ whispr_error_t whispr_farfield_normalize_utterance_ex(const float *in, float *ou
     }
     normalize_core(in, out, n, sample_rate, noise_rms);
     return WHISPR_OK;
+}
+
+/* ============== Stage-A：是否需要高通（防离线重转写二次 HPF） ============== */
+
+/*
+ * 无堆分配的通用 RBJ 双二次（Direct-Form II Transposed，双精度状态）。
+ * 这里只用它做频带能量估算，不进任何实时路径。
+ */
+typedef struct {
+    double b0, b1, b2, a1, a2;
+    double z1, z2;
+} probe_bq_t;
+
+static void probe_bq_lowpass(probe_bq_t *q, double fs, double f0, double qq)
+{
+    if (q == NULL || fs <= 0.0 || f0 <= 0.0) {
+        return;
+    }
+    memset(q, 0, sizeof(*q));
+    const double w0 = 2.0 * kPi * f0 / fs;
+    const double cw = cos(w0);
+    const double alpha = sin(w0) / (2.0 * qq);
+    const double a0 = 1.0 + alpha;
+    q->b0 = (1.0 - cw) * 0.5 / a0;
+    q->b1 = (1.0 - cw) / a0;
+    q->b2 = q->b0;
+    q->a1 = -2.0 * cw / a0;
+    q->a2 = (1.0 - alpha) / a0;
+}
+
+static void probe_bq_highpass(probe_bq_t *q, double fs, double f0, double qq)
+{
+    if (q == NULL || fs <= 0.0 || f0 <= 0.0) {
+        return;
+    }
+    memset(q, 0, sizeof(*q));
+    const double w0 = 2.0 * kPi * f0 / fs;
+    const double cw = cos(w0);
+    const double alpha = sin(w0) / (2.0 * qq);
+    const double a0 = 1.0 + alpha;
+    q->b0 = (1.0 + cw) * 0.5 / a0;
+    q->b1 = -(1.0 + cw) / a0;
+    q->b2 = q->b0;
+    q->a1 = -2.0 * cw / a0;
+    q->a2 = (1.0 - alpha) / a0;
+}
+
+static inline double probe_bq_step(probe_bq_t *q, double x)
+{
+    const double y = q->b0 * x + q->z1;
+    q->z1 = q->b1 * x - q->a1 * y + q->z2;
+    q->z2 = q->b2 * x - q->a2 * y;
+    return y;
+}
+
+bool whispr_farfield_should_apply_hpf(const float *samples, size_t n,
+                                      int sample_rate)
+{
+    /* 没有可用样本 / 采样率未知：保守照旧滤波（V4 行为） */
+    if (samples == NULL || n < 256 || sample_rate <= 0) {
+        return true;
+    }
+    const int sr = sample_rate;
+    /* 采样率低到人声带/奈奎斯特都不成立时不做判定 */
+    if ((double)sr < 4.0 * WHISPR_FARFIELD_HPF_PROBE_MID_TOP_HZ) {
+        return true;
+    }
+
+    const double fs = (double)sr;
+    const double qq = 0.70710678118654752440;   /* Butterworth */
+
+    /* 低频带 15~45 Hz：高通 15 Hz 后串联低通 45 Hz。
+     * 上沿必须 <= 45 Hz：100 Hz 二阶 Butterworth 对 50/60 Hz 只压到 5.88%/11.47%
+     * 功率，带通若停在 60 Hz，等幅 50/60 Hz + 250 Hz 经一次 HPF 后仍会超过
+     * 门限而被误判成"未滤波"。 */
+    probe_bq_t low_hp, low_lp;
+    probe_bq_highpass(&low_hp, fs, WHISPR_FARFIELD_HPF_PROBE_LOW_HZ, qq);
+    probe_bq_lowpass(&low_lp, fs, WHISPR_FARFIELD_HPF_PROBE_LOW_TOP_HZ, qq);
+
+    /* 人声基频带 100~400 Hz：高通 100 Hz 后串联低通 400 Hz */
+    probe_bq_t mid_hp, mid_lp;
+    probe_bq_highpass(&mid_hp, fs, WHISPR_FARFIELD_HPF_PROBE_MID_HZ, qq);
+    probe_bq_lowpass(&mid_lp, fs, WHISPR_FARFIELD_HPF_PROBE_MID_TOP_HZ, qq);
+
+    double e_low = 0.0;
+    double e_mid = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        const double v = (double)samples[i];
+        const double lo = probe_bq_step(&low_hp, probe_bq_step(&low_lp, v));
+        const double md = probe_bq_step(&mid_lp, probe_bq_step(&mid_hp, v));
+        e_low += lo * lo;
+        e_mid += md * md;
+    }
+    /* 用**平均能量**（= RMS 平方）比，而不是幅度比：二阶 Butterworth 在
+     * 40 Hz 处只压 -16 dB，幅度比还有 0.158，能量比才是 0.015。 */
+    const double low_energy = e_low / (double)n;
+    const double mid_energy = e_mid / (double)n;
+    const double mid_rms    = sqrt(mid_energy);
+
+    /* 人声带不够响（静音/纯低频轰鸣）：测不出来，保守照旧滤波 */
+    if (!(mid_rms >= (double)WHISPR_FARFIELD_HPF_PROBE_MID_MIN_RMS)) {
+        return true;
+    }
+    if (!(mid_energy > 0.0) || !isfinite(low_energy) || !isfinite(mid_energy)) {
+        return true;
+    }
+    /* 低频能量几乎被抹平（< 0.045）-> 这段音频已经被 100 Hz 高通处理过 */
+    if ((low_energy / mid_energy) < (double)WHISPR_FARFIELD_HPF_PROBE_RATIO) {
+        return false;
+    }
+    return true;
 }

@@ -2132,6 +2132,10 @@ typedef struct {
     whispr_stream_t   *stream;
     const char        *path;
     bool               farfield;
+    /* V5-1b：本文件是否还需要 Stage-A 100 Hz 高通（探针判定，见
+     * tf_probe_apply_hpf）。false 表示该 WAV 已经过实时采集端的高通，
+     * 再滤一次只会引入多余的相位移动与低频衰减。 */
+    bool               apply_hpf;
     ma_decoder_config  dcfg;
 
     tf_slot_t          slots[TF_QUEUE_SLOTS];
@@ -2146,6 +2150,85 @@ typedef struct {
     pthread_cond_t     not_empty;
     pthread_cond_t     not_full;
 } tf_pipe_t;
+
+/*
+ * V5-1b：解码前的低频能量探针 —— 判断这个文件是否已经做过 Stage-A 100 Hz
+ * 高通（已做过就跳过二次 HPF，保住低频相位与能量）。
+ *
+ * 做法：用**独立的临时解码器**扫开场最多 30 s，取第一段非静音（100 ms 帧
+ * RMS >= 0.004）起的最多 2 s 真实音频，交给
+ * whispr_farfield_should_apply_hpf() 算 20~60 Hz / 100~400 Hz 能量比。
+ * 探针解码器用完立即销毁，生产者线程与串行兜底路径的首块数据完全不受影响；
+ * 探针失败（打不开 / 分配失败）一律返回 true，保持 V4 的原有行为。
+ */
+static bool tf_probe_apply_hpf(const char *path, const ma_decoder_config *dcfg)
+{
+    if (path == NULL || dcfg == NULL) {
+        return true;
+    }
+    const int    sr  = WHISPR_SAMPLE_RATE;
+    const size_t cap = (size_t)sr * 30u;      /* 开场最多 30 s 探针扫描 */
+    float *buf = (float *)malloc(cap * sizeof(float));
+    if (buf == NULL) {
+        return true;
+    }
+    ma_decoder dec;
+    if (ma_decoder_init_file(path, dcfg, &dec) != MA_SUCCESS) {
+        free(buf);
+        return true;
+    }
+
+    size_t total = 0;
+    while (total < cap) {
+        ma_uint64 want = (ma_uint64)(cap - total);
+        if (want > 8192u) {
+            want = 8192u;
+        }
+        ma_uint64 got = 0;
+        const ma_result mr = ma_decoder_read_pcm_frames(&dec, buf + total, want,
+                                                        &got);
+        total += (size_t)got;
+        if (got == 0 || mr != MA_SUCCESS) {
+            break;
+        }
+    }
+    ma_decoder_uninit(&dec);
+
+    bool apply = true;
+    if (total > 0) {
+        const size_t win = (size_t)sr / 10u;   /* 100 ms */
+        size_t start = 0;
+        bool   found = false;
+        for (size_t off = 0; win > 0 && off + win <= total; off += win) {
+            double sum = 0.0;
+            for (size_t k = 0; k < win; k++) {
+                const double v = (double)buf[off + k];
+                sum += v * v;
+            }
+            if (sqrt(sum / (double)win) >= 0.004) {
+                start = off;
+                found = true;
+                break;
+            }
+        }
+        if (found) {
+            size_t len = total - start;
+            const size_t seg = (size_t)sr * 2u;
+            if (len > seg) {
+                len = seg;
+            }
+            apply = whispr_farfield_should_apply_hpf(buf + start, len, sr);
+        }
+    }
+    free(buf);
+
+    if (getenv("WHISPR_DEBUG") != NULL) {
+        fprintf(stderr,
+                "whisper-core: farfield Stage-A HPF %s（%s）\n",
+                apply ? "启用" : "跳过：文件已含 100 Hz 高通", path);
+    }
+    return apply;
+}
 
 /* 生产者线程：解码 → （可选）Stage-A 高通 → 侧链计算 → 入队 */
 static void *tf_producer_main(void *arg)
@@ -2168,7 +2251,7 @@ static void *tf_producer_main(void *arg)
         rc = WHISPR_ERR_OOM;
         goto done;
     }
-    if (p->farfield) {
+    if (p->apply_hpf) {
         whispr_farfield_dsp_init(&hpf, WHISPR_SAMPLE_RATE);
     }
     for (;;) {
@@ -2178,7 +2261,7 @@ static void *tf_producer_main(void *arg)
         if (got == 0) {
             break;
         }
-        if (p->farfield) {
+        if (p->apply_hpf) {
             whispr_farfield_hpf_process(&hpf, chunk, (size_t)got);
         }
         /* 先等一个空槽（只在锁内读写 count），再在锁外写入自己的槽位：
@@ -2413,6 +2496,10 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
     pipe.path     = path;
     pipe.farfield = tf_farfield;
     pipe.dcfg     = dcfg;
+    /* V5-1b：开启 farfield 时先探针判定本文件是否还需要 Stage-A 100 Hz
+     * 高通（已由实时采集端滤过的 WAV 跳过二次 HPF，未滤波的空调轰鸣
+     * 录音照旧切除）。探针在生产者线程启动前完成，不影响首块数据。 */
+    pipe.apply_hpf = tf_farfield ? tf_probe_apply_hpf(path, &dcfg) : false;
 
     for (size_t i = 0; i < TF_QUEUE_SLOTS; i++) {
         pipe.slots[i].raw  = (float *)malloc(TF_CHUNK_FRAMES * sizeof(float));
@@ -2481,7 +2568,7 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
                     if (got == 0) {
                         break;
                     }
-                    if (tf_farfield) {
+                    if (pipe.apply_hpf) {
                         whispr_farfield_hpf_process(&tf_dsp, chunk, (size_t)got);
                     }
                     (void)whispr_stream_feed_ex(stream, chunk, (size_t)got, true);
