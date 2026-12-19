@@ -205,6 +205,31 @@ static void ap_lang_code(whispr_lang_t lang, char *out, size_t cap)
     snprintf(out, cap, "%s", code);
 }
 
+/*
+ * V5-3b：把热词表下发给 Swift 桥接（AnalysisContext.contextualStrings[.general]）。
+ *
+ * 失败一律**只记 debug 日志**，绝不冒泡成错误码：热词只是偏置，没有它
+ * SpeechAnalyzer 照常转写；而 stub 构建（-DWHISPR_ENABLE_APPLE_SPEECH=OFF）
+ * 恒定返回 WHISPR_APPLE_ERR_UNAVAILABLE，更不能让引擎 init 失败。
+ */
+static void ap_apply_hotwords(apple_impl_t *impl, const whispr_config_t *cfg)
+{
+    if (impl == NULL || impl->handle == NULL) {
+        return;
+    }
+    const char *words = (cfg != NULL) ? cfg->hotwords_text : NULL;
+    char err[WHISPR_ERRMSG_MAX];
+    err[0] = '\0';
+    int32_t rc = whispr_apple_set_hotwords(impl->handle, words, err, sizeof(err));
+    if (rc != WHISPR_APPLE_OK) {
+        AP_DEBUG("热词下发跳过 rc=%d：%s", (int)rc,
+                 err[0] != '\0' ? err : "（本构建/本机无 AnalysisContext 热词）");
+        return;
+    }
+    AP_DEBUG("热词已下发：%s",
+             (words != NULL && words[0] != '\0') ? words : "（已清空）");
+}
+
 /* ============================== 虚表实现 ============================== */
 
 static whispr_error_t apple_init(whispr_asr_engine_t *self, const whispr_config_t *cfg)
@@ -265,6 +290,8 @@ static whispr_error_t apple_init(whispr_asr_engine_t *self, const whispr_config_
     }
 
     impl->inited = true;
+    /* V5-3b：句柄就绪后立刻把 cfg 里的热词下发（早于第一句转写）。 */
+    ap_apply_hotwords(impl, cfg);
     ap_publish_error("");
     AP_DEBUG("SpeechAnalyzer 就绪（语种 %s，0 MB ONNX 模型）", impl->lang_code);
     return WHISPR_OK;
@@ -277,6 +304,11 @@ static whispr_error_t apple_configure(whispr_asr_engine_t *self,
     if (impl == NULL || cfg == NULL) {
         return WHISPR_ERR_INVALID_ARG;
     }
+
+    /* V5-3b：热词与会话语种解耦 —— 即便语种没变、只换了热词表（
+     * `M-x whispr-set-hotwords` 会走 configure），也必须重新下发。 */
+    ap_apply_hotwords(impl, cfg);
+
     char code[16];
     ap_lang_code(cfg->lang, code, sizeof(code));
     if (strcmp(code, impl->lang_code) == 0) {

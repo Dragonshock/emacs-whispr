@@ -732,6 +732,14 @@ static whispr_error_t stream_run_asr_buf(whispr_stream_t *s, const float *audio,
             stream_emit(s, kind, clean, cl, start_abs,
                         start_abs + voiced_samples, ev_audio, ev_audio_len);
             emitted = true;
+
+            /* V5-3b R1：滚动上文**只**在真正的 FINAL 定稿后交给引擎。
+             * partial / 滑窗预览（stream_run_window_decode）与被
+             * whispr_suppress_hallucinations() 清空的幻觉结果都不会走到这里，
+             * 因此不完整/不稳定的预览文本绝不会污染下一句的 prompt。 */
+            if (kind == WHISPR_STREAM_FINAL && s->asr->on_final_text != NULL) {
+                s->asr->on_final_text(s->asr, clean, cl);
+            }
         }
     }
 
@@ -1452,6 +1460,12 @@ void whispr_stream_reset(whispr_stream_t *s)
     }
     pthread_mutex_lock(&s->lock);
     stream_reset_utterance(s);
+    /* V5-3b R1：会话重置 = 上文语义断裂，通知引擎清空自己的滚动上文
+     * （whisper 的 prev_tail），否则上一场/暂停前的句子会作为下一句的
+     * initial_prompt 被带回来。传空串即“清空”约定。 */
+    if (s->asr != NULL && s->asr->on_final_text != NULL) {
+        s->asr->on_final_text(s->asr, "", 0);
+    }
     /* 显式会话重置/暂停恢复：这里才清空降噪器的流式记忆 */
     if (s->denoiser != NULL) {
         whispr_denoiser_reset(s->denoiser);

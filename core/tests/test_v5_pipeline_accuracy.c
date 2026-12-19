@@ -77,11 +77,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "apple_speech_bridge.h"
 #include "asr_engine.h"
+#include "call_app_match.h"
 #include "denoiser.h"
 #include "diarizer.h"
 #include "farfield_dsp.h"
@@ -2670,6 +2673,1040 @@ static void test_qwen3_real_model(void)
     engine->destroy(engine);
 }
 
+/* ============ 7. V5-3b：Apple 热词 / Whisper 滚动上文 / active_call_audio ============ */
+
+/*
+ * core/src/engine_whisper.cpp 导出的两枚纯 C 探针（见该文件“测试辅助”小节）：
+ *   - whispr_whisper_utf8_tail：末尾 <= max_bytes 字节的 UTF-8 安全后缀；
+ *   - whispr_whisper_prev_tail_len：当前滚动上文字节数（断言 configure 清空）。
+ * 没有 whisper.cpp 的构建里这两个符号不存在，调用点全部包在
+ * WHISPR_HAS_WHISPER_CPP 里。
+ */
+extern size_t whispr_whisper_utf8_tail(const char *text, char *out,
+                                       size_t cap, size_t max_bytes);
+/* 显式长度形态：非 NUL 结尾切片 / 内嵌 NUL 拒绝（R3 契约） */
+extern size_t whispr_whisper_utf8_tail_n(const char *text, size_t in_len,
+                                         char *out, size_t cap,
+                                         size_t max_bytes);
+extern size_t whispr_whisper_prev_tail_len(const whispr_asr_engine_t *engine);
+
+/*
+ * 在 dir 里挑出**真正的** whisper 模型文件（R3 修复）：
+ *   * 文件名必须以 "ggml-" 开头、且**精确**以 ".bin" 结尾 —— 绝不用 strstr，
+ *     否则 `ggml-base.bin.part`（下载残留）/ `ggml-tiny.bin.crdownload`
+ *     会被误选成模型文件；
+ *   * 必须是 stat 成功且 S_ISREG 的**常规文件**（排除同名目录 / 设备文件）；
+ *   * 必须 access(R_OK) 可读；
+ *   * 多条候选按文件名字典序取第一个（确定性，不随 readdir 顺序抖动）。
+ * 找到返回 true 并把完整路径写入 out（恒 NUL 结尾）；否则 out 为空串。
+ */
+static bool v5_find_whisper_model(const char *dir, char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    if (dir == NULL || dir[0] == '\0') {
+        return false;
+    }
+    DIR *d = opendir(dir);
+    if (d == NULL) {
+        return false;
+    }
+    char best[WHISPR_PATH_MAX];
+    best[0] = '\0';
+    struct dirent *ent = NULL;
+    while ((ent = readdir(d)) != NULL) {
+        const char *name = ent->d_name;
+        const size_t nl = strlen(name);
+        if (strncmp(name, "ggml-", 5) != 0 || nl <= 5 + 4) {
+            continue;
+        }
+        if (strcmp(name + nl - 4, ".bin") != 0) {
+            continue;               /* 精确后缀：.bin.part 一律不认 */
+        }
+        char full[WHISPR_PATH_MAX];
+        const int w = snprintf(full, sizeof(full), "%s/%s", dir, name);
+        if (w <= 0 || (size_t)w >= sizeof(full)) {
+            continue;
+        }
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
+            continue;               /* 只认常规文件 */
+        }
+        if (access(full, R_OK) != 0) {
+            continue;               /* 必须可读 */
+        }
+        if (best[0] == '\0'
+            || strcmp(name, strrchr(best, '/') + 1) < 0) {
+            snprintf(best, sizeof(best), "%s", full);
+        }
+    }
+    closedir(d);
+    if (best[0] == '\0') {
+        return false;
+    }
+    snprintf(out, cap, "%s", best);
+    return true;
+}
+
+/* 用系统 `say` 合成一小段中文语音（或 WHISPR_TEST_APPLE_WAV 指定的现成 WAV） */
+static bool v5_synth_speech_wav(char *path, size_t cap)
+{
+    const char *env = getenv("WHISPR_TEST_APPLE_WAV");
+    if (env != NULL && env[0] != '\0') {
+        snprintf(path, cap, "%s", env);
+        return access(path, R_OK) == 0;
+    }
+    const char *tmpdir = getenv("TMPDIR");
+    snprintf(path, cap, "%s/whispr_v53b_tts_%d.wav",
+             tmpdir != NULL && tmpdir[0] != '\0' ? tmpdir : "/tmp", (int)getpid());
+    char cmd[2048];
+    snprintf(cmd, sizeof(cmd),
+             "say -o \"%s\" --data-format=LEF32@16000 "
+             "\"今天下午我们讨论一下下个季度的营销计划，请大家准时参加\" >/dev/null 2>&1",
+             path);
+    if (system(cmd) != 0) {
+        return false;
+    }
+    return access(path, R_OK) == 0;
+}
+
+/*
+ * [7a] Apple AnalysisContext 热词桥接：
+ *   - whispr_apple_set_hotwords(NULL, ...) == WHISPR_APPLE_ERR_ARG（不崩、不写野指针）；
+ *   - 本机 Apple 可用时：建句柄 + 中英混排热词返回 OK + 中文逗号/顿号/换行
+ *     归一化同样 OK + 空串 / NULL 清空返回 OK；
+ *   - 一次真实短音频转写走完 `.lingering` + AnalysisContext 路径：rc == OK、
+ *     文本非空、句柄销毁零泄漏（ASan 构建下同时验证）。
+ */
+static void test_apple_hotwords_bridge(void)
+{
+    printf(" [7a] Apple 热词桥接：NULL 防御 + 设置/清空 + AnalysisContext 真转写\n");
+
+    char err[WHISPR_ERRMSG_MAX];
+    err[0] = '\0';
+    /* 空句柄一律 ERR_ARG（stub 与 Swift 实现同语义），缓冲区可以为 NULL */
+    CHECK_EQ_INT(whispr_apple_set_hotwords(NULL, "HTML5,Claude", err, sizeof(err)),
+                 WHISPR_APPLE_ERR_ARG);
+    CHECK_EQ_INT(whispr_apple_set_hotwords(NULL, NULL, NULL, 0),
+                 WHISPR_APPLE_ERR_ARG);
+
+    if (whispr_apple_is_available() != 1) {
+        printf("      skip: 本机/本构建没有 Apple SpeechAnalyzer\n");
+        return;
+    }
+
+    err[0] = '\0';
+    void *handle = whispr_apple_create("zh", err, sizeof(err));
+    if (handle == NULL) {
+        printf("      skip: 句柄创建失败（%s）\n", err[0] != '\0' ? err : "未知原因");
+        return;
+    }
+
+    /* 中英混排热词：ASCII 逗号 */
+    CHECK_EQ_INT(whispr_apple_set_hotwords(handle, "HTML5,Claude,Fastmail,\xE8\x80\x81\xE5\xA4\xA7",
+                                          err, sizeof(err)),
+                 WHISPR_APPLE_OK);
+    /* 中文逗号 / 顿号 / 换行 + 重复词条：必须吃得下（去重后仍 OK） */
+    CHECK_EQ_INT(whispr_apple_set_hotwords(handle,
+                                          "HTML5\xEF\xBC\x8C" "Claude\xE3\x80\x81"
+                                          "Fastmail\n\xE8\x80\x81\xE5\xA4\xA7,HTML5",
+                                          err, sizeof(err)),
+                 WHISPR_APPLE_OK);
+    /* 空串 / NULL = 清空，**不是**错误 */
+    CHECK_EQ_INT(whispr_apple_set_hotwords(handle, "", err, sizeof(err)),
+                 WHISPR_APPLE_OK);
+    CHECK_EQ_INT(whispr_apple_set_hotwords(handle, NULL, err, sizeof(err)),
+                 WHISPR_APPLE_OK);
+    /* 再设回非空：让下面的真实转写真的走 AnalysisContext 分支 */
+    CHECK_EQ_INT(whispr_apple_set_hotwords(handle, "HTML5,Claude,Fastmail,\xE8\x80\x81\xE5\xA4\xA7",
+                                          err, sizeof(err)),
+                 WHISPR_APPLE_OK);
+
+    if (whispr_apple_locale_ready(handle) != 1) {
+        printf("      skip: 语种 zh 的系统离线模型未安装\n");
+        whispr_apple_destroy(handle);
+        return;
+    }
+
+    char wav[WHISPR_PATH_MAX];
+    size_t frames = 0;
+    float *speech = NULL;
+    wav[0] = '\0';
+    if (v5_synth_speech_wav(wav, sizeof(wav))) {
+        speech = v5_decode_wav_slice(wav, 0.0, 6.0, &frames);
+    }
+    if (speech == NULL || frames == 0) {
+        printf("      skip: 无法合成/读取测试语音（`say` 不可用？）\n");
+        free(speech);
+        whispr_apple_destroy(handle);
+        return;
+    }
+
+    char text[WHISPR_ASR_TEXT_MAX];
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int32_t rc = whispr_apple_transcribe(handle, speech, frames, WHISPR_SAMPLE_RATE,
+                                         text, sizeof(text), err, sizeof(err));
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    const double ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0
+                      + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    printf("      热词 + .lingering 转写: rc=%d %.2fs 音频 -> %zu 字节 (%.0f ms) \"%s\"\n",
+           (int)rc, (double)frames / (double)WHISPR_SAMPLE_RATE,
+           rc == WHISPR_APPLE_OK ? strlen(text) : (size_t)0, ms,
+           rc == WHISPR_APPLE_OK ? text : err);
+    CHECK_EQ_INT(rc, WHISPR_APPLE_OK);
+    CHECK(rc != WHISPR_APPLE_OK || strlen(text) > 0);
+    CHECK(v5_utf8_complete(text, strlen(text)));
+    /* 再来一次：句柄内 hotwords / analyzer 复用不串台、也不泄漏 */
+    CHECK_EQ_INT(whispr_apple_transcribe(handle, speech, frames, WHISPR_SAMPLE_RATE,
+                                         text, sizeof(text), err, sizeof(err)),
+                 WHISPR_APPLE_OK);
+
+    whispr_apple_destroy(handle);
+    free(speech);
+    if (wav[0] != '\0' && getenv("WHISPR_TEST_APPLE_WAV") == NULL) {
+        (void)unlink(wav);
+    }
+}
+
+/*
+ * [7b] Whisper 滚动上文：
+ *   - whispr_whisper_utf8_tail 的 UTF-8 边界契约（ASCII / 3 字节汉字 /
+ *     4 字节 emoji / cap 比 max_bytes 小 / 空输入 / NULL）；
+ *   - whisper_configure() 必须把 prev_tail 清零（会话切语种/换热词不串台）；
+ *   - 本机有 whisper 模型时：连续两段真实音频不崩溃，第一段后 prev_tail > 0、
+ *     configure 后归零（无模型时只验收上面的纯逻辑）。
+ */
+static void test_whisper_rolling_prompt(void)
+{
+    printf(" [7b] Whisper 滚动上文：UTF-8 安全尾部 + configure 清空 prev_tail\n");
+
+#if defined(WHISPR_HAS_WHISPER_CPP) && WHISPR_HAS_WHISPER_CPP
+    char out[256];
+
+    /* (1) 纯 ASCII：简单尾部切片 */
+    CHECK_EQ_INT(whispr_whisper_utf8_tail("abcdefghij", out, sizeof(out), 4), 4);
+    CHECK(strcmp(out, "ghij") == 0);
+
+    /* (2) 3 字节汉字：“中文” x 100 = 600 字节。120 / 117 字节预算都必须
+     *     落在码点起始字节上（绝不以 10xxxxxx 续字节开头）。 */
+    char zh[1024];
+    size_t zo = 0;
+    for (int i = 0; i < 100 && zo + 6 < sizeof(zh); i++) {
+        memcpy(zh + zo, "\xE4\xB8\xAD\xE6\x96\x87", 6);   /* 中文 */
+        zo += 6;
+    }
+    zh[zo] = '\0';
+
+    size_t n = whispr_whisper_utf8_tail(zh, out, sizeof(out), 120);
+    CHECK_EQ_INT(n, 120);
+    CHECK(v5_utf8_complete(out, n));
+    CHECK(((unsigned char)out[0] & 0xC0) != 0x80);
+    CHECK(strcmp(zh + zo - n, out) == 0);        /* 确实是原文的后缀 */
+
+    n = whispr_whisper_utf8_tail(zh, out, sizeof(out), 118);
+    CHECK_EQ_INT(n, 117);                        /* 退到 39 个汉字 */
+    CHECK_EQ_INT(n % 3, 0);
+    CHECK(v5_utf8_complete(out, n));
+
+    /* (3) 4 字节 emoji：121 字节预算 -> 只能退到 120（30 个 emoji） */
+    char emo[1024];
+    size_t eo = 0;
+    for (int i = 0; i < 60 && eo + 4 < sizeof(emo); i++) {
+        memcpy(emo + eo, "\xF0\x9F\x98\x80", 4);          /* 😀 */
+        eo += 4;
+    }
+    emo[eo] = '\0';
+
+    n = whispr_whisper_utf8_tail(emo, out, sizeof(out), 121);
+    CHECK_EQ_INT(n, 120);
+    CHECK_EQ_INT(n % 4, 0);
+    CHECK(((unsigned char)out[0] & 0xC0) != 0x80);
+    CHECK(v5_utf8_complete(out, n));
+
+    /* (4) cap 比 max_bytes 小：绝不越界写，仍对齐码点 */
+    n = whispr_whisper_utf8_tail(zh, out, 10, 120);
+    CHECK(n <= 9);
+    CHECK_EQ_INT(n % 3, 0);
+    CHECK(v5_utf8_complete(out, n));
+
+    /* (5) 短文本 / 空串 / NULL / 预算为 0 / cap 为 0：全部安全返回 0 或全长 */
+    CHECK_EQ_INT(whispr_whisper_utf8_tail("ab", out, sizeof(out), 120), 2);
+    CHECK(strcmp(out, "ab") == 0);
+    CHECK_EQ_INT(whispr_whisper_utf8_tail("", out, sizeof(out), 120), 0);
+    CHECK(out[0] == '\0');
+    CHECK_EQ_INT(whispr_whisper_utf8_tail(NULL, out, sizeof(out), 120), 0);
+    CHECK_EQ_INT(whispr_whisper_utf8_tail("abc", out, sizeof(out), 0), 0);
+    CHECK_EQ_INT(whispr_whisper_utf8_tail("abc", out, 0, 8), 0);
+    CHECK_EQ_INT(whispr_whisper_utf8_tail("abc", NULL, 8, 8), 0);
+
+    /* (5b) 输入本身以残缺的多字节序列结尾：宁可丢掉整个尾巴（空串 = 不带
+     *      上文），也绝不把半个汉字 / 非法续字节写进 prompt。 */
+    CHECK_EQ_INT(whispr_whisper_utf8_tail("ab\xE4\xB8", out, sizeof(out), 120), 0);
+    CHECK(out[0] == '\0');
+    CHECK_EQ_INT(whispr_whisper_utf8_tail("ab\x80", out, sizeof(out), 120), 0);
+    CHECK(out[0] == '\0');
+    /* 合法前缀 + 残缺尾部：整段丢弃（保守，绝不返回非法 UTF-8） */
+    CHECK_EQ_INT(whispr_whisper_utf8_tail("\xE4\xB8\xAD\xE6", out, sizeof(out), 120), 0);
+    CHECK(out[0] == '\0');
+
+    /* (5c) RFC 3629 严格校验：overlong / UTF-16 代理项 / > U+10FFFF 必须拒绝 */
+    {
+        /* 3 字节 overlong 编码的 U+0000（E0 80 80） */
+        CHECK_EQ_INT(whispr_whisper_utf8_tail("\xE0\x80\x80", out, sizeof(out), 120), 0);
+        CHECK(out[0] == '\0');
+        /* 4 字节 overlong 编码的 U+0000（F0 80 80 80） */
+        CHECK_EQ_INT(whispr_whisper_utf8_tail("\xF0\x80\x80\x80", out, sizeof(out), 120), 0);
+        CHECK(out[0] == '\0');
+        /* UTF-16 代理项 U+D800（ED A0 80）—— 合法 UTF-8 与非法代理项的分界 */
+        CHECK_EQ_INT(whispr_whisper_utf8_tail("\xED\xA0\x80", out, sizeof(out), 120), 0);
+        CHECK(out[0] == '\0');
+        /* U+DFFF（ED BF BF）同样非法 */
+        CHECK_EQ_INT(whispr_whisper_utf8_tail("\xED\xBF\xBF", out, sizeof(out), 120), 0);
+        CHECK(out[0] == '\0');
+        /* > U+10FFFF（F4 90 80 80） */
+        CHECK_EQ_INT(whispr_whisper_utf8_tail("\xF4\x90\x80\x80", out, sizeof(out), 120), 0);
+        CHECK(out[0] == '\0');
+        /* 边界内的合法对照：U+D7FF（ED 9F BF）/ U+10FFFF（F4 8F BF BF）必须保留 */
+        CHECK_EQ_INT(whispr_whisper_utf8_tail("\xED\x9F\xBF", out, sizeof(out), 120), 3);
+        CHECK(strcmp(out, "\xED\x9F\xBF") == 0);
+        CHECK_EQ_INT(whispr_whisper_utf8_tail("\xF4\x8F\xBF\xBF", out, sizeof(out), 120), 4);
+        CHECK(strcmp(out, "\xF4\x8F\xBF\xBF") == 0);
+        /* 合法汉字前缀 + 非法 overlong 尾巴：整段丢弃（不放半截进 prompt） */
+        CHECK_EQ_INT(whispr_whisper_utf8_tail("\xE4\xB8\xAD\xE0\x80\x80", out,
+                                             sizeof(out), 120),
+                     0);
+        CHECK(out[0] == '\0');
+    }
+
+    /* (5d) 显式长度契约（R3）：绝不用 strlen 猜长度，内嵌 NUL 一律拒绝 */
+    {
+        /* 非 NUL 结尾的精确长度切片：后面全是垃圾字节，只能吃 in_len 个 */
+        char raw[16];
+        memcpy(raw, "abcdefghij", 10);
+        memset(raw + 10, 'Z', sizeof(raw) - 10);   /* 没有 '\0' 终止符 */
+
+        size_t n2 = whispr_whisper_utf8_tail_n(raw, 6, out, sizeof(out), 120);
+        CHECK_EQ_INT(n2, 6);
+        CHECK(strcmp(out, "abcdef") == 0);
+        /* 尾部预算 4 字节 + 精确长度 10：得到 "ghij" */
+        n2 = whispr_whisper_utf8_tail_n(raw, 10, out, sizeof(out), 4);
+        CHECK_EQ_INT(n2, 4);
+        CHECK(strcmp(out, "ghij") == 0);
+        /* 3 字节汉字 + 精确长度 6（两个汉字），后面不留 NUL */
+        char zh_raw[8];
+        memcpy(zh_raw, "\xE4\xB8\xAD\xE6\x96\x87", 6);   /* 中文 */
+        memset(zh_raw + 6, 'Q', 2);
+        n2 = whispr_whisper_utf8_tail_n(zh_raw, 6, out, sizeof(out), 120);
+        CHECK_EQ_INT(n2, 6);
+        CHECK(memcmp(out, zh_raw, 6) == 0);
+        /* 只给第一个汉字的长度：不能把第二个汉字吃进来 */
+        n2 = whispr_whisper_utf8_tail_n(zh_raw, 3, out, sizeof(out), 120);
+        CHECK_EQ_INT(n2, 3);
+        CHECK(memcmp(out, zh_raw, 3) == 0);
+
+        /* 内嵌 NUL：精确长度里含 '\0' 一律返回 0（存成 C 串会被提前截断） */
+        static const char kWithNul[8] = { 'a', 'b', '\0', 'c', 'd', 'e', 'f', '\0' };
+        CHECK_EQ_INT(whispr_whisper_utf8_tail_n(kWithNul, 7, out, sizeof(out), 120), 0);
+        CHECK(out[0] == '\0');
+        /* C 字符串包装只看 strlen，所以这里看到的是 "ab"（合法子串） */
+        CHECK_EQ_INT(whispr_whisper_utf8_tail(kWithNul, out, sizeof(out), 120), 2);
+        CHECK(strcmp(out, "ab") == 0);
+
+        /* NULL / 0 长度防御 */
+        CHECK_EQ_INT(whispr_whisper_utf8_tail_n(NULL, 3, out, sizeof(out), 8), 0);
+        CHECK_EQ_INT(whispr_whisper_utf8_tail_n("abc", 0, out, sizeof(out), 8), 0);
+    }
+
+    /* (6) 引擎侧：configure() 清空 prev_tail（未初始化也必须是 0，且不崩溃） */
+    CHECK_EQ_INT(whispr_whisper_prev_tail_len(NULL), 0);
+
+    whispr_asr_engine_t *engine = whispr_asr_engine_create(WHISPR_ENGINE_WHISPER);
+    CHECK(engine != NULL);
+    if (engine == NULL) {
+        return;
+    }
+    CHECK_EQ_INT(whispr_whisper_prev_tail_len(engine), 0);
+
+    /* V5-3b R1：滚动上文只由 on_final_text 写（transcribe 绝不写） */
+    CHECK(engine->on_final_text != NULL);
+
+    whispr_config_t cfg;
+    whispr_config_defaults(&cfg);
+    cfg.lang = WHISPR_LANG_ZH;
+    snprintf(cfg.hotwords_text, sizeof(cfg.hotwords_text), "HTML5,Claude,Fastmail");
+    CHECK_EQ_INT(engine->configure(engine, &cfg), WHISPR_OK);
+    CHECK_EQ_INT(whispr_whisper_prev_tail_len(engine), 0);
+
+    /* 有效定稿（>= 4 字节）：滚动上文被写入，且是 UTF-8 安全的后缀 */
+    if (engine->on_final_text != NULL) {
+        /* "这是上一句的定稿" = 8 个汉字 = 24 字节；必须传**精确**字节数，
+         * 少传会让 prev_tail 变成半句（R3 review 抓到的错误数值）。 */
+        static const char kFinal[] = "\xE8\xBF\x99\xE6\x98\xAF\xE4\xB8\x8A\xE4\xB8\x80"
+                                     "\xE5\x8F\xA5\xE7\x9A\x84\xE5\xAE\x9A\xE7\xA8\xBF";
+        CHECK_EQ_INT(sizeof(kFinal) - 1, 24);
+        engine->on_final_text(engine, kFinal, sizeof(kFinal) - 1);
+        size_t tail = whispr_whisper_prev_tail_len(engine);
+        CHECK_EQ_INT(tail, 24);
+        CHECK(tail <= 120);
+        /* 非 NUL 结尾的精确长度切片：只看前 6 字节（两个汉字），不读越界 */
+        char slice[32];
+        memcpy(slice, "\xE5\xAE\x9A\xE7\xA8\xBF\xE3\x80\x82XYZ", 13);
+        engine->on_final_text(engine, slice, 6);
+        CHECK_EQ_INT(whispr_whisper_prev_tail_len(engine), 6);
+        /* 内嵌 NUL 的切片：整条拒绝，prev_tail 被清空而不是塞半句 */
+        static const char kNulSlice[8] = { 'a', 'b', '\0', 'c', 'd', 'e', 'f', '\0' };
+        engine->on_final_text(engine, kNulSlice, 7);
+        CHECK_EQ_INT(whispr_whisper_prev_tail_len(engine), 0);
+        /* 回到有效定稿，供后面的 1..3 字节 / 清空断言继续用 */
+        engine->on_final_text(engine, kFinal, sizeof(kFinal) - 1);
+        tail = whispr_whisper_prev_tail_len(engine);
+        CHECK_EQ_INT(tail, 24);
+        /* 1..3 字节的噪声定稿：不许顶掉已有上文 */
+        engine->on_final_text(engine, "\xE5\x97\xAF", 3);
+        CHECK_EQ_INT(whispr_whisper_prev_tail_len(engine), tail);
+        /* 空串 / 0 长度 = 清空（whispr_stream_reset 的约定） */
+        engine->on_final_text(engine, "", 0);
+        CHECK_EQ_INT(whispr_whisper_prev_tail_len(engine), 0);
+        engine->on_final_text(engine, NULL, 0);
+        CHECK_EQ_INT(whispr_whisper_prev_tail_len(engine), 0);
+        /* configure（切语种/换热词）同样必须清空 */
+        engine->on_final_text(engine, "abcdefghij", 10);
+        CHECK(whispr_whisper_prev_tail_len(engine) > 0);
+        CHECK_EQ_INT(engine->configure(engine, &cfg), WHISPR_OK);
+        CHECK_EQ_INT(whispr_whisper_prev_tail_len(engine), 0);
+    }
+
+    /* (7) 有本机 whisper 模型时：连续两段真实音频，滚动上文真的被更新/清空。
+     *
+     * R3：把探测到的 ggml-*.bin **完整路径**写进 cfg.whisper_model_path（而不是
+     * 只设 models_dir 让引擎自己去猜），init 用 CHECK_EQ_INT 显式断言成功；
+     * 只有"模型文件或测试音频确实不存在"才允许 skip。 */
+    char model_file[WHISPR_PATH_MAX];
+    char model_dir[WHISPR_PATH_MAX];
+    model_file[0] = '\0';
+    model_dir[0] = '\0';
+    {
+        char probe[WHISPR_PATH_MAX];
+        resolve_model(probe, sizeof(probe), "whisper/ggml-tiny.bin");
+        snprintf(model_dir, sizeof(model_dir), "%s", probe);
+        char *slash = strrchr(model_dir, '/');
+        if (slash != NULL) {
+            *slash = '\0';
+        }
+        /* 只认「精确 .bin 后缀 + 常规文件 + 可读」的候选（见 v5_find_whisper_model）；
+         * 下载残留 ggml-base.bin.part 会被严格跳过。 */
+        (void)v5_find_whisper_model(model_dir, model_file, sizeof(model_file));
+    }
+
+    if (model_file[0] == '\0') {
+        printf("      skip: 没有 whisper 模型（bash scripts/fetch-models.sh --whisper）\n");
+        engine->destroy(engine);
+        return;
+    }
+
+    char wav[WHISPR_PATH_MAX];
+    size_t frames = 0;
+    float *speech = NULL;
+    wav[0] = '\0';
+    if (v5_synth_speech_wav(wav, sizeof(wav))) {
+        speech = v5_decode_wav_slice(wav, 0.0, 6.0, &frames);
+    }
+    if (speech == NULL || frames == 0) {
+        printf("      skip: 无法合成/读取测试语音（`say` 不可用？）\n");
+        free(speech);
+        engine->destroy(engine);
+        return;
+    }
+
+    /* 模型根目录（model_dir 的父目录）+ 完整模型文件路径都给齐 */
+    {
+        char models_root[WHISPR_PATH_MAX];
+        snprintf(models_root, sizeof(models_root), "%s", model_dir);
+        char *slash = strrchr(models_root, '/');
+        if (slash != NULL && slash != models_root) {
+            *slash = '\0';
+        }
+        snprintf(cfg.models_dir, sizeof(cfg.models_dir), "%s", models_root);
+        snprintf(cfg.whisper_model_path, sizeof(cfg.whisper_model_path), "%s",
+                 model_file);
+        printf("      whisper 模型：%s\n", model_file);
+    }
+
+    /* 显式断言：模型与音频都齐备时 init **必须**成功（不允许静默 skip） */
+    const whispr_error_t rc_init = engine->init(engine, &cfg);
+    CHECK_EQ_INT(rc_init, WHISPR_OK);
+    if (rc_init == WHISPR_OK) {
+        whispr_asr_result_t res;
+        const whispr_error_t rc1 = engine->transcribe(engine, speech, frames,
+                                                      WHISPR_SAMPLE_RATE, &res);
+        CHECK_EQ_INT(rc1, WHISPR_OK);
+        /* R1 核心断言：transcribe() 本身绝不写滚动上文（哪怕是整段定稿） */
+        CHECK_EQ_INT(whispr_whisper_prev_tail_len(engine), 0);
+
+        /* 定稿回调才是唯一写入口：模拟 streaming.c 的 FINAL 回调 */
+        if (res.len >= 4 && engine->on_final_text != NULL) {
+            engine->on_final_text(engine, res.text, res.len);
+            const size_t tail = whispr_whisper_prev_tail_len(engine);
+            printf("      第 1 段: len=%zu -> on_final_text 后 prev_tail=%zu\n",
+                   res.len, tail);
+            CHECK(tail > 0);
+            CHECK(tail <= 120);
+        }
+        engine->free_result(engine, &res);
+
+        /* 第二段：带上一段尾巴的 prompt，必须照常跑完（不崩溃/不复读死循环） */
+        const whispr_error_t rc2 = engine->transcribe(engine, speech, frames,
+                                                      WHISPR_SAMPLE_RATE, &res);
+        CHECK_EQ_INT(rc2, WHISPR_OK);
+        engine->free_result(engine, &res);
+
+        /* configure（切语种/换热词）必须立刻清空滚动上文 */
+        CHECK_EQ_INT(engine->configure(engine, &cfg), WHISPR_OK);
+        CHECK_EQ_INT(whispr_whisper_prev_tail_len(engine), 0);
+    }
+    free(speech);
+    if (wav[0] != '\0' && getenv("WHISPR_TEST_APPLE_WAV") == NULL) {
+        (void)unlink(wav);
+    }
+    engine->destroy(engine);
+#else
+    printf("      skip: 本构建没有 whisper.cpp（WHISPR_HAS_WHISPER_CPP=0）\n");
+#endif
+}
+
+/*
+ * 起一个 `whisper-core --stdio`，先发 hello 再发 list_devices，分别把两条
+ * 回复写进 hello_line / devices_line。
+ */
+static bool v5_stdio_hello_and_devices(char *hello_line, size_t hello_cap,
+                                       char *devices_line, size_t devices_cap)
+{
+    char binary[WHISPR_PATH_MAX];
+    if (!v5_sibling_binary("whisper-core", binary, sizeof(binary))) {
+        return false;
+    }
+
+    int in_pipe[2]  = { -1, -1 };
+    int out_pipe[2] = { -1, -1 };
+    if (pipe(in_pipe) != 0) {
+        return false;
+    }
+    if (pipe(out_pipe) != 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        return false;
+    }
+
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        return false;
+    }
+    if (pid == 0) {
+        dup2(in_pipe[0], STDIN_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        execl(binary, "whisper-core", "--stdio", (char *)NULL);
+        _exit(127);
+    }
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+
+    bool got_hello = false;
+    bool got_devices = false;
+
+    const char *hello = "{\"cmd\":\"hello\",\"proto\":1}\n";
+    if (write(in_pipe[1], hello, strlen(hello)) == (ssize_t)strlen(hello)) {
+        for (int i = 0; i < 30 && !got_hello; i++) {
+            if (!v5_read_line(out_pipe[0], hello_line, hello_cap, 20.0)) {
+                break;
+            }
+            if (strstr(hello_line, "\"hello\"") != NULL) {
+                got_hello = true;
+            }
+        }
+    }
+    const char *devices = "{\"cmd\":\"list_devices\",\"proto\":1}\n";
+    if (got_hello
+        && write(in_pipe[1], devices, strlen(devices)) == (ssize_t)strlen(devices)) {
+        for (int i = 0; i < 30 && !got_devices; i++) {
+            if (!v5_read_line(out_pipe[0], devices_line, devices_cap, 20.0)) {
+                break;
+            }
+            if (strstr(devices_line, "\"devices\"") != NULL) {
+                got_devices = true;
+            }
+        }
+    }
+
+    kill(pid, SIGKILL);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+        /* EINTR 安全 */
+    }
+    close(in_pipe[1]);
+    close(out_pipe[0]);
+    return got_hello && got_devices;
+}
+
+/*
+ * [7c] hello 与 list_devices 都必须带布尔字段 "active_call_audio"，
+ *      且既有字段（proto / version / devices 数组）一字不动。
+ */
+static void test_active_call_audio_field(void)
+{
+    printf(" [7c] --stdio hello + list_devices：均有布尔 active_call_audio\n");
+
+    static char hello_line[131072];
+    static char devices_line[131072];
+    hello_line[0] = '\0';
+    devices_line[0] = '\0';
+    if (!v5_stdio_hello_and_devices(hello_line, sizeof(hello_line),
+                                    devices_line, sizeof(devices_line))) {
+        printf("      skip: 找不到同目录下的 whisper-core（只在 ctest 下跑）\n");
+        return;
+    }
+
+    yyjson_doc *hdoc = yyjson_read(hello_line, strlen(hello_line), 0);
+    CHECK(hdoc != NULL);
+    if (hdoc != NULL) {
+        const yyjson_val *root = yyjson_doc_get_root(hdoc);
+        const yyjson_val *flag = yyjson_obj_get(root, "active_call_audio");
+        CHECK(yyjson_is_bool(flag));
+        if (yyjson_is_bool(flag)) {
+            printf("      hello.active_call_audio=%s\n",
+                   yyjson_get_bool(flag) ? "true" : "false");
+        }
+        /* 既有字段零破坏 */
+        CHECK_EQ_INT(yyjson_get_int(yyjson_obj_get(root, "proto")),
+                     WHISPR_PROTO_VERSION);
+        CHECK(yyjson_is_str(yyjson_obj_get(root, "version")));
+        CHECK(yyjson_is_bool(yyjson_obj_get(root, "diarizer")));
+        yyjson_doc_free(hdoc);
+    }
+
+    yyjson_doc *ddoc = yyjson_read(devices_line, strlen(devices_line), 0);
+    CHECK(ddoc != NULL);
+    if (ddoc != NULL) {
+        const yyjson_val *root = yyjson_doc_get_root(ddoc);
+        const yyjson_val *flag = yyjson_obj_get(root, "active_call_audio");
+        CHECK(yyjson_is_bool(flag));
+        if (yyjson_is_bool(flag)) {
+            printf("      devices.active_call_audio=%s\n",
+                   yyjson_get_bool(flag) ? "true" : "false");
+        }
+        /* 既有字段零破坏：设备数组与发声进程列表照旧 */
+        CHECK(yyjson_is_arr(yyjson_obj_get(root, "devices")));
+        CHECK(yyjson_is_arr(yyjson_obj_get(root, "audio_processes")));
+        yyjson_doc_free(ddoc);
+    }
+}
+
+/* ---- V5-3b R1 假滑窗（Whisper 型）ASR：可变原文 + on_final_text 计数 ---- */
+typedef struct {
+    int  calls;
+    char text[WHISPR_ASR_TEXT_MAX];       /* 当前阶段每次 transcribe 返回的原文 */
+    int      on_final_calls;              /* 有效定稿（非空）回调次数 */
+    int      on_final_clear_calls;        /* 空串清空回调次数 */
+    char     on_final_text[WHISPR_ASR_TEXT_MAX];
+    size_t   on_final_len;
+} v5_ft_asr_t;
+
+static whispr_error_t v5_ft_transcribe(whispr_asr_engine_t *self,
+                                       const float *samples, size_t n,
+                                       int sample_rate, whispr_asr_result_t *out)
+{
+    (void)samples;
+    v5_ft_asr_t *f = (v5_ft_asr_t *)self->impl;
+    whispr_asr_result_init(out);
+    if (n == 0 || f->text[0] == '\0') {
+        return WHISPR_OK;
+    }
+    f->calls++;
+    const size_t len = strlen(f->text);
+    out->text = (char *)malloc(len + 1);
+    if (out->text == NULL) {
+        return WHISPR_ERR_OOM;
+    }
+    memcpy(out->text, f->text, len + 1);
+    out->len          = len;
+    out->ok           = true;
+    out->seg_start_ms = 0;
+    out->seg_end_ms   = (int64_t)((n * 1000ull)
+                                  / (uint64_t)(sample_rate > 0 ? sample_rate
+                                                               : WHISPR_SAMPLE_RATE));
+    return WHISPR_OK;
+}
+
+static void v5_ft_free_result(whispr_asr_engine_t *self, whispr_asr_result_t *r)
+{
+    (void)self;
+    if (r == NULL) {
+        return;
+    }
+    free(r->text);
+    whispr_asr_result_init(r);
+}
+
+static void v5_ft_destroy(whispr_asr_engine_t *self)
+{
+    free(self->impl);
+    free(self);
+}
+
+/* 引擎侧的回调实现：非空 = 有效定稿；空/0 长度 = 清空（whispr_stream_reset） */
+static void v5_ft_on_final_text(whispr_asr_engine_t *self, const char *text, size_t len)
+{
+    v5_ft_asr_t *f = (v5_ft_asr_t *)self->impl;
+    if (text == NULL || len == 0) {
+        f->on_final_clear_calls++;
+        f->on_final_text[0] = '\0';
+        f->on_final_len     = 0;
+        return;
+    }
+    f->on_final_calls++;
+    size_t n = len < sizeof(f->on_final_text) - 1 ? len
+                                                  : sizeof(f->on_final_text) - 1;
+    memcpy(f->on_final_text, text, n);
+    f->on_final_text[n] = '\0';
+    f->on_final_len     = n;
+}
+
+static whispr_asr_engine_t *v5_ft_create(v5_ft_asr_t **out)
+{
+    whispr_asr_engine_t *e = (whispr_asr_engine_t *)calloc(1, sizeof(*e));
+    v5_ft_asr_t *impl = (v5_ft_asr_t *)calloc(1, sizeof(*impl));
+    if (e == NULL || impl == NULL) {
+        free(e);
+        free(impl);
+        return NULL;
+    }
+    e->name           = "fake-v5-ft";
+    e->sliding_window = true;       /* 走 whisper 那条 1.25 s 整窗解码 + LA 路径 */
+    e->init           = v5_asr_init;
+    e->transcribe     = v5_ft_transcribe;
+    e->free_result    = v5_ft_free_result;
+    e->destroy        = v5_ft_destroy;
+    e->on_final_text  = v5_ft_on_final_text;
+    e->impl           = impl;
+    if (out != NULL) {
+        *out = impl;
+    }
+    return e;
+}
+
+typedef struct {
+    int  finals;
+    int  partials;
+    char final_text[WHISPR_ASR_TEXT_MAX];
+} v5_ft_cap_t;
+
+static void v5_ft_capture_cb(void *ctx, const whispr_stream_event_t *ev)
+{
+    v5_ft_cap_t *c = (v5_ft_cap_t *)ctx;
+    if (ev->kind != WHISPR_STREAM_FINAL) {
+        c->partials++;
+        return;
+    }
+    c->finals++;
+    size_t n = ev->text_len < sizeof(c->final_text) - 1
+                   ? ev->text_len : sizeof(c->final_text) - 1;
+    memcpy(c->final_text, ev->text, n);
+    c->final_text[n] = '\0';
+}
+
+/*
+ * [7d] on_final_text 门禁（V5-3b R1 的核心不变量）：
+ *   a) sensevoice / firered / apple / qwen3 的虚表位默认是 NULL（calloc 零侵入）；
+ *   b) 滑窗 partial 解码绝不触发 on_final_text；
+ *   c) 被反幻觉过滤掉的 FINAL（"谢谢观看"）也绝不触发，且不产生 FINAL 事件；
+ *   d) 真实有效 FINAL 才触发一次，且交给回调的是**去幻觉之后**的文本
+ *      （与 FINAL 事件文本逐字节一致，"请不吝点赞" 已被剥掉）；
+ *   e) whispr_stream_reset() 传 ("", 0) 清空跨会话滚动上文。
+ */
+static void test_on_final_text_gating(void)
+{
+    printf(" [7d] on_final_text 门禁：partial/幻觉 FINAL 不触发，真定稿才写 + reset 清空\n");
+
+    /* ---- (a) 其它引擎默认不挂这个钩子 ---- */
+    {
+        static const whispr_engine_t kKinds[] = {
+            WHISPR_ENGINE_SENSEVOICE, WHISPR_ENGINE_FIRERED,
+            WHISPR_ENGINE_APPLE,      WHISPR_ENGINE_QWEN3,
+        };
+        for (size_t i = 0; i < sizeof(kKinds) / sizeof(kKinds[0]); i++) {
+            whispr_asr_engine_t *e = whispr_asr_engine_create(kKinds[i]);
+            CHECK(e != NULL);
+            if (e != NULL) {
+                CHECK(e->on_final_text == NULL);
+                whispr_asr_engine_destroy(&e);
+            }
+        }
+    }
+
+    /* ---- (b)~(e) 流式集成：partial -> partial -> 幻觉 FINAL -> 真 FINAL -> reset ---- */
+    v5_vad_t fv;
+    memset(&fv, 0, sizeof(fv));
+    fv.threshold = 0.02;
+    whispr_vad_iface_t iface = v5_vad_iface_of(&fv);
+
+    v5_ft_asr_t *fa = NULL;
+    whispr_asr_engine_t *asr = v5_ft_create(&fa);
+    CHECK(asr != NULL);
+    if (asr == NULL) {
+        return;
+    }
+    CHECK(asr->on_final_text != NULL);
+
+    whispr_vad_config_t vcfg;
+    memset(&vcfg, 0, sizeof(vcfg));
+    vcfg.vad_threshold      = 0.5f;
+    vcfg.vad_min_silence_ms = 500;
+    vcfg.vad_min_speech_ms  = 250;
+    vcfg.vad_max_speech_ms  = 12000;
+
+    whispr_stream_t *st = whispr_stream_create(asr, &iface, &vcfg);
+    CHECK(st != NULL);
+    if (st == NULL) {
+        asr->destroy(asr);
+        return;
+    }
+    v5_ft_cap_t cap;
+    memset(&cap, 0, sizeof(cap));
+    whispr_stream_set_event_fn(st, v5_ft_capture_cb, &cap);
+    CHECK(whispr_stream_uses_sliding_window(st));
+
+    /* ---- (b) 正常语音：滑窗 partial 多次，但滚动上文绝不能被碰 ---- */
+    snprintf(fa->text, sizeof(fa->text), "这是预览文本");
+    v5_feed(st, 4.0, 0.5f, true);
+    printf("      partials=%d on_final=%d clear=%d\n",
+           cap.partials, fa->on_final_calls, fa->on_final_clear_calls);
+    CHECK(cap.partials > 0);
+    CHECK_EQ_INT(cap.finals, 0);
+    CHECK_EQ_INT(fa->on_final_calls, 0);
+    CHECK_EQ_INT(fa->on_final_clear_calls, 0);
+
+    /* ---- (c) 幻觉 FINAL：定稿文本是整句静音幻觉，被 suppress 丢弃 ---- */
+    snprintf(fa->text, sizeof(fa->text), "谢谢观看");
+    v5_feed(st, 0.8, 0.0f, false);
+    printf("      幻觉 FINAL：finals=%d on_final=%d\n",
+           cap.finals, fa->on_final_calls);
+    CHECK_EQ_INT(cap.finals, 0);            /* 没有 FINAL 事件 */
+    CHECK_EQ_INT(fa->on_final_calls, 0);    /* 更不能把幻觉当上文 */
+    CHECK_EQ_INT(fa->on_final_clear_calls, 0);
+
+    /* ---- (d) 真实 FINAL：原文带推广语，交给回调的必须是去幻觉后的文本 ---- */
+    snprintf(fa->text, sizeof(fa->text), "大家好，我们开始吧。请不吝点赞");
+    v5_feed(st, 2.0, 0.5f, true);
+    v5_feed(st, 0.8, 0.0f, false);
+    printf("      真 FINAL：finals=%d on_final=%d text=\"%s\"\n",
+           cap.finals, fa->on_final_calls, fa->on_final_text);
+    CHECK_EQ_INT(cap.finals, 1);
+    CHECK_EQ_INT(fa->on_final_calls, 1);
+    CHECK(fa->on_final_len > 0);
+    CHECK(strcmp(fa->on_final_text, cap.final_text) == 0);
+    CHECK(strstr(fa->on_final_text, "请不吝点赞") == NULL);
+    CHECK(strstr(fa->on_final_text, "大家好") != NULL);
+
+    /* ---- (e) 会话重置：("", 0) 清空滚动上文 ---- */
+    const int clears_before = fa->on_final_clear_calls;
+    whispr_stream_reset(st);
+    CHECK_EQ_INT(fa->on_final_clear_calls, clears_before + 1);
+    CHECK(fa->on_final_len == 0);
+    CHECK(fa->on_final_text[0] == '\0');
+    /* 重置后再跑一句：仍然只由 FINAL 触发，计数继续累积 */
+    snprintf(fa->text, sizeof(fa->text), "重置之后的新一句");
+    v5_feed(st, 2.0, 0.5f, true);
+    v5_feed(st, 0.8, 0.0f, false);
+    CHECK_EQ_INT(fa->on_final_calls, 2);
+    CHECK_EQ_INT(cap.finals, 2);
+
+    whispr_stream_destroy(st);
+    asr->destroy(asr);
+}
+
+/*
+ * [7e] 会议/通话外放匹配表（core/include/call_app_match.h，R2 修复）：
+ *   - 正例：已知 bundle_id（含 helper 前缀）与**精确**可执行名都要命中；
+ *   - 反例：Research / Knowledge / Arcade / "Edge Cases" / "Teams Meeting Notes"
+ *     这类短词裸子串匹配的经典误命中必须全部返回 false；
+ *   - NULL / 空串安全。
+ */
+static void test_call_app_match_table(void)
+{
+    printf(" [7e] 外放通话匹配：bundle_id 前缀 + 可执行名精确，Research/Knowledge 不误命中\n");
+
+    /* ---- 正例：bundle_id（大小写不敏感前缀） ---- */
+    CHECK(whispr_call_app_match("us.zoom.xos", ""));
+    CHECK(whispr_call_app_match("com.tencent.meeting", ""));
+    CHECK(whispr_call_app_match("com.electron.lark", ""));
+    CHECK(whispr_call_app_match("com.larksuite.feishu", ""));
+    CHECK(whispr_call_app_match("com.alibaba.DingTalkMac", ""));
+    CHECK(whispr_call_app_match("com.microsoft.teams2", ""));
+    CHECK(whispr_call_app_match("com.cisco.webex", ""));
+    CHECK(whispr_call_app_match("com.apple.FaceTime", ""));
+    CHECK(whispr_call_app_match("com.tinyspeck.slackmacgap", ""));
+    CHECK(whispr_call_app_match("com.hnc.Discord", ""));
+    CHECK(whispr_call_app_match("com.tencent.xinWeChat", ""));
+    CHECK(whispr_call_app_match("com.google.Chrome", ""));
+    CHECK(whispr_call_app_match("com.google.Chrome.helper", ""));      /* helper 也认 */
+    CHECK(whispr_call_app_match("com.apple.Safari", ""));
+    CHECK(whispr_call_app_match("org.mozilla.firefox", ""));
+    CHECK(whispr_call_app_match("company.thebrowser.Browser", ""));    /* Arc */
+    CHECK(whispr_call_app_match("com.microsoft.edgemac", ""));         /* Edge */
+    CHECK(whispr_call_app_match("com.brave.Browser", ""));
+
+    /* ---- 正例：无 bundle_id 时的**精确**可执行名 ---- */
+    CHECK(whispr_call_app_match("", "zoom.us"));
+    CHECK(whispr_call_app_match("", "WeMeet"));
+    CHECK(whispr_call_app_match("", "TencentMeeting"));
+    CHECK(whispr_call_app_match("", "Lark"));
+    CHECK(whispr_call_app_match("", "Feishu"));
+    CHECK(whispr_call_app_match("", "DingTalk"));
+    CHECK(whispr_call_app_match("", "MSTeams"));
+    CHECK(whispr_call_app_match("", "Webex"));
+    CHECK(whispr_call_app_match("", "FaceTime"));
+    CHECK(whispr_call_app_match("", "Slack"));
+    CHECK(whispr_call_app_match("", "Discord"));
+    CHECK(whispr_call_app_match("", "WeChat"));
+    CHECK(whispr_call_app_match("", "Arc"));
+    CHECK(whispr_call_app_match("", "Microsoft Edge"));
+    CHECK(whispr_call_app_match("", "Google Chrome"));
+    CHECK(whispr_call_app_match("", "Safari"));
+    CHECK(whispr_call_app_match("", "firefox"));
+    CHECK(whispr_call_app_match("", "Brave Browser"));
+    /* 大小写不敏感 */
+    CHECK(whispr_call_app_match("", "microsoft edge"));
+    CHECK(whispr_call_app_match("US.ZOOM.XOS", ""));
+
+    /* ---- 反例：短词裸子串匹配会误命中，精确/前缀匹配必须全部 false ---- */
+    CHECK(!whispr_call_app_match("", "Research"));
+    CHECK(!whispr_call_app_match("", "Knowledge"));
+    CHECK(!whispr_call_app_match("", "Arcade"));
+    CHECK(!whispr_call_app_match("", "Edge Cases"));
+    CHECK(!whispr_call_app_match("", "Teams Meeting Notes"));
+    CHECK(!whispr_call_app_match("", "ResearchArcHelper"));
+    CHECK(!whispr_call_app_match("", "knowledgeedge"));
+    CHECK(!whispr_call_app_match("", "Archiver"));
+    CHECK(!whispr_call_app_match("", "SafariBooks"));
+    CHECK(!whispr_call_app_match("", "chrome_crashpad_handler"));
+    CHECK(!whispr_call_app_match("com.apple.Notes", "Notes"));
+    CHECK(!whispr_call_app_match("com.foo.Research", "Research"));
+    CHECK(!whispr_call_app_match("us.zoomx", ""));          /* 前缀带点是必须的 */
+    CHECK(!whispr_call_app_match("com.tencent.qqmusic", "")); /* 同厂商但非会议 App */
+
+    /* ---- 边界：NULL / 空串一律 false，且不崩 ---- */
+    CHECK(!whispr_call_app_match(NULL, NULL));
+    CHECK(!whispr_call_app_match("", ""));
+    CHECK(!whispr_call_app_match(NULL, "Research"));
+    CHECK(!whispr_call_app_match("com.apple.Notes", NULL));
+    CHECK(!whispr_call_app_bundle_id_match(NULL));
+    CHECK(!whispr_call_app_name_match(NULL));
+}
+
+/*
+ * [7f] whisper 模型文件选择回归（R3）：
+ *   临时目录里同时放 `ggml-base.bin.part`（下载残留）、`ggml-tiny.bin`（合法）、
+ *   以及同名的**目录** `ggml-fake.bin` 与不可读的 `ggml-secret.bin`：
+ *     - 只有 .part 时必须判定"没有模型"；
+ *     - 加入合法 .bin 后必须精确选中 ggml-tiny.bin（绝不选 .part / 目录 / 不可读文件）。
+ */
+static void test_whisper_model_file_selection(void)
+{
+    printf(" [7f] whisper 模型选择：精确 .bin + 常规文件，严格跳过 .bin.part\n");
+
+    char tmpl[] = "/tmp/whispr_v5_model_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    if (dir == NULL) {
+        printf("      skip: mkdtemp 失败\n");
+        return;
+    }
+
+    char part[WHISPR_PATH_MAX];
+    char tiny[WHISPR_PATH_MAX];
+    char fake_dir[WHISPR_PATH_MAX];
+    char secret[WHISPR_PATH_MAX];
+    snprintf(part, sizeof(part), "%s/ggml-base.bin.part", dir);
+    snprintf(tiny, sizeof(tiny), "%s/ggml-tiny.bin", dir);
+    snprintf(fake_dir, sizeof(fake_dir), "%s/ggml-fake.bin", dir);
+    snprintf(secret, sizeof(secret), "%s/ggml-secret.bin", dir);
+
+    char found[WHISPR_PATH_MAX];
+    found[0] = '\0';
+
+    /* (1) 只有下载残留 .part：必须判定"没有模型" */
+    {
+        FILE *f = fopen(part, "wb");
+        CHECK(f != NULL);
+        if (f != NULL) {
+            fputs("partial-download", f);
+            fclose(f);
+        }
+        CHECK(!v5_find_whisper_model(dir, found, sizeof(found)));
+        CHECK(found[0] == '\0');
+    }
+
+    /* (2) 加入合法 ggml-tiny.bin：必须精确选中它，而不是 .part */
+    {
+        FILE *f = fopen(tiny, "wb");
+        CHECK(f != NULL);
+        if (f != NULL) {
+            fputs("real-model-placeholder", f);
+            fclose(f);
+        }
+        CHECK(v5_find_whisper_model(dir, found, sizeof(found)));
+        CHECK(strcmp(found, tiny) == 0);
+        CHECK(strstr(found, ".bin.part") == NULL);
+    }
+
+    /* (3) 同名目录 / 不可读文件都不得被当成模型 */
+    {
+        CHECK_EQ_INT(mkdir(fake_dir, 0700), 0);
+        FILE *f = fopen(secret, "wb");
+        CHECK(f != NULL);
+        if (f != NULL) {
+            fputs("secret", f);
+            fclose(f);
+        }
+        const bool can_test_unreadable = (geteuid() != 0);   /* root 无视权限位 */
+        if (can_test_unreadable) {
+            CHECK_EQ_INT(chmod(secret, 0000), 0);
+        }
+
+        /* 目录 ggml-fake.bin + 不可读 ggml-secret.bin 都在，仍必须选中 tiny */
+        found[0] = '\0';
+        CHECK(v5_find_whisper_model(dir, found, sizeof(found)));
+        CHECK(strcmp(found, tiny) == 0);
+
+        /* 只剩"目录（+ 不可读文件）"时也必须判定为没有模型 */
+        CHECK_EQ_INT(unlink(tiny), 0);
+        CHECK_EQ_INT(unlink(secret), 0);   /* unlink 只需目录写权限 */
+        found[0] = '\0';
+        CHECK(!v5_find_whisper_model(dir, found, sizeof(found)));
+        CHECK(found[0] == '\0');
+
+        CHECK_EQ_INT(rmdir(fake_dir), 0);
+    }
+
+    /* (4) 收尾：清空临时目录 */
+    CHECK_EQ_INT(unlink(part), 0);
+    CHECK_EQ_INT(rmdir(dir), 0);
+}
+
 /* ============================== 入口 ============================== */
 
 int main(void)
@@ -2726,6 +3763,14 @@ int main(void)
     test_qwen3_hotwords_utf8_hardening();
     test_qwen3_hello_fields();
     test_qwen3_real_model();
+
+    /* ---- V5-3b：Apple 热词 / Whisper 滚动上文 / active_call_audio 探测 ---- */
+    test_apple_hotwords_bridge();
+    test_whisper_rolling_prompt();
+    test_call_app_match_table();
+    test_active_call_audio_field();
+    test_on_final_text_gating();
+    test_whisper_model_file_selection();
 
     if (g_failures == 0) {
         printf("PASSED: %d checks\n", g_checks);

@@ -427,11 +427,71 @@ private final class SwAppleSpeechHandle: @unchecked Sendable {
     /// 是否已经拉起过一次后台资产下载，避免重复请求。
     var installStarted = false
 
+    /* V5-3b：AnalysisContext 热词。
+     * transcribe 在消费线程上读、set_hotwords 可能在事件循环线程上写，
+     * 所以用 NSLock 保护一份不可变快照（读方拿到的是数组副本，锁外使用）。 */
+    private let hotwordsLock = NSLock()
+    private var hotwordsList: [String] = []
+
     init(locale: Locale, localeID: String, requested: String) {
         self.locale = locale
         self.localeID = localeID
         self.requested = requested
     }
+
+    func setHotwords(_ words: [String]) {
+        hotwordsLock.lock()
+        hotwordsList = words
+        hotwordsLock.unlock()
+    }
+
+    /// 当前热词快照（锁内拷贝数组头部，调用方拿到独立副本）。
+    func hotwords() -> [String] {
+        hotwordsLock.lock()
+        defer { hotwordsLock.unlock() }
+        return hotwordsList
+    }
+}
+
+/* ============================== 热词解析（V5-3b） ============================== */
+
+/// AnalysisContext.contextualStrings[.general] 的硬上限：条目数与单条字符数。
+/// 128 × 64 已经能覆盖一场技术会议的专名表，再大只会挤占解码预算。
+private let swMaxHotwordCount = 128
+private let swMaxHotwordChars = 64
+
+/// 把调用方的词表串切成规范化的热词数组：
+///   * 分隔符：ASCII 逗号 / 中文逗号（，U+FF0C）/ 顿号（、U+3001）/ 换行；
+///   * 每条 trim 空白（含全角空格与制表符），空串丢弃；
+///   * 单条最多 `swMaxHotwordChars` 个字符（按 Character 截断，绝不切半个码点）；
+///   * 去重（区分大小写，保持首次出现的顺序），最多 `swMaxHotwordCount` 条。
+/// 纯字符串逻辑，与系统版本无关。
+private func swParseHotwords(_ csv: String?) -> [String] {
+    guard let csv, !csv.isEmpty else { return [] }
+    var seen = Set<String>()
+    var words: [String] = []
+    for raw in csv.split(whereSeparator: { ch in
+        ch == "," || ch == "\u{FF0C}" || ch == "\u{3001}" || ch == "\n" || ch == "\r"
+    }) {
+        let trimmed = String(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { continue }
+        let bounded = trimmed.count > swMaxHotwordChars
+            ? String(trimmed.prefix(swMaxHotwordChars))
+            : trimmed
+        if seen.contains(bounded) { continue }
+        seen.insert(bounded)
+        words.append(bounded)
+        if words.count >= swMaxHotwordCount { break }
+    }
+    return words
+}
+
+/// 只在 WHISPR_DEBUG 下往 stderr 打一行诊断（与 C 侧 AP_DEBUG 同一开关）。
+/// **绝不**在热路径上构造字符串：调用点在进入前就先判空/判开关。
+private func swDebugLog(_ message: String) {
+    if ProcessInfo.processInfo.environment["WHISPR_DEBUG"] == nil { return }
+    guard let data = ("whispr-asr(apple): " + message + "\n").data(using: .utf8) else { return }
+    FileHandle.standardError.write(data)
 }
 
 @available(macOS 26.0, *)
@@ -533,9 +593,32 @@ private enum SwTranscribeOutcome: Sendable {
 @available(macOS 26.0, *)
 private func swTranscribeOnce(locale: Locale,
                               samples: [Float],
-                              sampleRate: Int) async -> SwTranscribeOutcome {
+                              sampleRate: Int,
+                              hotwords: [String]) async -> SwTranscribeOutcome {
     let transcriber = SpeechTranscriber(locale: locale, preset: .transcription)
-    let analyzer = SpeechAnalyzer(modules: [transcriber])
+    // V5-3b：`.lingering` 让 ANE 模型在句间驻留（否则每句都要冷加载数秒），
+    // `.userInitiated` 与消费线程的实时优先级对齐（听写链路不能被降权）。
+    let analyzer = SpeechAnalyzer(
+        modules: [transcriber],
+        options: SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .lingering))
+
+    // V5-3b：热词走系统原生偏置（AnalysisContext.contextualStrings[.general]）。
+    // setContext 偶发抛错（系统换模型 / 语种资产重装）绝不能中断正常转写：
+    // 只记 debug 日志，然后照常 prepareToAnalyze + analyzeSequence。
+    if !hotwords.isEmpty {
+        let context = AnalysisContext()
+        context.contextualStrings[.general] = hotwords
+        do {
+            try await analyzer.setContext(context)
+            /* 成功路径也在 WHISPR_DEBUG 下留一行（先判环境变量再拼字符串） */
+            if ProcessInfo.processInfo.environment["WHISPR_DEBUG"] != nil {
+                swDebugLog("AnalysisContext 已注入 \(hotwords.count) 条热词："
+                           + hotwords.joined(separator: ","))
+            }
+        } catch {
+            swDebugLog("AnalysisContext 热词下发失败（忽略，继续转写）：\(error.localizedDescription)")
+        }
+    }
 
     guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
         return .assetsMissing("语种 \(swNormalizedID(locale)) 的系统离线模型尚未安装")
@@ -787,9 +870,12 @@ public func whisprAppleTranscribe(_ rawHandle: UnsafeMutableRawPointer?,
     }
 
     let timeout = swTranscribeTimeout(seconds: Double(frameCount) / Double(max(1, rate)))
+    // 热词快照在调用线程上取（NSLock 一次），随后整段转写不再碰句柄状态。
+    let hotwords = handle.hotwords()
     let outcome = swRunSync(timeoutSeconds: timeout) { await swTranscribeOnce(locale: locale,
                                                                              samples: copy,
-                                                                             sampleRate: rate) }
+                                                                             sampleRate: rate,
+                                                                             hotwords: hotwords) }
     guard let outcome else {
         swWriteError(errBuf, errCap,
                      "Apple 引擎转写超时（> \(Int(timeout)) s），已放弃本次请求且不阻塞录音")
@@ -809,6 +895,33 @@ public func whisprAppleTranscribe(_ rawHandle: UnsafeMutableRawPointer?,
         swWriteError(errBuf, errCap, "\(why)（语种 \(localeID)）")
         return WHISPR_APPLE_ERR_ENGINE_I32
     }
+}
+
+@_cdecl("whispr_apple_set_hotwords")
+public func whisprAppleSetHotwords(_ rawHandle: UnsafeMutableRawPointer?,
+                                   _ hotwordsCSV: UnsafePointer<CChar>?,
+                                   _ errBuf: UnsafeMutablePointer<CChar>?,
+                                   _ errCap: Int) -> Int32 {
+    /* handle == NULL 一律先判：stub 实现同语义，调用方（engine_apple.c）不用分支。 */
+    guard let rawHandle else {
+        swWriteError(errBuf, errCap, "Apple 引擎句柄为空")
+        return WHISPR_APPLE_ERR_ARG_I32
+    }
+    guard #available(macOS 26.0, *) else {
+        swWriteError(errBuf, errCap, "本机 macOS 低于 26.0，Apple 引擎没有热词能力")
+        return WHISPR_APPLE_ERR_UNAVAILABLE_I32
+    }
+    guard let handle = swHandle(rawHandle) else {
+        swWriteError(errBuf, errCap, "Apple 引擎句柄不可用")
+        return WHISPR_APPLE_ERR_ARG_I32
+    }
+    /* NULL / 空串 / 只有分隔符 -> 空数组 = 清空热词（OK 而非错误）。 */
+    let words = swParseHotwords(hotwordsCSV.map { String(cString: $0) })
+    handle.setHotwords(words)
+    if !words.isEmpty {
+        swDebugLog("热词已更新：\(words.count) 条（\(words.joined(separator: ","))）")
+    }
+    return WHISPR_APPLE_OK_I32
 }
 
 @_cdecl("whispr_apple_locale_ready")

@@ -87,6 +87,25 @@ int32_t whispr_apple_transcribe(void *handle, const float *samples,
                                 char *err_buf, size_t err_cap);
 
 /*
+ * 设置（或清空）句柄的转写热词表（V5-3b）。
+ *
+ * hotwords_csv 是调用方给的 UTF-8 词表，可混用 ASCII 逗号 / 中文逗号（，）/
+ * 顿号（、）/ 换行分隔；Swift 侧负责切分、trim、去空、去重，并限制为最多
+ * 128 个词条、单条最多 64 个字符。解析结果用 NSLock 保护地挂在句柄上，
+ * 下一次 whispr_apple_transcribe() 会把它写进 AnalysisContext 的
+ * `contextualStrings[.general]`（SpeechAnalyzer 的原生热词偏置）。
+ *
+ * hotwords_csv == NULL 或空串（含只有分隔符/空白）表示**清空**热词。
+ * 跨语言零 malloc：词表由 Swift 自己解析拷贝，调用方缓冲区调用返回即可失效。
+ *
+ * 返回 WHISPR_APPLE_OK / WHISPR_APPLE_ERR_ARG（handle == NULL）/
+ * WHISPR_APPLE_ERR_UNAVAILABLE（本构建未启用或本机 < macOS 26）。
+ * **热词下发失败绝不能影响正常转写**：调用方（engine_apple.c）只记 debug 日志。
+ */
+int32_t whispr_apple_set_hotwords(void *handle, const char *hotwords_csv,
+                                  char *err_buf, size_t err_cap);
+
+/*
  * 句柄对应语种的离线资产是否已就绪：1 = 就绪，0 = 未安装（已在后台下载），
  * -1 = 句柄无效。同步调用（内部带超时），用于引擎 init 时快速失败并给出
  * 可读的下载提示，避免“录了一场但一个字都没转写出来”。

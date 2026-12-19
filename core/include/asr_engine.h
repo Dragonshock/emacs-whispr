@@ -92,6 +92,24 @@ struct whispr_asr_engine {
      */
     whispr_error_t (*configure)(whispr_asr_engine_t *self, const whispr_config_t *cfg);
 
+    /*
+     * 可选（V5-3b R1）：**已定稿**（FINAL）句子的回调，供需要“跨句滚动
+     * 上文”的引擎（目前只有 whisper.cpp）维护自己的 previous-tail prompt。
+     *
+     * 契约：
+     *   * 上层（streaming.c）只在 `WHISPR_STREAM_FINAL` 且文本通过
+     *     whispr_suppress_hallucinations() **非空（真的定稿）** 后调用；
+     *   * partial / 滑窗预览 / 被反幻觉过滤掉的空结果 **绝不**调用；
+     *   * whispr_stream_reset()（会话重置 / 暂停恢复）会传 ("", 0) 清空；
+     *   * text 指针仅在回调期间有效（引擎必须拷贝需要保留的部分）。
+     *
+     * NULL = 该引擎不需要这个钩子（sensevoice / firered / apple / qwen3
+     * 全部用 calloc 创建引擎对象，默认就是 NULL，零侵入）。
+     * 把“滚动上文”严格隔离到定稿之后，是因为滑窗 partial 解码的文本既不
+     * 完整也不稳定，用它做下一句的 prompt 会把错字/半句传染给后续所有句子。
+     */
+    void (*on_final_text)(whispr_asr_engine_t *self, const char *text, size_t len);
+
     /* 释放 transcribe 的结果（可重复调用） */
     void (*free_result)(whispr_asr_engine_t *self, whispr_asr_result_t *result);
 

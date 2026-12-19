@@ -82,6 +82,30 @@ int32_t whispr_apple_transcribe(void *handle, const float *samples,
     return WHISPR_APPLE_ERR_UNAVAILABLE;
 }
 
+/*
+ * V5-3b：热词下发。stub 里同样先判 handle，保证 engine_apple.c 与单测在
+ * `-DWHISPR_ENABLE_APPLE_SPEECH=OFF` 构建下拿到与 Swift 实现完全一致的语义：
+ *   handle == NULL                -> WHISPR_APPLE_ERR_ARG
+ *   其它（本构建没有 AnalysisContext） -> WHISPR_APPLE_ERR_UNAVAILABLE
+ * 两种返回码都不是致命错误：引擎只是“没有热词偏置”，照常转写。
+ */
+int32_t whispr_apple_set_hotwords(void *handle, const char *hotwords_csv,
+                                  char *err_buf, size_t err_cap)
+{
+    (void)hotwords_csv;
+    if (handle == NULL) {
+        if (err_buf != NULL && err_cap > 0) {
+            snprintf(err_buf, err_cap, "Apple 引擎句柄为空");
+        }
+        return WHISPR_APPLE_ERR_ARG;
+    }
+    if (err_buf != NULL && err_cap > 0) {
+        snprintf(err_buf, err_cap,
+                 "本构建未启用 Apple SpeechAnalyzer 热词（AnalysisContext）");
+    }
+    return WHISPR_APPLE_ERR_UNAVAILABLE;
+}
+
 int32_t whispr_apple_locale_ready(void *handle)
 {
     /* 与 Swift 实现保持同一契约：-1 = 句柄无效，0 = 资产未就绪（本构建恒为 0）。

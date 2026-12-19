@@ -42,6 +42,7 @@
 
 #include "apple_speech_bridge.h"
 #include "asr_engine.h"
+#include "call_app_match.h"
 #include "audio_capture.h"
 #include "audio_mic.h"
 #include "denoiser.h"
@@ -1427,6 +1428,101 @@ static void add_audio_processes(yyjson_mut_doc *doc, yyjson_mut_val *root,
     yyjson_mut_obj_add_val(doc, root, key, array);
 }
 
+/* ============================== V5-3b 活跃外放通话探测 ============================== */
+
+/*
+ * 「这个进程算不算会议 / 通话 / 音视频外放」的纯匹配逻辑在
+ * core/include/call_app_match.h 里（static inline，零依赖）：
+ *   * bundle_id 大小写不敏感**前缀**匹配（us.zoom.xos、com.google.Chrome.helper …）；
+ *   * 无 bundle_id 时可执行名大小写不敏感**精确**匹配（Arc / Microsoft Edge /
+ *     MSTeams …）。
+ *
+ * R2 修复：旧实现在这里用 strcasestr 对 "arc"/"edge"/"teams" 做裸子串匹配，
+ * 会把 Research / Knowledge / Arcade / "Edge Cases" 这类无关进程误判成
+ * 正在开会。抽成纯函数 + 精确/前缀匹配后，既能被单测逐一验证（见
+ * core/tests/test_v5_pipeline_accuracy.c 的 [7e]），也不会再误命中。
+ */
+
+/*
+ * V5-3b：当前是否有「会议 / 通话 / 音视频」App 正在外放（供 Emacs 的 `'auto`
+ * 场景判线上/线下：有 -> online 双轨，没有 -> offline 远场单麦）。
+ *
+ * 工程红线：
+ *   * **绝不触发 TCC 弹窗**：只读 CoreAudio 的 ProcessObjectList（与已经
+ *     在用的 list_devices / list_audio_processes 同一条无权限路径）；
+ *   * 排除自身进程（whisper-core 自己回放时不算「别人在开会」）；
+ *   * 任何失败（枚举负数 / calloc 失败 / 无活跃发声进程）一律返回 false，
+ *     绝不让一次探测把 hello / list_devices 变成 error。
+ */
+static bool session_detect_active_call_audio(void)
+{
+    /* 容量上限只用于兜底（防御 CoreAudio 返回天文数字导致超大分配），
+     * 4096 远超任何真实机器的音频进程数，正常路径永远走 total + 16。 */
+    enum { kMaxProbe = 4096 };
+
+    /* 先问总数，再按总数分配：**绝不硬编码截断**（早期版本的 64 会在
+     * 浏览器多 tab + 多个 helper 的机器上静默漏掉后面的进程）。 */
+    int total = whispr_mac_list_audio_processes(NULL, 0);
+    if (total <= 0) {
+        return false;               /* 没有音频进程 / 枚举失败：绝不误判 */
+    }
+    size_t cap = (size_t)total + 16;        /* +16 余量容忍查询期间的抖动 */
+    if (cap > (size_t)kMaxProbe) {
+        cap = (size_t)kMaxProbe;
+    }
+    whispr_audio_process_t *procs =
+        (whispr_audio_process_t *)calloc(cap, sizeof(*procs));
+    if (procs == NULL) {
+        return false;
+    }
+    int written = whispr_mac_list_audio_processes(procs, cap);
+    if (written < 0) {
+        free(procs);
+        return false;
+    }
+    if ((size_t)written >= cap && cap < (size_t)kMaxProbe) {
+        /* 恰好写满 = 查询期间进程数涨过了缓冲：按新的总数重试一次，
+         * 免得漏掉排在末尾的“正在开会”的进程。 */
+        const int total2 = whispr_mac_list_audio_processes(NULL, 0);
+        if (total2 > (int)cap) {
+            size_t cap2 = (size_t)total2 + 16;
+            if (cap2 > (size_t)kMaxProbe) {
+                cap2 = (size_t)kMaxProbe;
+            }
+            whispr_audio_process_t *grown =
+                (whispr_audio_process_t *)realloc(procs, cap2 * sizeof(*grown));
+            if (grown == NULL) {
+                free(procs);
+                return false;
+            }
+            procs = grown;
+            cap   = cap2;
+            written = whispr_mac_list_audio_processes(procs, cap);
+            if (written < 0) {
+                free(procs);
+                return false;
+            }
+        }
+    }
+
+    const int32_t self_pid = (int32_t)getpid();
+    bool detected = false;
+    for (int i = 0; i < written; i++) {
+        if (!procs[i].is_running_output) {
+            continue;               /* 只认真的在往外送音频的进程 */
+        }
+        if (procs[i].pid == self_pid) {
+            continue;               /* 排除自己 */
+        }
+        if (whispr_call_app_match(procs[i].bundle_id, procs[i].name)) {
+            detected = true;
+            break;
+        }
+    }
+    free(procs);
+    return detected;
+}
+
 static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
 {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -1511,6 +1607,12 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
      * 纯新增，不影响任何既有字段，也不改变默认 VAD 后端（仍是 silero）。 */
     yyjson_mut_obj_add_bool(doc, root, "ten_vad_ready",
                             session_ten_vad_available(s));
+
+    /* V5-3b：是否有会议 / 通话 / 音视频 App 正在外放。
+     * Emacs 的 `'auto` 场景据此决定 online（双轨混音）还是 offline（远场单麦），
+     * 不再无脑默认进线上模式把远场增强关掉。纯新增布尔字段，零破坏。 */
+    yyjson_mut_obj_add_bool(doc, root, "active_call_audio",
+                            session_detect_active_call_audio());
 
     /* ---- V4：Apple SpeechAnalyzer（ANE）离线语种资产详情 ----
      * apple_speech 直接内嵌桥接层返回的规范化 JSON 对象（installed_locales /
@@ -1612,6 +1714,10 @@ static void reply_devices(whispr_ipc_client_t *client, whispr_session_t *s)
      * 这样 Emacs 一次请求就能同时刷新设备栏与内录候选列表。 */
     add_system_audio_status(doc, root, s);
     add_audio_processes(doc, root, true, "audio_processes");
+
+    /* V5-3b：与 hello 同源的活跃外放通话探测（Emacs 刷新设备栏时也能拿到） */
+    yyjson_mut_obj_add_bool(doc, root, "active_call_audio",
+                            session_detect_active_call_audio());
 
     (void)whispr_ipc_send_doc(client, doc);
 
