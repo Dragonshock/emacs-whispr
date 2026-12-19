@@ -28,6 +28,7 @@
  * stdout 一行只允许出现 NDJSON 事件（--version/--help 除外），
  * 排障信息全部走 stderr。
  */
+#include <ctype.h>
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -949,18 +950,120 @@ static void session_resolve_cut_profile(const whispr_config_t *cfg,
 }
 
 /*
+ * V5-2b：<models_dir>/ten-vad.onnx 的路径（展开 ~ 之后，未做可读性判定）。
+ * 失败（路径过长 / ~user 不支持）返回 false。
+ */
+static bool models_ten_vad_path(const whispr_config_t *cfg, char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    const char *dir = (cfg != NULL && cfg->models_dir[0] != '\0')
+                          ? cfg->models_dir
+                          : WHISPR_DEFAULT_MODELS_DIR;
+    char raw[WHISPR_PATH_MAX];
+    const int nw = snprintf(raw, sizeof(raw), "%s/ten-vad.onnx", dir);
+    /* 超长 models_dir 必须显式拒绝：绝不把被截断的路径拿去 access() */
+    if (nw < 0 || (size_t)nw >= sizeof(raw)) {
+        out[0] = '\0';
+        return false;
+    }
+    return whispr_expand_path(raw, out, cap) == WHISPR_OK;
+}
+
+/* TEN-VAD 模型是否就绪（hello 只读诊断字段 + 后端解析共用） */
+static bool session_ten_vad_available(const whispr_session_t *s)
+{
+    char path[WHISPR_PATH_MAX];
+    if (!models_ten_vad_path(s != NULL ? &s->cfg : NULL, path, sizeof(path))) {
+        return false;
+    }
+    return access(path, R_OK) == 0;
+}
+
+/*
+ * V5-2b：解析本次会话真正使用的 VAD 模型路径。
+ *
+ * 优先级：显式 requested_backend（start / transcribe_file 的可选 JSON 字段
+ * "vad_backend": "silero" | "ten"）> 环境变量 WHISPR_VAD_BACKEND
+ * （"ten" | "silero"）> **默认 "silero"**。默认路径与 V4 逐字一致，
+ * 因此全部既有调用方与 V4 远场门禁 100% 零漂移。
+ *
+ * 选中 "ten" 但 <models_dir>/ten-vad.onnx 不可读时优雅回退到
+ * cfg->vad_model_path（silero_vad.onnx），绝不导致启动失败。
+ */
+static void session_resolve_vad_model_path(const whispr_config_t *cfg,
+                                          const char *requested_backend,
+                                          char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) {
+        return;
+    }
+    const char *fallback = (cfg != NULL && cfg->vad_model_path[0] != '\0')
+                               ? cfg->vad_model_path : "";
+    snprintf(out, cap, "%s", fallback);
+
+    const char *backend = requested_backend;
+    if (backend == NULL || backend[0] == '\0') {
+        backend = getenv("WHISPR_VAD_BACKEND");
+    }
+    if (backend == NULL || backend[0] == '\0') {
+        return;     /* 默认 silero_vad.onnx */
+    }
+
+    char want[16];
+    size_t i = 0;
+    for (; backend[i] != '\0' && i + 1 < sizeof(want); i++) {
+        want[i] = (char)tolower((unsigned char)backend[i]);
+    }
+    want[i] = '\0';
+
+    const bool want_ten = strcmp(want, "ten") == 0
+                          || strcmp(want, "ten-vad") == 0
+                          || strcmp(want, "ten_vad") == 0;
+    if (!want_ten) {
+        /* "silero" 及任何未知取值一律保持 silero_vad.onnx */
+        return;
+    }
+
+    char ten[WHISPR_PATH_MAX];
+    if (!models_ten_vad_path(cfg, ten, sizeof(ten))) {
+        return;
+    }
+    if (access(ten, R_OK) != 0) {
+        if (getenv("WHISPR_DEBUG") != NULL) {
+            fprintf(stderr,
+                    "whisper-core: ten-vad.onnx 不存在，回退 silero_vad.onnx（%s）\n",
+                    ten);
+        }
+        return;
+    }
+    snprintf(out, cap, "%s", ten);
+    if (getenv("WHISPR_DEBUG") != NULL) {
+        fprintf(stderr, "whisper-core: VAD 后端 ten-vad（%s）\n", ten);
+    }
+}
+
+/*
  * 拿到与 eff 参数一致的 VAD 实例（进程级缓存）。
  * 关键：缓存里必须记录创建时的 (threshold, min_silence, min_speech,
  * max_speech, model_path) 全量参数；与新会话的有效参数不一致就销毁重建，
  * 避免从听写切到会议（或反向）时 Silero 残留上一场的切句参数。
+ *
+ * V5-2b：model_path 由调用方经 session_resolve_vad_model_path() 解析后传入
+ * （Silero / TEN-VAD），切换后端时这里的路径比对会自动销毁重建 VAD 实例。
+ * 传 NULL / 空串时退回 cfg.vad_model_path，保持既有语义。
  */
 static whispr_vad_t *session_ensure_vad(whispr_session_t *s,
-                                        const whispr_vad_config_t *eff)
+                                        const whispr_vad_config_t *eff,
+                                        const char *model_path)
 {
     if (s == NULL || eff == NULL) {
         return NULL;
     }
-    const char *model = s->cfg.vad_model_path;
+    const char *model = (model_path != NULL && model_path[0] != '\0')
+                            ? model_path : s->cfg.vad_model_path;
     if (model == NULL) {
         model = "";
     }
@@ -1386,6 +1489,10 @@ static void reply_hello(whispr_ipc_client_t *client, whispr_session_t *s)
     yyjson_mut_obj_add_bool(doc, root, "voice_processing", s->cfg.voice_processing);
     yyjson_mut_obj_add_bool(doc, root, "realtime_safe_sink_node",
                             whispr_mac_has_realtime_safe_sink_node());
+    /* V5-2b：只读诊断字段——<models_dir>/ten-vad.onnx 是否可读。
+     * 纯新增，不影响任何既有字段，也不改变默认 VAD 后端（仍是 silero）。 */
+    yyjson_mut_obj_add_bool(doc, root, "ten_vad_ready",
+                            session_ten_vad_available(s));
 
     /* ---- V4：Apple SpeechAnalyzer（ANE）离线语种资产详情 ----
      * apple_speech 直接内嵌桥接层返回的规范化 JSON 对象（installed_locales /
@@ -2054,7 +2161,15 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
     whispr_vad_config_t vad_eff;
     whispr_stream_tuning_t cut_tuning;
     session_resolve_cut_profile(&s->cfg, &vad_eff, &cut_tuning);
-    if (session_ensure_vad(s, &vad_eff) == NULL) {
+    /* V5-2b：本次会话的 VAD 模型路径（默认仍是 silero_vad.onnx，
+     * 只有显式 vad_backend / WHISPR_VAD_BACKEND=ten 且模型存在时才切换）。 */
+    char vad_model[WHISPR_PATH_MAX];
+    session_resolve_vad_model_path(&s->cfg,
+                                   req != NULL
+                                       ? whispr_ipc_request_str_field(req, "vad_backend")
+                                       : NULL,
+                                   vad_model, sizeof(vad_model));
+    if (session_ensure_vad(s, &vad_eff, vad_model) == NULL) {
         *detail = "Silero VAD 加载失败（~/.whispr/models/silero_vad.onnx）";
         return WHISPR_ERR_MODEL_LOAD;
     }
@@ -2631,7 +2746,11 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
     whispr_vad_config_t vad_eff;
     whispr_stream_tuning_t cut_tuning;
     session_resolve_cut_profile(&s->cfg, &vad_eff, &cut_tuning);
-    if (session_ensure_vad(s, &vad_eff) == NULL) {
+    char vad_model[WHISPR_PATH_MAX];
+    session_resolve_vad_model_path(&s->cfg,
+                                   whispr_ipc_request_str_field(req, "vad_backend"),
+                                   vad_model, sizeof(vad_model));
+    if (session_ensure_vad(s, &vad_eff, vad_model) == NULL) {
         fail_rc   = WHISPR_ERR_MODEL_LOAD;
         fail_hint = "Silero VAD 加载失败（~/.whispr/models/silero_vad.onnx）";
         goto fail_tf;

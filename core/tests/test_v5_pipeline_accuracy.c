@@ -44,13 +44,30 @@
  *      e) Whisper 中文 LA 退回（R1）：会议零初始化 tuning 调 set_tuning 后
  *         中文退回单元仍为默认 2（稳定前缀 15 字节而不是 21）。
  *
+ *   5. V5-2b 可选 TEN-VAD（ten-vad.onnx）零破坏接入
+ *      a) 路径识别与防御：不存在的 "/nonexistent/ten-vad.onnx" 返回 NULL
+ *         不崩溃；空路径 / NULL 同样拒绝；
+ *      b) 有 TEN-VAD 模型（~/.whispr/models/ten-vad.onnx）时：
+ *         whispr_vad_create(NULL, ten_vad_path, 16000) 非 NULL；
+ *         2 s 全零静音全程 detected == false；
+ *         5 s 真实语音（20261215_102114.wav，缺失时退回合成语音）按
+ *         320 样点（20 ms，非 256 整数倍）逐块喂入能检出语音，且
+ *         drain / clear / destroy 零泄漏；Silero（512 窗口）照常可用；
+ *      c) `whisper-core --stdio` 的 hello 含 "ten_vad_ready":true。
+ *
  * 模型（GTCRN / CAM++）或真实录音缺失时对应小节打印 skip，其余断言照常执行。
  */
+#include <errno.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <math.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "asr_engine.h"
@@ -60,7 +77,9 @@
 #include "miniaudio.h"
 #include "mixer.h"
 #include "streaming.h"
+#include "vad_silero.h"
 #include "whispr_types.h"
+#include "yyjson.h"
 
 static int g_failures = 0;
 static int g_checks   = 0;
@@ -1877,6 +1896,320 @@ static void test_la_cjk_holdback_default(void)
     asr->destroy(asr);
 }
 
+/* ================= 5. V5-2b 可选 TEN-VAD（ten-vad.onnx）零破坏接入 ================= */
+
+/*
+ * [5a] 路径识别与防御：
+ *   - 文件名命中 ten-vad / ten_vad 但路径不存在：必须返回 NULL（不崩溃，
+ *     也绝不误退化成 Silero —— model_path 与模型族是一一对应的）；
+ *   - 空路径 / NULL：同样返回 NULL。
+ */
+static void test_ten_vad_path_guard(void)
+{
+    printf(" [5a] TEN-VAD：不存在路径 / 空路径一律返回 NULL（不崩溃）\n");
+
+    CHECK(whispr_vad_create(NULL, "/nonexistent/ten-vad.onnx",
+                            WHISPR_SAMPLE_RATE) == NULL);
+    CHECK(whispr_vad_create(NULL, "/nonexistent/ten_vad.onnx",
+                            WHISPR_SAMPLE_RATE) == NULL);
+    /* 大小写不敏感 + 深路径的 basename 判定 */
+    CHECK(whispr_vad_create(NULL, "/nonexistent/a/b/TEN_VAD.ONNX",
+                            WHISPR_SAMPLE_RATE) == NULL);
+    /* 对照：silero 家族同样按路径失败返回 NULL */
+    CHECK(whispr_vad_create(NULL, "/nonexistent/silero_vad.onnx",
+                            WHISPR_SAMPLE_RATE) == NULL);
+    CHECK(whispr_vad_create(NULL, "", WHISPR_SAMPLE_RATE) == NULL);
+    CHECK(whispr_vad_create(NULL, NULL, WHISPR_SAMPLE_RATE) == NULL);
+}
+
+/*
+ * [5b] TEN-VAD 实机行为（模型存在时）：
+ *   1) 2 s 全零静音按 320 样点喂入：detected() 全程 false，队列始终为空；
+ *   2) 5 s 真实语音按 320 样点（20 ms，非 256 的整数倍）喂入：至少一帧
+ *      detected == true（动态窗口 256 切片真正生效）；
+ *   3) drain / clear / destroy 全链路零泄漏（队列排空、front 返回 NULL）；
+ *   4) 对照：Silero（512 窗口）仍可正常创建（零破坏）。
+ */
+static void test_ten_vad_real_model(void)
+{
+    printf(" [5b] TEN-VAD：2 s 静音不误报 / 真实语音 320 样点块能检出\n");
+
+    char model[WHISPR_PATH_MAX];
+    resolve_model(model, sizeof(model), "ten-vad.onnx");
+    if (model[0] == '\0' || access(model, R_OK) != 0) {
+        printf("      skip: 没有 TEN-VAD 模型（bash scripts/fetch-models.sh --ten-vad）\n");
+        return;
+    }
+
+    enum { CHUNK = 320 };          /* 20 ms，与实时采集块长一致 */
+
+    /* ---- 1) 2 s 全零静音：不得误报 ---- */
+    whispr_vad_t *v = whispr_vad_create(NULL, model, WHISPR_SAMPLE_RATE);
+    CHECK(v != NULL);
+    if (v == NULL) {
+        return;
+    }
+
+    float zero[CHUNK];
+    memset(zero, 0, sizeof(zero));
+    int neg_hits = 0;
+    bool accept_ok = true;
+    for (size_t done = 0; done < (size_t)2 * WHISPR_SAMPLE_RATE; done += CHUNK) {
+        if (whispr_vad_accept(v, zero, CHUNK) != WHISPR_OK) {
+            accept_ok = false;
+        }
+        if (whispr_vad_detected(v)) {
+            neg_hits++;
+        }
+        whispr_vad_drain(v);       /* 队列随时排空，避免长静音涨内存 */
+    }
+    printf("      静音：%d/%d 帧判为语音（要求 0）\n", neg_hits,
+           (int)((size_t)2 * WHISPR_SAMPLE_RATE / CHUNK));
+    CHECK(accept_ok);
+    CHECK_EQ_INT(neg_hits, 0);
+    CHECK(!whispr_vad_detected(v));
+    CHECK(!whispr_vad_has_segment(v));
+
+    /* ---- 2) 5 s 真实语音（缺失时退回合成语音） ---- */
+    size_t  pcm_n = 0;
+    float  *pcm   = NULL;
+    bool    real  = false;
+    {
+        char wav[WHISPR_PATH_MAX];
+        if (whispr_expand_path("~/.whispr/audio/20261215_102114.wav", wav,
+                               sizeof(wav)) == WHISPR_OK
+            && access(wav, R_OK) == 0) {
+            pcm = v5_decode_wav_slice(wav, 0.0, 5.0, &pcm_n);
+            real = (pcm != NULL);
+        }
+        if (pcm == NULL) {
+            pcm_n = (size_t)5 * WHISPR_SAMPLE_RATE;
+            pcm = (float *)malloc(pcm_n * sizeof(float));
+            if (pcm != NULL) {
+                fill_noisy_speech(pcm, pcm_n, 0.30, 0.005, 0);
+            }
+        }
+    }
+    CHECK(pcm != NULL);
+    if (pcm != NULL) {
+        int    pos_hits = 0;
+        int    blocks   = 0;
+        size_t done     = 0;
+        while (done < pcm_n) {
+            size_t m = pcm_n - done < CHUNK ? pcm_n - done : CHUNK;
+            if (whispr_vad_accept(v, pcm + done, m) != WHISPR_OK) {
+                accept_ok = false;
+            }
+            if (whispr_vad_detected(v)) {
+                pos_hits++;
+            }
+            blocks++;
+            done += m;
+        }
+        printf("      语音（%s）：%d/%d 帧判为语音\n",
+               real ? "真实录音" : "合成语音", pos_hits, blocks);
+        CHECK(accept_ok);
+        CHECK(pos_hits > 0);          /* 256 窗口切片 + TEN-VAD 真的在工作 */
+
+        /* ---- 3) 零泄漏：drain 清空队列，front 不再给出段 ---- */
+        whispr_vad_drain(v);
+        size_t seg_n = 0;
+        int64_t seg_start = 0;
+        CHECK(whispr_vad_front(v, &seg_n, &seg_start) == NULL);
+        CHECK(!whispr_vad_has_segment(v));
+        CHECK_EQ_INT(seg_n, 0);
+
+        whispr_vad_clear(v);
+        CHECK(!whispr_vad_has_segment(v));
+        CHECK(whispr_vad_front(v, NULL, NULL) == NULL);
+        /* clear 之后再喂 0.5 s 静音：队列不会冒出残留段（零泄漏） */
+        for (int i = 0; i < 25; i++) {
+            CHECK_EQ_INT(whispr_vad_accept(v, zero, CHUNK), WHISPR_OK);
+        }
+        whispr_vad_drain(v);
+        CHECK(!whispr_vad_has_segment(v));
+
+        free(pcm);
+    }
+
+    whispr_vad_destroy(v);
+
+    /* ---- 4) 对照：Silero（512 窗口）仍可创建，零破坏 ---- */
+    char silero[WHISPR_PATH_MAX];
+    resolve_model(silero, sizeof(silero), "silero_vad.onnx");
+    if (silero[0] != '\0' && access(silero, R_OK) == 0) {
+        whispr_vad_t *sv = whispr_vad_create(NULL, silero, WHISPR_SAMPLE_RATE);
+        CHECK(sv != NULL);
+        if (sv != NULL) {
+            /* 全零静音不该被 Silero 判为语音（512 窗口路径照常工作） */
+            for (int i = 0; i < 25; i++) {
+                CHECK_EQ_INT(whispr_vad_accept(sv, zero, CHUNK), WHISPR_OK);
+            }
+            CHECK(!whispr_vad_detected(sv));
+            whispr_vad_drain(sv);
+            whispr_vad_destroy(sv);
+        }
+    }
+}
+
+/* ---- --stdio 子进程辅助：找同目录的 whisper-core ---- */
+static bool v5_sibling_binary(const char *name, char *out, size_t cap)
+{
+    char self[4096];
+    uint32_t size = (uint32_t)sizeof(self);
+    if (_NSGetExecutablePath(self, &size) != 0) {
+        return false;
+    }
+    char *slash = strrchr(self, '/');
+    if (slash == NULL) {
+        return false;
+    }
+    *slash = '\0';
+    int n = snprintf(out, cap, "%s/%s", self, name);
+    return n > 0 && (size_t)n < cap && access(out, X_OK) == 0;
+}
+
+/* 从 pipe 读一行（带超时）；返回是否读到 */
+static bool v5_read_line(int fd, char *line, size_t cap, double timeout_sec)
+{
+    size_t len = 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    double deadline = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9 + timeout_sec;
+
+    while (1) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double t = (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+        if (t >= deadline) {
+            return false;
+        }
+        struct pollfd pfd;
+        pfd.fd     = fd;
+        pfd.events = POLLIN;
+        if (poll(&pfd, 1, 50) <= 0) {
+            continue;
+        }
+        char ch;
+        if (read(fd, &ch, 1) <= 0) {
+            return false;
+        }
+        if (ch == '\n') {
+            line[len] = '\0';
+            return true;
+        }
+        if (len + 1 < cap) {
+            line[len++] = ch;
+        }
+    }
+}
+
+/*
+ * [5c] `whisper-core --stdio` 的 hello 必须带只读诊断字段
+ * "ten_vad_ready": true（模型刚拉取到 ~/.whispr/models/ten-vad.onnx）。
+ */
+static void test_ten_vad_hello_field(void)
+{
+    printf(" [5c] --stdio hello：ten_vad_ready=true\n");
+
+    char model[WHISPR_PATH_MAX];
+    resolve_model(model, sizeof(model), "ten-vad.onnx");
+    if (model[0] == '\0' || access(model, R_OK) != 0) {
+        printf("      skip: 没有 TEN-VAD 模型（bash scripts/fetch-models.sh --ten-vad）\n");
+        return;
+    }
+
+    char binary[WHISPR_PATH_MAX];
+    if (!v5_sibling_binary("whisper-core", binary, sizeof(binary))) {
+        printf("      skip: 找不到同目录下的 whisper-core（只在 ctest 下跑）\n");
+        return;
+    }
+
+    int in_pipe[2]  = { -1, -1 };
+    int out_pipe[2] = { -1, -1 };
+
+    const int rc_in = pipe(in_pipe);
+    CHECK_EQ_INT(rc_in, 0);
+    if (rc_in != 0) {
+        return;                     /* fd 未初始化：绝不继续 */
+    }
+    const int rc_out = pipe(out_pipe);
+    CHECK_EQ_INT(rc_out, 0);
+    if (rc_out != 0) {
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        return;
+    }
+
+    const pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid < 0) {
+        /* fork 失败：关掉已开的 4 个 fd 后直接返回，
+         * 绝不在 pid == -1 时去 kill(-1, ...) */
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        return;
+    }
+    if (pid == 0) {
+        dup2(in_pipe[0], STDIN_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        close(in_pipe[0]);
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        execl(binary, "whisper-core", "--stdio", (char *)NULL);
+        _exit(127);
+    }
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+
+    static char line[65536];
+    const char *hello = "{\"cmd\":\"hello\",\"proto\":1}\n";
+    CHECK_EQ_INT(write(in_pipe[1], hello, strlen(hello)), (ssize_t)strlen(hello));
+
+    bool got_hello = false;
+    for (int i = 0; i < 20 && !got_hello; i++) {
+        if (!v5_read_line(out_pipe[0], line, sizeof(line), 20.0)) {
+            break;
+        }
+        if (strstr(line, "\"hello\"") != NULL) {
+            got_hello = true;
+        }
+    }
+    CHECK(got_hello);
+    if (got_hello) {
+        yyjson_doc *doc = yyjson_read(line, strlen(line), 0);
+        CHECK(doc != NULL);
+        if (doc != NULL) {
+            const yyjson_val *root = yyjson_doc_get_root(doc);
+            const yyjson_val *flag = yyjson_obj_get(root, "ten_vad_ready");
+            CHECK(yyjson_is_bool(flag));
+            CHECK(yyjson_is_bool(flag) && yyjson_get_bool(flag));
+            /* 既有字段不得被影响 */
+            CHECK_EQ_INT(yyjson_get_int(yyjson_obj_get(root, "proto")),
+                         WHISPR_PROTO_VERSION);
+            CHECK(yyjson_is_str(yyjson_obj_get(root, "version")));
+            CHECK(yyjson_is_bool(yyjson_obj_get(root, "diarizer")));
+            yyjson_doc_free(doc);
+        }
+    }
+
+    /* 到这里 pid > 0（fork 失败已在上面提前 return）：才允许 kill/waitpid */
+    kill(pid, SIGKILL);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {
+        /* EINTR 安全：被信号打断就重试，否则退出 */
+    }
+    close(in_pipe[1]);
+    close(out_pipe[0]);
+}
+
 /* ============================== 入口 ============================== */
 
 int main(void)
@@ -1921,6 +2254,11 @@ int main(void)
     /* ---- V5-2a R1：净语音门槛 / Whisper 中文 LA 退回契约 ---- */
     test_turn_split_net_voiced_gate();
     test_la_cjk_holdback_default();
+
+    /* ---- V5-2b：可选 TEN-VAD（ten-vad.onnx）零破坏接入 ---- */
+    test_ten_vad_path_guard();
+    test_ten_vad_real_model();
+    test_ten_vad_hello_field();
 
     if (g_failures == 0) {
         printf("PASSED: %d checks\n", g_checks);

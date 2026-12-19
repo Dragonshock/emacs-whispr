@@ -3,6 +3,7 @@
 # fetch-models.sh -- 下载 emacs-whispr 默认模型到 ~/.whispr/models/
 #
 #   silero_vad.onnx                  Silero VAD（语音活动检测）
+#   ten-vad.onnx                     TEN-VAD（可选 VAD，仅 --ten-vad 时）
 #   sense-voice/                     sherpa-onnx SenseVoice-Small INT8（中英日韩粤）
 #   whisper/ggml-*.bin               whisper.cpp 模型（仅 --whisper / --whisper-tiny 时）
 #
@@ -18,8 +19,8 @@
 #
 # 用法：
 #   bash scripts/fetch-models.sh [--models-dir <dir>] [--force] [--whisper|--whisper-tiny]
-#                                [--v2] [--denoiser] [--streaming] [--firered]
-#                                [--punct] [--speaker]
+#                                [--ten-vad] [--v2] [--denoiser] [--streaming]
+#                                [--firered] [--punct] [--speaker]
 #
 #   --models-dir <dir>  模型根目录（默认 ~/.whispr/models 或 $WHISPR_MODELS_DIR）。
 #                       下载缓存随之落到 <dir>/.cache/，方便完全隔离的离线/CI 场景。
@@ -28,6 +29,9 @@
 #                       （约 834 MB，放在 <models>/whisper/）。
 #   --whisper-tiny      额外下载轻量模型 ggml-tiny.bin（约 75 MB），
 #                       便于快速离线 CI / 单元测试验证 Whisper 引擎。
+#   --ten-vad           额外下载官方 TEN-VAD 模型 ten-vad.onnx（约 324 KB），
+#                       放到 <models>/ten-vad.onnx。默认仍用 silero_vad.onnx；
+#                       启用需 WHISPR_VAD_BACKEND=ten 或 IPC 字段 "vad_backend":"ten"。
 #
 # Hugging Face 镜像：设置 HF_ENDPOINT（例如 https://hf-mirror.com）即走镜像；
 # 未设置时用官方 https://huggingface.co。
@@ -45,6 +49,8 @@ FORCE=0
 # whisper 模型选择：additive，可同时给两个（CI 只下载 tiny 即可）
 FETCH_WHISPER_LARGE=0
 FETCH_WHISPER_TINY=0
+# 可选 VAD 后端：TEN-VAD（--ten-vad）
+FETCH_TEN_VAD=0
 # V2 模型开关：--v2 一次性全选，也可单独指定
 FETCH_V2_DENOISER=0
 FETCH_V2_STREAMING=0
@@ -56,6 +62,7 @@ while [[ $# -gt 0 ]]; do
     --force|-f) FORCE=1; shift ;;
     --whisper)  FETCH_WHISPER_LARGE=1; shift ;;
     --whisper-tiny) FETCH_WHISPER_TINY=1; shift ;;
+    --ten-vad)  FETCH_TEN_VAD=1; shift ;;
     --v2)
       FETCH_V2_DENOISER=1; FETCH_V2_STREAMING=1; FETCH_V2_FIRERED=1
       FETCH_V2_PUNCT=1; FETCH_V2_SPEAKER=1
@@ -91,6 +98,9 @@ CACHE_DIR="${MODELS_DIR%/}/.cache"          # 避免 MODELS_DIR=/ 时拼出 //.c
 SILERO_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
 # 首次下载后记录的 SHA-256（上游重新打包时会变，届时人工核实并更新）
 SILERO_SHA="9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+# 可选 VAD：TEN-VAD（官方 Release，单文件 332 KB；与 Silero 同一套幂等下载/校验）
+TEN_VAD_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/ten-vad.onnx"
+TEN_VAD_SHA="718cb7eef47e3cf5ddbe7e967a7503f46b8b469c0706872f494dfa921b486206"
 
 SENSEVOICE_DIRNAME="sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09"
 SENSEVOICE_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${SENSEVOICE_DIRNAME}.tar.bz2"
@@ -194,6 +204,11 @@ download() {
 # ---------------------------------------------------------------- silero VAD
 fetch_silero() {
   download "${SILERO_URL}" "${MODELS_DIR}/silero_vad.onnx" "${SILERO_SHA}" "silero_vad.onnx"
+}
+
+# ---------------------------------------------------------------- ten-vad（可选）
+fetch_ten_vad() {
+  download "${TEN_VAD_URL}" "${MODELS_DIR}/ten-vad.onnx" "${TEN_VAD_SHA}" "ten-vad.onnx"
 }
 
 # ---------------------------------------------------------------- sense-voice
@@ -341,6 +356,7 @@ report() {
   log "模型文件路径："
   local f
   for f in "${MODELS_DIR}/silero_vad.onnx" \
+           "${MODELS_DIR}/ten-vad.onnx" \
            "${MODELS_DIR}/sense-voice/model.int8.onnx" \
            "${MODELS_DIR}/sense-voice/tokens.txt"; do
     if [[ -f "${f}" ]]; then
@@ -375,6 +391,9 @@ report() {
   echo
   log "可在配置中引用（whispr 默认即使用这些路径）："
   printf '  WHISPR_VAD_MODEL=%s\n'   "${MODELS_DIR}/silero_vad.onnx"
+  if [[ -f "${MODELS_DIR}/ten-vad.onnx" ]]; then
+    printf '  （可选 TEN-VAD：WHISPR_VAD_BACKEND=ten 或 IPC "vad_backend":"ten"）\n'
+  fi
   printf '  WHISPR_ASR_MODEL_DIR=%s\n' "${MODELS_DIR}/sense-voice"
   if [[ -f "${MODELS_DIR}/whisper/${WHISPER_TINY_FILE}" ]]; then
     printf '  WHISPR_WHISPER_MODEL=%s\n' "${MODELS_DIR}/whisper/${WHISPER_TINY_FILE}"
@@ -390,6 +409,7 @@ main() {
   fetch_silero
   fetch_sensevoice
   fetch_whisper
+  if [[ "${FETCH_TEN_VAD}" -eq 1 ]]; then fetch_ten_vad; fi
   fetch_v2
   report
   log "全部模型就绪 ${C_GREEN}✓${C_RESET}"
