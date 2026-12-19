@@ -135,6 +135,16 @@ typedef struct {
      */
     whispr_online_asr_t *online_preview;
     whispr_vad_t        *vad_cache;      /* 进程级复用 VAD，仅 unload/退出时销毁 */
+    /*
+     * V5-2a：vad_cache 创建时的参数快照。Silero 的 threshold / 静音时长 /
+     * 最长语音在实例内部固定，所以从听写（500 ms）切到会议（750 ms）
+     * 或反向切换时必须销毁重建，否则会残留上一场的切句参数。
+     */
+    float                vad_cache_threshold;
+    int                  vad_cache_min_silence_ms;
+    int                  vad_cache_min_speech_ms;
+    int                  vad_cache_max_speech_ms;
+    char                 vad_cache_model[WHISPR_PATH_MAX];
     whispr_denoiser_t   *denoiser_cache; /* 进程级复用 GTCRN，仅 unload/退出时销毁 */
     whispr_stream_t     *stream;    /* 每会话 */
     whispr_mic_t        *mic;       /* 每会话 */
@@ -880,6 +890,155 @@ static whispr_diarizer_t *session_ensure_diarizer(whispr_session_t *s)
                 "说话人识别降级为 mixer 双轨推断\n");
     }
     return s->diarizer;
+}
+
+/* ------------------------- V5-2a 会议对话级切句 ------------------------- */
+
+/* CAM++ 停顿谷换轮阈值：两侧声纹余弦 < 0.38 判为不同说话人 */
+#define WHISPR_TURN_SPLIT_COSINE 0.38f
+
+/* 会议对话切句画像（听写模式一律不适用，保证默认行为零偏移） */
+#define WHISPR_MEETING_VAD_THRESHOLD      0.38f
+#define WHISPR_MEETING_VAD_MIN_SILENCE_MS 750
+#define WHISPR_MEETING_VAD_MAX_SPEECH_MS  20000
+#define WHISPR_MEETING_SOFT_BREAK_MS      12000
+#define WHISPR_MEETING_SOFT_SILENCE_MS    320
+#define WHISPR_MEETING_TAIL_KEEP_MS       240
+
+/*
+ * 算出本次会话**真正生效**的 VAD 配置与切句 tuning。
+ *
+ * 只有 meeting_mode != WHISPR_MEETING_DICTATION 才套用会议对话切句画像：
+ *   vad_threshold 0.38（仅当配置仍是默认 0.50 时覆写）
+ *   vad_min_silence_ms 750 / vad_max_speech_ms 20000
+ *   soft_break 12000 / soft_silence 320 / tail_keep 240
+ * 听写模式（以及未传 meeting_mode 的 transcribe_file）两个出参保持原值 /
+ * 零值，因此 500 ms 静音、8 s / 200 ms 软切、12 s 硬上限、100 ms tail
+ * 与 V3/V4 逐字一致。
+ */
+static void session_resolve_cut_profile(const whispr_config_t *cfg,
+                                        whispr_vad_config_t *out_vad,
+                                        whispr_stream_tuning_t *out_tuning)
+{
+    if (out_vad != NULL) {
+        if (cfg != NULL) {
+            *out_vad = cfg->vad;
+        } else {
+            memset(out_vad, 0, sizeof(*out_vad));
+        }
+    }
+    if (out_tuning != NULL) {
+        /* 全零 = 沿用 streaming 内部默认（零初始化向后兼容） */
+        memset(out_tuning, 0, sizeof(*out_tuning));
+    }
+    if (cfg == NULL || cfg->meeting_mode == WHISPR_MEETING_DICTATION) {
+        return;
+    }
+    if (out_vad != NULL) {
+        if (out_vad->vad_threshold == 0.5f) {
+            out_vad->vad_threshold = WHISPR_MEETING_VAD_THRESHOLD;
+        }
+        out_vad->vad_min_silence_ms = WHISPR_MEETING_VAD_MIN_SILENCE_MS;
+        out_vad->vad_max_speech_ms  = WHISPR_MEETING_VAD_MAX_SPEECH_MS;
+    }
+    if (out_tuning != NULL) {
+        out_tuning->soft_break_ms   = WHISPR_MEETING_SOFT_BREAK_MS;
+        out_tuning->soft_silence_ms = WHISPR_MEETING_SOFT_SILENCE_MS;
+        out_tuning->tail_keep_ms    = WHISPR_MEETING_TAIL_KEEP_MS;
+    }
+}
+
+/*
+ * 拿到与 eff 参数一致的 VAD 实例（进程级缓存）。
+ * 关键：缓存里必须记录创建时的 (threshold, min_silence, min_speech,
+ * max_speech, model_path) 全量参数；与新会话的有效参数不一致就销毁重建，
+ * 避免从听写切到会议（或反向）时 Silero 残留上一场的切句参数。
+ */
+static whispr_vad_t *session_ensure_vad(whispr_session_t *s,
+                                        const whispr_vad_config_t *eff)
+{
+    if (s == NULL || eff == NULL) {
+        return NULL;
+    }
+    const char *model = s->cfg.vad_model_path;
+    if (model == NULL) {
+        model = "";
+    }
+    bool same = s->vad_cache != NULL
+                && s->vad_cache_threshold == eff->vad_threshold
+                && s->vad_cache_min_silence_ms == eff->vad_min_silence_ms
+                && s->vad_cache_min_speech_ms == eff->vad_min_speech_ms
+                && s->vad_cache_max_speech_ms == eff->vad_max_speech_ms
+                && strcmp(s->vad_cache_model, model) == 0;
+    if (!same) {
+        if (s->vad_cache != NULL) {
+            whispr_vad_destroy(s->vad_cache);
+            s->vad_cache = NULL;
+        }
+        s->vad_cache_threshold      = 0.0f;
+        s->vad_cache_min_silence_ms = 0;
+        s->vad_cache_min_speech_ms  = 0;
+        s->vad_cache_max_speech_ms  = 0;
+        s->vad_cache_model[0]       = '\0';
+
+        s->vad_cache = whispr_vad_create(eff, model, WHISPR_SAMPLE_RATE);
+        if (s->vad_cache == NULL) {
+            return NULL;
+        }
+        s->vad_cache_threshold      = eff->vad_threshold;
+        s->vad_cache_min_silence_ms = eff->vad_min_silence_ms;
+        s->vad_cache_min_speech_ms  = eff->vad_min_speech_ms;
+        s->vad_cache_max_speech_ms  = eff->vad_max_speech_ms;
+        snprintf(s->vad_cache_model, sizeof(s->vad_cache_model), "%s", model);
+        if (getenv("WHISPR_DEBUG") != NULL) {
+            fprintf(stderr,
+                    "whisper-core: vad rebuild thr=%.2f min_sil=%d min_speech=%d "
+                    "max_speech=%d\n",
+                    (double)eff->vad_threshold, eff->vad_min_silence_ms,
+                    eff->vad_min_speech_ms, eff->vad_max_speech_ms);
+        }
+    }
+    whispr_vad_clear(s->vad_cache);
+    return s->vad_cache;
+}
+
+/*
+ * 停顿谷换轮判定回调（挂给 streaming 的 turn splitter）。
+ * 纯声纹比较：compare_segments 只算余弦，不改任何会话簇/last_speaker，
+ * 所以可以在消费线程（定稿）与声纹线程（identify）之间安全并发。
+ */
+static bool session_turn_split_cb(void *ctx, const float *left_pcm,
+                                  size_t left_len, const float *right_pcm,
+                                  size_t right_len, int sample_rate)
+{
+    whispr_session_t *s = (whispr_session_t *)ctx;
+    if (s == NULL || s->diarizer == NULL || left_pcm == NULL
+        || right_pcm == NULL) {
+        return false;
+    }
+    float cosine = 1.0f;
+    if (whispr_diarizer_compare_segments(s->diarizer, left_pcm, left_len,
+                                         right_pcm, right_len, sample_rate,
+                                         &cosine) != WHISPR_OK) {
+        return false;   /* 抽不出有效声纹：保守地不拆轮 */
+    }
+    if (getenv("WHISPR_DEBUG") != NULL) {
+        fprintf(stderr, "whisper-core: turn split cmp cos=%.3f (thr %.2f)\n",
+                (double)cosine, (double)WHISPR_TURN_SPLIT_COSINE);
+    }
+    return cosine < WHISPR_TURN_SPLIT_COSINE;
+}
+
+/* 会议模式且声纹已就绪时挂上 CAM++ 停顿谷换轮拆分 */
+static void session_mount_turn_splitter(whispr_session_t *s, whispr_stream_t *stream)
+{
+    if (s == NULL || stream == NULL) {
+        return;
+    }
+    if (s->cfg.meeting_mode == WHISPR_MEETING_DICTATION || s->diarizer == NULL) {
+        return;
+    }
+    whispr_stream_set_turn_splitter(stream, session_turn_split_cb, s);
 }
 
 /* 进程退出时释放所有已加载的模型（空闲回收 / shutdown 共用） */
@@ -1889,25 +2048,33 @@ static whispr_error_t session_start(whispr_session_t *s, const whispr_ipc_reques
         return rc;
     }
 
-    /* VAD：进程级复用，每次使用前 clear 掉上一次的语音/静音状态 */
-    if (s->vad_cache == NULL) {
-        s->vad_cache = whispr_vad_create(&s->cfg.vad, s->cfg.vad_model_path,
-                                         WHISPR_SAMPLE_RATE);
-        if (s->vad_cache == NULL) {
-            *detail = "Silero VAD 加载失败（~/.whispr/models/silero_vad.onnx）";
-            return WHISPR_ERR_MODEL_LOAD;
-        }
+    /* VAD：进程级复用，每次使用前 clear 掉上一次的语音/静音状态。
+     * V5-2a：本次会话的有效 VAD 参数可能因会议场景而不同（滑动阈值 /
+     * 静音时长），与缓存创建时不一致就重建，避免参数残留。 */
+    whispr_vad_config_t vad_eff;
+    whispr_stream_tuning_t cut_tuning;
+    session_resolve_cut_profile(&s->cfg, &vad_eff, &cut_tuning);
+    if (session_ensure_vad(s, &vad_eff) == NULL) {
+        *detail = "Silero VAD 加载失败（~/.whispr/models/silero_vad.onnx）";
+        return WHISPR_ERR_MODEL_LOAD;
     }
-    whispr_vad_clear(s->vad_cache);
 
     whispr_vad_iface_t iface = whispr_vad_iface(s->vad_cache);
-    s->stream = whispr_stream_create(s->asr, &iface, &s->cfg.vad);
+    s->stream = whispr_stream_create(s->asr, &iface, &vad_eff);
     if (s->stream == NULL) {
         session_teardown_audio(s);
         *detail = "滑窗调度器初始化失败（内存不足？）";
         return WHISPR_ERR_OOM;
     }
+    /* 会议模式：对话级切句画像（12 s / 320 ms 软切、240 ms tail）。
+     * 听写模式**不调** set_tuning：保持 whispr_stream_create 的默认值
+     * （8 s / 200 ms / 100 ms tail）与 Local Agreement 配置逐字不变。 */
+    if (s->cfg.meeting_mode != WHISPR_MEETING_DICTATION) {
+        whispr_stream_set_tuning(s->stream, &cut_tuning);
+    }
     whispr_stream_set_event_fn(s->stream, on_stream_event, s);
+    /* 会议模式 + CAM++ 就绪：句内停顿谷说话人换轮拆分子回调 */
+    session_mount_turn_splitter(s, s->stream);
     /* 本次会话生效的远场开关同步给滑窗调度器（VAD 预增益 + 句末均衡） */
     whispr_stream_set_farfield_agc(s->stream, s->farfield_active);
     if (s->cfg.engine == WHISPR_ENGINE_FIRERED && s->cfg.streaming_preview) {
@@ -2403,6 +2570,26 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
 
     apply_start_options(s, req);
 
+    /*
+     * V5-2a：transcribe_file 可选的 "meeting_mode"。
+     * 只认 "dictation" | "offline" | "online"；**未传时硬默认为 dictation**，
+     * 因此全部既有调用方（包括 gate-v4-farfield.sh / silence30）行为零偏移。
+     * 传 "offline"/"online" 时启用会议对话切句画像 + CAM++ 停顿谷拆轮。
+     */
+    s->cfg.meeting_mode = WHISPR_MEETING_DICTATION;
+    {
+        const char *mm = whispr_ipc_request_str_field(req, "meeting_mode");
+        if (mm != NULL) {
+            if (strcmp(mm, "offline") == 0) {
+                s->cfg.meeting_mode = WHISPR_MEETING_OFFLINE;
+            } else if (strcmp(mm, "online") == 0) {
+                s->cfg.meeting_mode = WHISPR_MEETING_ONLINE;
+            } else {
+                s->cfg.meeting_mode = WHISPR_MEETING_DICTATION;
+            }
+        }
+    }
+
     /* ==================================================================
      * 从这一行起，**任何失败都必须走 fail_tf 统一出口**。
      *
@@ -2439,25 +2626,32 @@ static whispr_ipc_reply_t cmd_transcribe_file(whispr_ipc_server_t *srv,
     }
     TF_MARK("asr_init");
 
-    if (s->vad_cache == NULL) {
-        s->vad_cache = whispr_vad_create(&s->cfg.vad, s->cfg.vad_model_path,
-                                         WHISPR_SAMPLE_RATE);
-        if (s->vad_cache == NULL) {
-            fail_rc   = WHISPR_ERR_MODEL_LOAD;
-            fail_hint = "Silero VAD 加载失败（~/.whispr/models/silero_vad.onnx）";
-            goto fail_tf;
-        }
+    /* VAD：本次会话的有效参数（会议画像会改 750 ms / 20000 ms）。
+     * 与缓存创建时不一致时由 session_ensure_vad 销毁重建。 */
+    whispr_vad_config_t vad_eff;
+    whispr_stream_tuning_t cut_tuning;
+    session_resolve_cut_profile(&s->cfg, &vad_eff, &cut_tuning);
+    if (session_ensure_vad(s, &vad_eff) == NULL) {
+        fail_rc   = WHISPR_ERR_MODEL_LOAD;
+        fail_hint = "Silero VAD 加载失败（~/.whispr/models/silero_vad.onnx）";
+        goto fail_tf;
     }
-    whispr_vad_clear(s->vad_cache);
     whispr_vad_iface_t iface = whispr_vad_iface(s->vad_cache);
     TF_MARK("vad_init");
 
-    stream = whispr_stream_create(s->asr, &iface, &s->cfg.vad);
+    stream = whispr_stream_create(s->asr, &iface, &vad_eff);
     if (stream == NULL) {
         fail_rc = WHISPR_ERR_OOM;
         goto fail_tf;
     }
+    /* 会议切句画像：只在 offline / online 会议模式下覆盖 tuning，
+     * 未传 meeting_mode（dictation）时保持 create 的默认切句参数。 */
+    if (s->cfg.meeting_mode != WHISPR_MEETING_DICTATION) {
+        whispr_stream_set_tuning(stream, &cut_tuning);
+    }
     whispr_stream_set_event_fn(stream, on_stream_event, s);
+    /* 会议模式 + CAM++ 就绪：句内停顿谷说话人换轮拆分子回调 */
+    session_mount_turn_splitter(s, stream);
     /* transcribe_file 明确 defer_partial=true，只需要高精度句末定稿；
      * 不挂真流式预览器，避免离线转写时白跑一遍流式增量解码。 */
     session_enable_denoiser(s, stream);

@@ -44,6 +44,27 @@ static double stream_now_sec(void)
         }                                                                       \
     } while (0)
 
+/*
+ * V5-2a：句内停顿谷（候选换轮切分点）。
+ * [start_utt, end_utt] 是相对“当前句起点 s->utt_start”的样点偏移；
+ * voiced_before 是谷开始时本句**净语音**样点累计（不含 pre-roll、不含静音），
+ * 拆轮资格必须按净语音而非墙钟时长判定（否则 800 ms pre-roll 与句内
+ * 多次静音会让单侧真实语音不足 1.6 s 也被当成换轮点）。
+ * 只有持续 >= 240 ms 且已经回到语音的谷才会被记入固定数组（最多 8 个），
+ * 因此热路径零堆分配。
+ */
+typedef struct {
+    size_t start_utt;
+    size_t end_utt;
+    size_t voiced_before;   /* 谷开始时刻的 s->utt_voiced_samples 快照 */
+} stream_valley_t;
+
+#define WHISPR_STREAM_MAX_VALLEYS 8
+/* 句内停顿谷的最短持续时间：短于此的只是字间/音节间隙，不是说话人换轮点 */
+#define WHISPR_STREAM_VALLEY_MIN_MS 240
+/* 谷两侧净语音下限：太短的一半无法可靠提取 CAM++ 声纹 */
+#define WHISPR_STREAM_SPLIT_MIN_SIDE_MS 1600
+
 struct whispr_stream {
     whispr_asr_engine_t *asr;
     whispr_vad_iface_t   vad;
@@ -100,10 +121,17 @@ struct whispr_stream {
     size_t min_partial_samples;
     size_t head_pad_samples;    /* 句首静音垫（常驻在 utt[0..head_pad)） */
     size_t tail_keep_samples;   /* final 时额外带给 ASR 的句尾余量 */
+    /* V5-2a：会议对话切句画像（默认值与旧宏完全一致，保证零偏移） */
+    size_t soft_break_samples;  /* 满该时长后收紧静音阈值，默认 8 s */
+    size_t soft_silence_samples;/* 收紧后的静音阈值，默认 200 ms */
+    size_t valley_min_samples;  /* 候选停顿谷的最短长度，默认 240 ms */
 
     float   *utt;           /* [静音垫][当前句音频]，真实样点从 utt+head_pad 开始 */
     size_t   utt_len;
     size_t   utt_cap;
+    /* V5-2a：本句累计**净语音**样点数（只累加 VAD 判定为语音的块，
+     * 不含 pre-roll 与句内/句末静音），用于停顿谷换轮的严格资格判定。 */
+    size_t   utt_voiced_samples;
     uint64_t utt_start;
     uint64_t cum;
 
@@ -115,6 +143,18 @@ struct whispr_stream {
     uint64_t next_id;
     uint64_t seq;
     int64_t  last_end_ms;
+
+    /* ---- V5-2a：句内停顿谷 + 说话人换轮拆分 ---- */
+    stream_valley_t valleys[WHISPR_STREAM_MAX_VALLEYS];
+    size_t          valley_count;
+    bool            valley_active;      /* 正在计时的静音区间 */
+    size_t          valley_start_utt;   /* 相对 utt_start 的样点偏移 */
+    size_t          valley_end_utt;
+    size_t          valley_voiced_before;/* 谷开始时刻的净语音量快照 */
+    whispr_stream_turn_split_fn turn_split_fn;  /* NULL = 不拆轮（默认） */
+    void                       *turn_split_ctx;
+    float                      *split_buf;      /* 拆轮时两半段的复用缓冲 */
+    size_t                      split_cap;
 
     /* 互斥：feed（消费线程）与 flush/reset（事件线程）互斥，
      * 保证句缓冲的 realloc/读写和不可重入的 sherpa recognizer 不被并发访问。
@@ -235,6 +275,11 @@ whispr_stream_t *whispr_stream_create(whispr_asr_engine_t *asr,
     s->min_partial_samples     = ms_to_samples(400, s->sample_rate);
     s->head_pad_samples        = ms_to_samples(WHISPR_STREAM_ASR_HEAD_PAD_MS, s->sample_rate);
     s->tail_keep_samples       = ms_to_samples(WHISPR_STREAM_ASR_TAIL_MS, s->sample_rate);
+    /* V5-2a：默认软断句画像与旧宏逐字相同（8 s / 200 ms），
+     * whispr_stream_set_tuning 可在创建后覆盖为会议对话切句画像。 */
+    s->soft_break_samples      = ms_to_samples(WHISPR_STREAM_SOFT_BREAK_MS, s->sample_rate);
+    s->soft_silence_samples    = ms_to_samples(WHISPR_STREAM_SOFT_SILENCE_MS, s->sample_rate);
+    s->valley_min_samples      = ms_to_samples(WHISPR_STREAM_VALLEY_MIN_MS, s->sample_rate);
 
     /* 预分配：[句首静音垫] + 最长一句 + pre-roll + 一个 VAD 窗口的余量。
      * 此后热路径零分配（静音垫区域永远保持全零，不需要每次重填）。 */
@@ -294,6 +339,9 @@ void whispr_stream_destroy(whispr_stream_t *s)
     free(s->asr_norm_buf);
     s->asr_norm_buf = NULL;
     s->asr_norm_cap = 0;
+    free(s->split_buf);
+    s->split_buf = NULL;
+    s->split_cap = 0;
     free(s->utt);
     if (s->lock_inited) {
         pthread_mutex_destroy(&s->lock);
@@ -344,14 +392,29 @@ void whispr_stream_set_tuning(whispr_stream_t *s, const whispr_stream_tuning_t *
     if (tuning->window_step_ms > 0) {
         s->window_step_samples = ms_to_samples(tuning->window_step_ms, s->sample_rate);
     }
+    /* V5-2a：会议对话切句画像（0 = 保持默认，零初始化向后兼容） */
+    if (tuning->soft_break_ms > 0) {
+        s->soft_break_samples = ms_to_samples(tuning->soft_break_ms, s->sample_rate);
+    }
+    if (tuning->soft_silence_ms > 0) {
+        s->soft_silence_samples = ms_to_samples(tuning->soft_silence_ms, s->sample_rate);
+    }
+    if (tuning->tail_keep_ms > 0) {
+        s->tail_keep_samples = ms_to_samples(tuning->tail_keep_ms, s->sample_rate);
+    }
     if (s->la != NULL) {
         /* 单测/调参用：重建一份 Local Agreement 配置（此前已提交的前缀丢掉） */
         whispr_la_config_t lcfg;
         memset(&lcfg, 0, sizeof(lcfg));
         lcfg.holdback_ms = tuning->la_holdback_ms > 0 ? tuning->la_holdback_ms : 400;
-        lcfg.cjk_holdback_units = tuning->la_cjk_holdback_units >= 0
+        /*
+         * streaming.h 契约：`la_cjk_holdback_units == 0`（以及任何非正值）
+         * 都表示“未设置”，必须退回默认 2 个中文单元。会议模式传的是
+         * 零初始化 tuning，绝不能把 Whisper 中文 LA 退回误清零。
+         */
+        lcfg.cjk_holdback_units = tuning->la_cjk_holdback_units > 0
                                       ? tuning->la_cjk_holdback_units
-                                      : 2;
+                                      : -1;   /* -1 = whispr_la_create 内部默认 2 */
         whispr_la_destroy(&s->la);
         s->la = whispr_la_create(&lcfg);
     }
@@ -360,6 +423,19 @@ void whispr_stream_set_tuning(whispr_stream_t *s, const whispr_stream_tuning_t *
 bool whispr_stream_uses_sliding_window(const whispr_stream_t *s)
 {
     return s != NULL && s->sliding_window;
+}
+
+void whispr_stream_set_turn_splitter(whispr_stream_t *s,
+                                     whispr_stream_turn_split_fn fn,
+                                     void *ctx)
+{
+    if (s == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&s->lock);
+    s->turn_split_fn  = fn;
+    s->turn_split_ctx = fn != NULL ? ctx : NULL;
+    pthread_mutex_unlock(&s->lock);
 }
 
 whispr_error_t whispr_stream_enable_denoiser(whispr_stream_t *s, const char *model_path)
@@ -480,6 +556,38 @@ static void stream_trim_to_preroll(whispr_stream_t *s)
     s->utt_len = s->pre_roll_samples;
 }
 
+/* V5-2a：记下一个已结束的停顿谷（固定数组，零分配）。
+ * voiced_before 是谷开始时刻的**净语音**快照（本句累计，不含 pre-roll/静音）。
+ * 数组已满时覆盖现有的最窄谷（保留最宽/最深的谷，它们才可能是轮次边界）。 */
+static void stream_record_valley(whispr_stream_t *s, size_t start_utt, size_t end_utt,
+                                 size_t voiced_before)
+{
+    if (s == NULL || end_utt <= start_utt) {
+        return;
+    }
+    if (s->valley_count < WHISPR_STREAM_MAX_VALLEYS) {
+        s->valleys[s->valley_count].start_utt     = start_utt;
+        s->valleys[s->valley_count].end_utt       = end_utt;
+        s->valleys[s->valley_count].voiced_before = voiced_before;
+        s->valley_count++;
+        return;
+    }
+    size_t narrow   = 0;
+    size_t narrow_w = s->valleys[0].end_utt - s->valleys[0].start_utt;
+    for (size_t i = 1; i < s->valley_count; i++) {
+        size_t w = s->valleys[i].end_utt - s->valleys[i].start_utt;
+        if (w < narrow_w) {
+            narrow_w = w;
+            narrow   = i;
+        }
+    }
+    if ((end_utt - start_utt) > narrow_w) {
+        s->valleys[narrow].start_utt     = start_utt;
+        s->valleys[narrow].end_utt       = end_utt;
+        s->valleys[narrow].voiced_before = voiced_before;
+    }
+}
+
 static void stream_reset_utterance(whispr_stream_t *s)
 {
     s->in_speech        = false;
@@ -490,6 +598,13 @@ static void stream_reset_utterance(whispr_stream_t *s)
     s->last_decode_cum  = 0;
     s->last_preview_emit_cum = 0;
     s->last_preview_text[0]  = '\0';
+    /* V5-2a：句内停顿谷表与净语音累计一起清零 */
+    s->valley_count         = 0;
+    s->valley_active        = false;
+    s->valley_start_utt     = 0;
+    s->valley_end_utt       = 0;
+    s->valley_voiced_before = 0;
+    s->utt_voiced_samples   = 0;
     if (s->online_preview != NULL) {
         whispr_online_asr_reset(s->online_preview);
     }
@@ -547,19 +662,22 @@ static void stream_emit(whispr_stream_t *s, whispr_stream_kind_t kind,
 
 /* 定义在文件下方（缓冲管理段）；提前声明因为 stream_run_asr 要用 */
 static bool stream_reserve_norm(whispr_stream_t *s, size_t need);
+static bool stream_reserve_split(whispr_stream_t *s, size_t need);
 
 /*
  * 跑一次 ASR。
+ *   audio          完整送入模型的缓冲区（含 [0..head_pad) 的静止垫）
  *   voiced_samples 真正属于这句话的样点数（决定 end_ms）
  *   audio_samples  实际送进模型的样点数（= 静音垫 + voiced + 句尾余量）
  * 时间戳只用 voiced_samples 推导，静音垫不会污染 start/end。
  *
- * 引擎返回的文本一定会再过一遍 whispr_suppress_hallucinations：
- * 静音片尾幻觉、异常复读、重复标点都在这里被清掉；清完为空就当没说话。
+ * audio 既可以是常驻的 s->utt，也可以是拆轮路径的临时复用缓冲；两种情况
+ * 都**只读**该缓冲、结果写进独立的 s->asr_norm_buf，绝不改动入参。
  */
-static whispr_error_t stream_run_asr(whispr_stream_t *s,
-                                     size_t voiced_samples, size_t audio_samples,
-                                     uint64_t start_abs, whispr_stream_kind_t kind)
+static whispr_error_t stream_run_asr_buf(whispr_stream_t *s, const float *audio,
+                                         size_t voiced_samples, size_t audio_samples,
+                                         uint64_t start_abs,
+                                         whispr_stream_kind_t kind)
 {
     whispr_asr_result_t res;
     whispr_asr_result_init(&res);
@@ -568,12 +686,12 @@ static whispr_error_t stream_run_asr(whispr_stream_t *s,
      * Stage-B（仅句末定稿且远场开关打开）：对整句跑 150 ms × 11 抽头对称
      * 高斯窗动态音量均衡。
      *
-     * 关键不变量：s->utt 永远保持原始洁净内容（已录 WAV / 声纹回放 / 离线
+     * 关键不变量：入参音频永远保持原始洁净内容（已录 WAV / 声纹回放 / 离线
      * 重转写都靠它），均衡结果写进独立的 s->asr_norm_buf；句首 ASR 静音垫
      * 区域保持 0.0f，只均衡真实语音段。均衡后的缓冲同时作为 FINAL 事件的
      * audio_samples，让 CAM++ 拿到与 ASR 完全一致的清晰远场人声。
      */
-    const float *asr_audio = s->utt;
+    const float *asr_audio = audio;
     if (kind == WHISPR_STREAM_FINAL
         && atomic_load_explicit(&s->farfield_agc, memory_order_acquire)
         && audio_samples > s->head_pad_samples) {
@@ -583,13 +701,15 @@ static whispr_error_t stream_run_asr(whispr_stream_t *s,
                 memset(dst, 0, s->head_pad_samples * sizeof(float));
             }
             (void)whispr_farfield_normalize_utterance_ex(
-                s->utt + s->head_pad_samples, dst + s->head_pad_samples,
+                audio + s->head_pad_samples, dst + s->head_pad_samples,
                 audio_samples - s->head_pad_samples, s->sample_rate,
                 stream_noise_floor(s));
             asr_audio = dst;
         }
     }
 
+    /* 引擎返回的文本一定会再过一遍 whispr_suppress_hallucinations：
+     * 静音片尾幻觉、异常复读、重复标点都在这里被清掉；清完为空就当没说话。 */
     whispr_error_t rc = s->asr->transcribe(s->asr, asr_audio, audio_samples,
                                            s->sample_rate, &res);
 
@@ -624,6 +744,15 @@ static whispr_error_t stream_run_asr(whispr_stream_t *s,
         s->asr->free_result(s->asr, &res);
     }
     return rc == WHISPR_OK ? WHISPR_OK : (kind == WHISPR_STREAM_FINAL ? rc : WHISPR_OK);
+}
+
+/* 常规路径：直接以常驻句缓冲 s->utt 作为 ASR 输入 */
+static whispr_error_t stream_run_asr(whispr_stream_t *s,
+                                     size_t voiced_samples, size_t audio_samples,
+                                     uint64_t start_abs, whispr_stream_kind_t kind)
+{
+    return stream_run_asr_buf(s, s->utt, voiced_samples, audio_samples,
+                              start_abs, kind);
 }
 
 /*
@@ -702,6 +831,148 @@ static whispr_error_t stream_run_window_decode(whispr_stream_t *s)
 }
 
 /*
+ * V5-2a：在候选停顿谷中找一个真正的说话人换轮点。
+ *
+ * 资格判定严格按**净语音**（不是墙钟时长）：谷开始前本句已检出 >= 1.6 s
+ * 净语音，且谷结束后本句又新增 >= 1.6 s 净语音（voiced_before 与
+ * s->utt_voiced_samples - voiced_before 两侧均 >= min_side_samples）。
+ * 这样 800 ms pre-roll、句内多次静音、句尾静音都不会把“实际只说了一秒多”
+ * 的一侧误当成可靠声纹样本。
+ * 候选按谷宽从宽到窄，最多尝试前 2 个；任一次 turn_split_fn 返回 true
+ * （确认不同说话人）就返回 true 并写出拆点（两半交界处的样点偏移）
+ * 与谷尾（给第一半段做句尾余量的上限）。
+ * 全部返回 false（同一人呼吸停顿）时返回 false，调用方照常整句定稿。
+ */
+static bool stream_find_turn_split(whispr_stream_t *s, size_t n,
+                                   size_t *out_split, size_t *out_valley_end)
+{
+    if (s->turn_split_fn == NULL || s->valley_count == 0
+        || out_split == NULL || out_valley_end == NULL) {
+        return false;
+    }
+    const size_t min_side = ms_to_samples(WHISPR_STREAM_SPLIT_MIN_SIDE_MS,
+                                          s->sample_rate);
+
+    size_t best[2] = { SIZE_MAX, SIZE_MAX };
+    size_t best_w[2] = { 0, 0 };
+    for (size_t i = 0; i < s->valley_count; i++) {
+        size_t vs = s->valleys[i].start_utt;
+        size_t ve = s->valleys[i].end_utt;
+        if (ve > n || vs >= ve) {
+            continue;               /* 超出有效语音区间（含句末静音） */
+        }
+        size_t mid = vs + (ve - vs) / 2;
+        if (mid == 0 || mid >= n) {
+            continue;               /* 拆点越界保护 */
+        }
+        /* 严格侧依净语音：pre-roll / 句内静音 / 句尾静音都不算 */
+        size_t before = s->valleys[i].voiced_before;
+        if (before < min_side) {
+            continue;               /* 左侧真实语音不足 1.6 s */
+        }
+        size_t after = s->utt_voiced_samples > before
+                           ? s->utt_voiced_samples - before : 0;
+        if (after < min_side) {
+            continue;               /* 右侧真实语音不足 1.6 s */
+        }
+        size_t w = ve - vs;
+        if (w > best_w[0]) {
+            best_w[1] = best_w[0];
+            best[1]   = best[0];
+            best_w[0] = w;
+            best[0]   = i;
+        } else if (w > best_w[1]) {
+            best_w[1] = w;
+            best[1]   = i;
+        }
+    }
+
+    const float *base = s->utt + s->head_pad_samples;
+    for (int k = 0; k < 2; k++) {
+        if (best[k] == SIZE_MAX) {
+            continue;
+        }
+        size_t vs = s->valleys[best[k]].start_utt;
+        size_t ve = s->valleys[best[k]].end_utt;
+        size_t mid = vs + (ve - vs) / 2;
+        bool split = s->turn_split_fn(s->turn_split_ctx, base, mid,
+                                      base + mid, n - mid, s->sample_rate);
+        if (split) {
+            STREAM_DEBUG("turn split: valley=[%zu,%zu] split=%zu n=%zu",
+                         vs, ve, mid, n);
+            *out_split      = mid;
+            *out_valley_end = ve;
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * V5-2a：把当前句在 split_off 处拆成两半段，依次独立跑 ASR 定稿。
+ *
+ * 送 ASR 的两半段先拷进独立的复用缓冲 s->split_buf（各自重新铺 head_pad
+ * 静音垫），**绝不改动 s->utt**；每半段都享有：
+ *   - 自己的句首静音垫（head_pad）与句尾余量（tail_keep）；
+ *   - 独立的 Stage-B 远场均衡（若开启）；
+ *   - 独立的准确 [start_abs, end_abs] 时间戳；
+ *   - 独立的 final 事件 audio_samples（供上层 CAM++ 各自归属说话人）。
+ */
+static whispr_error_t stream_finalize_split(whispr_stream_t *s, size_t n,
+                                            size_t split_off, size_t valley_end)
+{
+    size_t tail = s->utt_len > n ? s->utt_len - n : 0;
+    if (tail > s->tail_keep_samples) {
+        tail = s->tail_keep_samples;
+    }
+    if (split_off == 0 || split_off >= n
+        || !stream_reserve_split(s, s->head_pad_samples + s->utt_len)) {
+        /* 缓冲区扩容失败：退回整句定稿（不丢音频，只是不拆轮） */
+        return stream_run_asr(s, n, s->head_pad_samples + n + tail,
+                              s->utt_start, WHISPR_STREAM_FINAL);
+    }
+
+    const float *src = s->utt + s->head_pad_samples;
+    if (s->head_pad_samples > 0) {
+        memset(s->split_buf, 0, s->head_pad_samples * sizeof(float));
+    }
+
+    /* ---- 第一半段：[utt_start, utt_start + split_off) ----
+     * 句尾余量只取谷剩下的静音（不越到下一位说话人的起音），最多 tail_keep */
+    size_t left_voiced = split_off;
+    size_t left_tail   = valley_end > split_off ? valley_end - split_off : 0;
+    if (left_tail > s->tail_keep_samples) {
+        left_tail = s->tail_keep_samples;
+    }
+    if (split_off + left_tail > s->utt_len) {
+        left_tail = s->utt_len - split_off;
+    }
+    size_t left_audio = split_off + left_tail;
+    memcpy(s->split_buf + s->head_pad_samples, src, left_audio * sizeof(float));
+    whispr_error_t rc = stream_run_asr_buf(s, s->split_buf, left_voiced,
+                                           s->head_pad_samples + left_audio,
+                                           s->utt_start, WHISPR_STREAM_FINAL);
+
+    /* ---- 第二半段：[utt_start + split_off, end_abs) ---- */
+    if (s->head_pad_samples > 0) {
+        memset(s->split_buf, 0, s->head_pad_samples * sizeof(float));
+    }
+    size_t right_voiced = n - split_off;
+    size_t right_avail  = s->utt_len - split_off;
+    size_t right_audio  = right_voiced + tail;
+    if (right_audio > right_avail) {
+        right_audio = right_avail;
+    }
+    memcpy(s->split_buf + s->head_pad_samples, src + split_off,
+           right_audio * sizeof(float));
+    whispr_error_t rc2 = stream_run_asr_buf(s, s->split_buf, right_voiced,
+                                            s->head_pad_samples + right_audio,
+                                            s->utt_start + split_off,
+                                            WHISPR_STREAM_FINAL);
+    return rc != WHISPR_OK ? rc : rc2;
+}
+
+/*
  * 收尾当前句：end_abs 是“有效语音结束”的绝对样点位置（不含尾部静音）。
  */
 static whispr_error_t stream_finalize(whispr_stream_t *s, uint64_t end_abs)
@@ -715,13 +986,20 @@ static whispr_error_t stream_finalize(whispr_stream_t *s, uint64_t end_abs)
 
     whispr_error_t rc = WHISPR_OK;
     if (n >= s->min_speech_samples && n > 0) {
-        /* 句尾再带 100 ms 真实缓冲（多半是静音），防止最后一个字的韵尾被切 */
-        size_t tail = s->utt_len > n ? s->utt_len - n : 0;
-        if (tail > s->tail_keep_samples) {
-            tail = s->tail_keep_samples;
+        size_t split_off = 0;
+        size_t valley_end = 0;
+        if (stream_find_turn_split(s, n, &split_off, &valley_end)) {
+            /* 确认不同说话人换轮：在谷底中点一分为二，各自独立定稿 */
+            rc = stream_finalize_split(s, n, split_off, valley_end);
+        } else {
+            /* 句尾再带 100 ms 真实缓冲（多半是静音），防止最后一个字的韵尾被切 */
+            size_t tail = s->utt_len > n ? s->utt_len - n : 0;
+            if (tail > s->tail_keep_samples) {
+                tail = s->tail_keep_samples;
+            }
+            rc = stream_run_asr(s, n, s->head_pad_samples + n + tail, s->utt_start,
+                                WHISPR_STREAM_FINAL);
         }
-        rc = stream_run_asr(s, n, s->head_pad_samples + n + tail, s->utt_start,
-                            WHISPR_STREAM_FINAL);
     } else {
         s->next_id++;   /* 太短，按噪声丢弃，但段 id 继续走 */
     }
@@ -746,12 +1024,10 @@ static whispr_error_t stream_maybe_emit(whispr_stream_t *s, bool defer_partial)
 
     uint64_t speech_dur = s->cum - s->utt_start;
     size_t silence_threshold = s->min_silence_samples;
-    if (speech_dur >= (uint64_t)ms_to_samples(WHISPR_STREAM_SOFT_BREAK_MS, s->sample_rate)
-        && silence_threshold > (size_t)ms_to_samples(WHISPR_STREAM_SOFT_SILENCE_MS,
-                                                      s->sample_rate)) {
-        /* 8 秒以后的长句把静音阈值收紧到 200 ms，遇到短暂停就软断句 */
-        silence_threshold = (size_t)ms_to_samples(WHISPR_STREAM_SOFT_SILENCE_MS,
-                                                   s->sample_rate);
+    if (speech_dur >= (uint64_t)s->soft_break_samples
+        && silence_threshold > s->soft_silence_samples) {
+        /* 软断句（听写默认 8 s 后收紧到 200 ms；会议画像 12 s / 320 ms） */
+        silence_threshold = s->soft_silence_samples;
     }
     if (silence_threshold > 0 && silence >= silence_threshold) {
         return stream_finalize(s, voiced_end);
@@ -853,6 +1129,25 @@ static bool stream_reserve_norm(whispr_stream_t *s, size_t need)
     }
     s->asr_norm_buf = grown;
     s->asr_norm_cap = cap;
+    return true;
+}
+
+/* V5-2a 拆轮缓冲：两半段各自的 [head_pad][纯段][尾余量] 拷贝目标，扩容后复用。 */
+static bool stream_reserve_split(whispr_stream_t *s, size_t need)
+{
+    if (need <= s->split_cap) {
+        return true;
+    }
+    size_t cap = s->split_cap != 0 ? s->split_cap : 4096;
+    while (cap < need) {
+        cap *= 2;
+    }
+    float *grown = (float *)realloc(s->split_buf, cap * sizeof(float));
+    if (grown == NULL) {
+        return false;
+    }
+    s->split_buf = grown;
+    s->split_cap = cap;
     return true;
 }
 
@@ -971,6 +1266,40 @@ static whispr_error_t stream_feed_side_locked(whispr_stream_t *s,
         } else if (!s->in_speech) {
             stream_trim_to_preroll(s);
             s->utt_start = s->cum - s->utt_len;
+        }
+
+        /*
+         * V5-2a：句内停顿谷追踪（零堆分配：固定 8 项数组）+ 净语音累计。
+         * 只关心“已经开口之后又重新陷入静音、随后又回到语音”的完整谷；
+         * 谷的两端都是相对当前句起点 s->utt_start 的样点偏移。
+         * 句末静音（定稿前的尾静音）永远不会被记为候选谷。
+         * 本块的 take 尚未计入 utt_voiced_samples，所以这里的快照正好是
+         * 谷开始时刻的净语音量（pre-roll 与静音不算）。
+         */
+        if (s->in_speech) {
+            size_t off_prev = (size_t)(s->cum - take - s->utt_start);
+            size_t off_now  = (size_t)(s->cum - s->utt_start);
+            if (!detected) {
+                if (!s->valley_active) {
+                    s->valley_active    = true;
+                    s->valley_start_utt = off_prev;
+                    s->valley_voiced_before = s->utt_voiced_samples;
+                }
+                s->valley_end_utt = off_now;
+            } else if (s->valley_active) {
+                s->valley_active = false;
+                if (s->valley_end_utt > s->valley_start_utt
+                    && (s->valley_end_utt - s->valley_start_utt)
+                           >= s->valley_min_samples) {
+                    stream_record_valley(s, s->valley_start_utt,
+                                         s->valley_end_utt,
+                                         s->valley_voiced_before);
+                }
+            }
+        }
+        /* 净语音累计：只有 VAD 判定为语音的块才算（不含 pre-roll/静音） */
+        if (s->in_speech && detected) {
+            s->utt_voiced_samples += take;
         }
 
         /* 真流式预览：语音中音频块直接增量喂给 online_preview，文本有变化

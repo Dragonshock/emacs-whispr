@@ -84,6 +84,24 @@ whispr_error_t whispr_diarizer_identify(whispr_diarizer_t *d,
                                         char *out_label, size_t out_cap);
 
 /*
+ * 纯声纹比较（V5-2a 停顿谷换轮切分用）：只对两段音频各提取一次 192 维
+ * L2 归一化嵌入并计算余弦相似度，**绝不修改任何会话簇 / 计数 /
+ * last_speaker**（不调用 identify，也不建簇）。线程安全：内部持同一把 mutex，
+ * 因此可以在消费线程（streaming 定稿）与声纹线程（identify）之间并发调用。
+ *   seg_a,n_a / seg_b,n_b  16 kHz mono float32 原始 PCM（借用，不接管）
+ *   sample_rate            必须为 WHISPR_SAMPLE_RATE (16000)
+ *   out_cosine             成功时写 [-1.0f, 1.0f] 的余弦相似度
+ * 参数非法（NULL / 采样率不符 / 任一段 < 0.4 s 即 < 6400 样点）返回
+ * WHISPR_ERR_INVALID_ARG；某段未能抽出有效声纹返回 WHISPR_ERR_ENGINE；
+ * 成功返回 WHISPR_OK。所有 sherpa stream / embedding 严格成对释放。
+ */
+whispr_error_t whispr_diarizer_compare_segments(whispr_diarizer_t *d,
+                                               const float *seg_a, size_t n_a,
+                                               const float *seg_b, size_t n_b,
+                                               int sample_rate,
+                                               float *out_cosine);
+
+/*
  * 把匹配 old_label（簇 id 或当前 label）的簇重命名成 new_label。
  * new_label 必须非空、长度合法且不含路径分隔符/控制字符/".."。
  * 同步更新 last_speaker（若其指向被改名的簇）。

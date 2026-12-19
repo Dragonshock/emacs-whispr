@@ -131,7 +131,13 @@ typedef struct {
     /* ---- 以下只对 sliding_window 引擎（whisper）生效 ---- */
     int window_step_ms;         /* 滑窗步长，0 = 1250（1.25 s） */
     int la_holdback_ms;         /* Local Agreement 尾部禁提交距离，0 = 400 */
-    int la_cjk_holdback_units;  /* 中文尾部额外退回的单元数，0（=未设置）表示 2 */
+    int la_cjk_holdback_units;  /* 中文尾部额外退回的单元数，<=0（=未设置）表示 2；
+                                 * 绝不能靠传 0 关掉中文退回（会议零初始化 tuning 会误清零） */
+
+    /* ---- V5-2a：会议对话级切句画像（0 = 沿用原默认值，零初始化向后兼容） ---- */
+    int soft_break_ms;          /* 0 = WHISPR_STREAM_SOFT_BREAK_MS (8000) */
+    int soft_silence_ms;        /* 0 = WHISPR_STREAM_SOFT_SILENCE_MS (200) */
+    int tail_keep_ms;           /* 0 = WHISPR_STREAM_ASR_TAIL_MS (100) */
 } whispr_stream_tuning_t;
 
 /*
@@ -163,6 +169,31 @@ void whispr_stream_set_event_fn(whispr_stream_t *s, whispr_stream_event_fn fn, v
 
 /* 只在开始喂音频之前调用 */
 void whispr_stream_set_tuning(whispr_stream_t *s, const whispr_stream_tuning_t *tuning);
+
+/*
+ * 句内停顿谷说话人换轮拆分回调（V5-2a，默认未挂载 = 既有行为零偏移）。
+ *
+ * 句末定稿前，若当前句里存在持续 >= 240 ms 的句内静音谷，且谷两侧净语音
+ * 都 >= 1.6 s，streaming 会把左右两半段（各自纯语音区间，不含句首静音垫）
+ * 交给回调判断是否**换了个说话人**：
+ *   返回 true  -> 在谷底中点把这一句一分为二，两半各自独立跑 ASR 定稿
+ *                 （各自带句首静音垫 / 独立 Stage-B / 独立 [start,end] 时间戳 /
+ *                  独立 final audio_samples，段 id 顺序递增）；
+ *   返回 false -> 视为同一人的句中呼吸停顿，整句照常作为一个 final。
+ *
+ * 回调在消费线程（stream_finalize）里同步执行，必须足够快且不得重入 stream。
+ * 最多尝试 2 个候选谷（从宽到窄），任一次返回 true 立即停止尝试。
+ * ctx 由调用方持有（main.c 传 whispr_session_t*，内部用 CAM++ 余弦比较器）。
+ */
+typedef bool (*whispr_stream_turn_split_fn)(void *ctx,
+                                           const float *left_pcm, size_t left_len,
+                                           const float *right_pcm, size_t right_len,
+                                           int sample_rate);
+
+/* 挂载/卸载（fn == NULL 即卸载）停顿谷换轮拆分回调 */
+void whispr_stream_set_turn_splitter(whispr_stream_t *s,
+                                     whispr_stream_turn_split_fn fn,
+                                     void *ctx);
 
 /*
  * 喂入音频。内部自己切片（VAD 窗口 512 样点），然后按需触发 partial/final。

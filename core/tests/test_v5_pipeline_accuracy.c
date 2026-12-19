@@ -1,8 +1,8 @@
 /*
- * test_v5_pipeline_accuracy.c -- V5 管线精度回归（V5-1a + V5-1b）
+ * test_v5_pipeline_accuracy.c -- V5 管线精度回归（V5-1a + V5-1b + V5-2a）
  *
  * 覆盖（对应 dev-docs/notes/005-blueprint-v5-pipeline-accuracy-upgrade.md
- * 第 2.1 / 2.2 节的不变量）：
+ * 第 2.1 / 2.2 / 2.3 节的不变量）：
  *
  *   1. 降噪器（denoiser_gtcrn.c → SherpaOnnxOnlineSpeechDenoiser）
  *      a) 任意块长 {0,1,7,128,256,300,320,512,1600,4800} 严格 1:1：
@@ -28,17 +28,38 @@
  *         "需要 HPF"，经 whispr_farfield_hpf_process 后判为"已滤过"，
  *         静音 / NULL / 无样点 / 采样率未知一律保守返回 true。
  *
- * 模型缺失时降噪器小节打印 skip，其余断言照常执行。
+ *   4. V5-2a 会议对话级切句与句内停顿谷 CAM++ 换轮切分
+ *      a) [2.0 s 语音 A + 350 ms 谷 + 2.0 s 语音 B + 800 ms 尾静音]，
+ *         min_silence=750：turn_splitter 返回 true 时拆成 2 条独立 final
+ *         （时间戳在谷底中点对齐、各自带 audio_samples、段 id 递增）；
+ *         返回 false（同一人换气）时合并为 1 条完整 final；
+ *      b) tuning.soft_break_ms=12000 / soft_silence_ms=320 / tail_keep_ms=240
+ *         确实生效，而默认 whispr_stream_create 仍是 500 ms 静音 /
+ *         8 s+200 ms 软切 / 12 s 硬上限 / 100 ms tail（零偏移）；
+ *      c) whispr_diarizer_compare_segments：同一段真实人声余弦 > 0.85，
+ *         调用前后 whispr_diarizer_list() 簇数恒为 0（绝不污染会话状态），
+ *         NULL / 非 16 kHz / 任一段 < 0.4 s 一律返回 WHISPR_ERR_INVALID_ARG。
+ *      d) 净语音门槛（R1）：墙钟 >= 1.6 s 但净语音 < 1.6 s（800 ms pre-roll
+ *         或句内多段静音）时绝不调 turn_splitter，只出 1 条 final；
+ *      e) Whisper 中文 LA 退回（R1）：会议零初始化 tuning 调 set_tuning 后
+ *         中文退回单元仍为默认 2（稳定前缀 15 字节而不是 21）。
+ *
+ * 模型（GTCRN / CAM++）或真实录音缺失时对应小节打印 skip，其余断言照常执行。
  */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include "asr_engine.h"
 #include "denoiser.h"
+#include "diarizer.h"
 #include "farfield_dsp.h"
+#include "miniaudio.h"
 #include "mixer.h"
+#include "streaming.h"
 #include "whispr_types.h"
 
 static int g_failures = 0;
@@ -939,6 +960,923 @@ static void test_should_apply_hpf(void)
     free(sil);
 }
 
+/* ==================== 4. V5-2a 会议对话切句 / 停顿谷拆轮 ==================== */
+
+/* ---- 可控假 VAD：rms(block) > threshold 即判定为语音 ---- */
+typedef struct {
+    bool   speech;
+    double threshold;
+    size_t accepted;
+} v5_vad_t;
+
+static void v5_vad_accept(void *ctx, const float *samples, size_t n)
+{
+    v5_vad_t *v = (v5_vad_t *)ctx;
+    if (n == 0) {
+        return;
+    }
+    v->speech = (rms_of(samples, n) > v->threshold);
+    v->accepted += n;
+}
+static bool v5_vad_detected(void *ctx) { return ((v5_vad_t *)ctx)->speech; }
+static void v5_vad_noop(void *ctx) { (void)ctx; }
+
+/* ---- 假 ASR：固定文本，统计调用次数 ---- */
+typedef struct {
+    int calls;
+    int frees;
+} v5_asr_t;
+
+static whispr_error_t v5_asr_init(whispr_asr_engine_t *self, const whispr_config_t *cfg)
+{
+    (void)self;
+    (void)cfg;
+    return WHISPR_OK;
+}
+
+static whispr_error_t v5_asr_transcribe(whispr_asr_engine_t *self,
+                                        const float *samples, size_t n,
+                                        int sample_rate, whispr_asr_result_t *out)
+{
+    (void)samples;
+    (void)sample_rate;
+    v5_asr_t *f = (v5_asr_t *)self->impl;
+    whispr_asr_result_init(out);
+    if (n == 0) {
+        return WHISPR_OK;
+    }
+    f->calls++;
+    const char *text = "v5-seg";
+    size_t len = strlen(text);
+    out->text = (char *)malloc(len + 1);
+    if (out->text == NULL) {
+        return WHISPR_ERR_OOM;
+    }
+    memcpy(out->text, text, len + 1);
+    out->len = len;
+    out->ok  = true;
+    return WHISPR_OK;
+}
+
+static void v5_asr_free_result(whispr_asr_engine_t *self, whispr_asr_result_t *r)
+{
+    v5_asr_t *f = (v5_asr_t *)self->impl;
+    f->frees++;
+    free(r->text);
+    whispr_asr_result_init(r);
+}
+
+static void v5_asr_destroy(whispr_asr_engine_t *self)
+{
+    free(self->impl);
+    free(self);
+}
+
+static whispr_asr_engine_t *v5_asr_create(v5_asr_t **out)
+{
+    whispr_asr_engine_t *e = (whispr_asr_engine_t *)calloc(1, sizeof(*e));
+    v5_asr_t *impl = (v5_asr_t *)calloc(1, sizeof(*impl));
+    if (e == NULL || impl == NULL) {
+        free(e);
+        free(impl);
+        return NULL;
+    }
+    e->name        = "fake-v5";
+    e->init        = v5_asr_init;
+    e->transcribe  = v5_asr_transcribe;
+    e->free_result = v5_asr_free_result;
+    e->destroy     = v5_asr_destroy;
+    e->impl        = impl;
+    if (out != NULL) {
+        *out = impl;
+    }
+    return e;
+}
+
+/* ---- final 事件采集（带时间戳与 audio_samples 长度） ---- */
+#define V5_CAP_MAX 8
+
+typedef struct {
+    int      finals;
+    int      partials;
+    int64_t  start_ms[V5_CAP_MAX];
+    int64_t  end_ms[V5_CAP_MAX];
+    uint64_t id[V5_CAP_MAX];
+    size_t   audio_len[V5_CAP_MAX];
+} v5_capture_t;
+
+static void v5_capture_cb(void *ctx, const whispr_stream_event_t *ev)
+{
+    v5_capture_t *c = (v5_capture_t *)ctx;
+    if (ev->kind != WHISPR_STREAM_FINAL) {
+        c->partials++;
+        return;
+    }
+    if (c->finals < V5_CAP_MAX) {
+        c->start_ms[c->finals]  = ev->start_ms;
+        c->end_ms[c->finals]    = ev->end_ms;
+        c->id[c->finals]        = ev->id;
+        c->audio_len[c->finals] = ev->audio_len;
+    }
+    c->finals++;
+}
+
+/* ---- 假换轮判定回调 ---- */
+typedef struct {
+    int    calls;
+    bool   answer;
+    size_t left_len;
+    size_t right_len;
+    size_t first_left_len;
+} v5_splitter_t;
+
+static bool v5_split_cb(void *ctx, const float *left_pcm, size_t left_len,
+                        const float *right_pcm, size_t right_len, int sample_rate)
+{
+    v5_splitter_t *sp = (v5_splitter_t *)ctx;
+    if (sp->calls == 0) {
+        sp->first_left_len = left_len;
+    }
+    sp->calls++;
+    sp->left_len  = left_len;
+    sp->right_len = right_len;
+    (void)left_pcm;
+    (void)right_pcm;
+    (void)sample_rate;
+    return sp->answer;
+}
+
+/* 20 ms（320 样点）块喂入，与实时采集的块长一致 */
+static void v5_feed(whispr_stream_t *s, double seconds, float amplitude, bool tone)
+{
+    enum { CHUNK = 320 };
+    float buf[CHUNK];
+    size_t total = (size_t)(seconds * WHISPR_SAMPLE_RATE + 0.5);
+    size_t done  = 0;
+    while (done < total) {
+        size_t n = total - done < CHUNK ? total - done : CHUNK;
+        for (size_t i = 0; i < n; i++) {
+            if (tone) {
+                double t = (double)(done + i) / (double)WHISPR_SAMPLE_RATE;
+                buf[i] = amplitude * (float)sin(2.0 * M_PI * 440.0 * t);
+            } else {
+                buf[i] = amplitude;
+            }
+        }
+        (void)whispr_stream_feed_ex(s, buf, n, false);
+        done += n;
+    }
+}
+
+static whispr_vad_iface_t v5_vad_iface_of(v5_vad_t *fv)
+{
+    whispr_vad_iface_t iface;
+    memset(&iface, 0, sizeof(iface));
+    iface.ctx      = fv;
+    iface.accept   = v5_vad_accept;
+    iface.detected = v5_vad_detected;
+    iface.clear    = v5_vad_noop;
+    iface.drain    = v5_vad_noop;
+    return iface;
+}
+
+/*
+ * [4a] 停顿谷换轮拆分。
+ *
+ * 构造 [2.0 s 语音 A + 350 ms 静音谷 + 2.0 s 语音 B + 800 ms 尾静音]，
+ * vad_min_silence_ms = 750（尾静音才会定稿，350 ms 谷留在句内）：
+ *   - turn_splitter 返回 true（不同说话人）：必须拆成 2 条独立 final，
+ *     时间戳在谷底中点对齐，且各自带完整 audio_samples；
+ *   - turn_splitter 返回 false（同一人换气）：必须合并为 1 条完整 final。
+ */
+static void test_valley_turn_split(void)
+{
+    printf(" [4a] 停顿谷换轮拆分：不同说话人 -> 2 finals / 同一人 -> 1 final\n");
+
+    v5_vad_t fv;
+    memset(&fv, 0, sizeof(fv));
+    fv.threshold = 0.02;
+    whispr_vad_iface_t iface = v5_vad_iface_of(&fv);
+
+    v5_asr_t *fa = NULL;
+    whispr_asr_engine_t *asr = v5_asr_create(&fa);
+    CHECK(asr != NULL);
+    if (asr == NULL) {
+        return;
+    }
+
+    whispr_vad_config_t vcfg;
+    memset(&vcfg, 0, sizeof(vcfg));
+    vcfg.vad_threshold      = 0.5f;
+    vcfg.vad_min_silence_ms = 750;   /* 会议画像 */
+    vcfg.vad_min_speech_ms  = 250;
+    vcfg.vad_max_speech_ms  = 20000;
+
+    /* ---- 情形 1：不同说话人（回调返回 true） ---- */
+    {
+        whispr_stream_t *st = whispr_stream_create(asr, &iface, &vcfg);
+        CHECK(st != NULL);
+        if (st != NULL) {
+            v5_capture_t cap;
+            memset(&cap, 0, sizeof(cap));
+            v5_splitter_t sp;
+            memset(&sp, 0, sizeof(sp));
+            sp.answer = true;
+            whispr_stream_set_event_fn(st, v5_capture_cb, &cap);
+            whispr_stream_set_turn_splitter(st, v5_split_cb, &sp);
+
+            v5_feed(st, 2.0, 0.5f, true);    /* 语音 A */
+            v5_feed(st, 0.35, 0.0f, false);  /* 句内停顿谷 350 ms */
+            v5_feed(st, 2.0, 0.5f, true);    /* 语音 B */
+            v5_feed(st, 0.80, 0.0f, false);  /* 尾静音 -> 定稿 */
+
+            printf("      换人：finals=%d splitter_calls=%d "
+                   "[%lld,%lld] [%lld,%lld] audio=%zu/%zu\n",
+                   cap.finals, sp.calls,
+                   (long long)cap.start_ms[0], (long long)cap.end_ms[0],
+                   (long long)cap.start_ms[1], (long long)cap.end_ms[1],
+                   cap.audio_len[0], cap.audio_len[1]);
+            CHECK_EQ_INT(cap.finals, 2);
+            CHECK(sp.calls >= 1);
+            if (cap.finals == 2) {
+                /* 第一半段：从 0 到谷底中点（2.0 s + 350/2 ms 附近） */
+                CHECK_EQ_INT(cap.start_ms[0], 0);
+                CHECK(cap.end_ms[0] >= 2100 && cap.end_ms[0] <= 2250);
+                /* 第二半段：紧接第一半段起点，结束在语音 B 末尾 */
+                CHECK_EQ_INT(cap.start_ms[1], cap.end_ms[0]);
+                CHECK(cap.end_ms[1] >= 4300 && cap.end_ms[1] <= 4400);
+                /* 两段各自带完整 audio_samples（句首静音垫 + 本段 + 尾余量） */
+                CHECK(cap.audio_len[0] > 0);
+                CHECK(cap.audio_len[1] > 0);
+                /* 段 id 顺序递增 */
+                CHECK(cap.id[1] == cap.id[0] + 1);
+                /* 回调拿到的是两半段的纯语音长度 */
+                CHECK(sp.first_left_len > 0);
+                CHECK(sp.left_len + sp.right_len
+                      == (size_t)((cap.end_ms[1] - cap.start_ms[0])
+                                  * WHISPR_SAMPLE_RATE / 1000));
+            }
+            whispr_stream_destroy(st);
+        }
+    }
+
+    /* ---- 情形 2：同一人句中换气（回调返回 false） ---- */
+    {
+        whispr_stream_t *st = whispr_stream_create(asr, &iface, &vcfg);
+        CHECK(st != NULL);
+        if (st != NULL) {
+            v5_capture_t cap;
+            memset(&cap, 0, sizeof(cap));
+            v5_splitter_t sp;
+            memset(&sp, 0, sizeof(sp));
+            sp.answer = false;
+            whispr_stream_set_event_fn(st, v5_capture_cb, &cap);
+            whispr_stream_set_turn_splitter(st, v5_split_cb, &sp);
+
+            v5_feed(st, 2.0, 0.5f, true);
+            v5_feed(st, 0.35, 0.0f, false);
+            v5_feed(st, 2.0, 0.5f, true);
+            v5_feed(st, 0.80, 0.0f, false);
+
+            printf("      同一人：finals=%d splitter_calls=%d [%lld,%lld] audio=%zu\n",
+                   cap.finals, sp.calls,
+                   (long long)cap.start_ms[0], (long long)cap.end_ms[0],
+                   cap.audio_len[0]);
+            CHECK_EQ_INT(cap.finals, 1);
+            CHECK(sp.calls >= 1);          /* 确实尝试过判定 */
+            CHECK_EQ_INT(cap.start_ms[0], 0);
+            CHECK(cap.end_ms[0] >= 4300 && cap.end_ms[0] <= 4400);
+            CHECK(cap.audio_len[0] > 0);
+            whispr_stream_destroy(st);
+        }
+    }
+
+    asr->destroy(asr);
+}
+
+/*
+ * [4b] 切句画像：
+ *   - 默认 whispr_stream_create 仍是 500 ms 静音 / 8 s+200 ms 软切 / 12 s 硬上限；
+ *   - tuning 的 12000 ms 软断点 + 320 ms 软静音确实生效；
+ *   - tuning 的 240 ms tail_keep 确实生效（与默认 100 ms 差 140 ms）。
+ */
+static void test_cut_profile_tuning(void)
+{
+    printf(" [4b] 默认 500ms/8s/12s/100ms 不变，会议 12s/320ms/240ms 生效\n");
+
+    v5_vad_t fv;
+    memset(&fv, 0, sizeof(fv));
+    fv.threshold = 0.02;
+    whispr_vad_iface_t iface = v5_vad_iface_of(&fv);
+
+    v5_asr_t *fa = NULL;
+    whispr_asr_engine_t *asr = v5_asr_create(&fa);
+    CHECK(asr != NULL);
+    if (asr == NULL) {
+        return;
+    }
+
+    whispr_vad_config_t vcfg;
+    memset(&vcfg, 0, sizeof(vcfg));
+    vcfg.vad_threshold      = 0.5f;
+    vcfg.vad_min_silence_ms = 500;
+    vcfg.vad_min_speech_ms  = 250;
+    vcfg.vad_max_speech_ms  = 0;      /* 0 -> 默认 12000 ms */
+
+    /* ---- 1) 默认硬上限 12 s（12.2 s 连续语音必须且只切一刀） ---- */
+    {
+        whispr_stream_t *st = whispr_stream_create(asr, &iface, &vcfg);
+        CHECK(st != NULL);
+        if (st != NULL) {
+            v5_capture_t cap;
+            memset(&cap, 0, sizeof(cap));
+            whispr_stream_set_event_fn(st, v5_capture_cb, &cap);
+            v5_feed(st, 12.2, 0.5f, true);
+            CHECK_EQ_INT(cap.finals, 1);
+            CHECK(cap.end_ms[0] >= 11900 && cap.end_ms[0] <= 12300);
+            whispr_stream_destroy(st);
+        }
+    }
+
+    /* ---- 2) 默认 500 ms 静音（250 ms 不断句，再加 300 ms 才断） ---- */
+    {
+        whispr_stream_t *st = whispr_stream_create(asr, &iface, &vcfg);
+        CHECK(st != NULL);
+        if (st != NULL) {
+            v5_capture_t cap;
+            memset(&cap, 0, sizeof(cap));
+            whispr_stream_set_event_fn(st, v5_capture_cb, &cap);
+            v5_feed(st, 3.0, 0.5f, true);
+            v5_feed(st, 0.25, 0.0f, false);
+            CHECK_EQ_INT(cap.finals, 0);
+            v5_feed(st, 0.30, 0.0f, false);
+            CHECK_EQ_INT(cap.finals, 1);
+            whispr_stream_destroy(st);
+        }
+    }
+
+    /*
+     * 3) 会议画像：soft_break=12000 / soft_silence=320 生效。
+     *    没有 tuning 时 8.1 s + 250 ms 静音就会软断（见 4 号用例）；
+     *    带了 tuning 后同样输入必须保持沉默，直到满 12 s 后 320 ms 静音。
+     */
+    {
+        whispr_vad_config_t mcfg = vcfg;
+        mcfg.vad_max_speech_ms = 20000;
+        whispr_stream_tuning_t tune;
+        memset(&tune, 0, sizeof(tune));
+        tune.soft_break_ms   = 12000;
+        tune.soft_silence_ms = 320;
+        tune.tail_keep_ms    = 240;
+
+        whispr_stream_t *st = whispr_stream_create(asr, &iface, &mcfg);
+        CHECK(st != NULL);
+        if (st != NULL) {
+            v5_capture_t cap;
+            memset(&cap, 0, sizeof(cap));
+            whispr_stream_set_event_fn(st, v5_capture_cb, &cap);
+            whispr_stream_set_tuning(st, &tune);
+
+            v5_feed(st, 8.1, 0.5f, true);
+            v5_feed(st, 0.25, 0.0f, false);
+            CHECK_EQ_INT(cap.finals, 0);      /* 12 s 软断点之前不切 */
+            v5_feed(st, 1.0, 0.5f, true);
+            v5_feed(st, 0.25, 0.0f, false);
+            CHECK_EQ_INT(cap.finals, 0);      /* 320 ms 软静音未满也不切 */
+            v5_feed(st, 3.0, 0.5f, true);     /* 累计 > 12 s */
+            v5_feed(st, 0.35, 0.0f, false);
+            CHECK_EQ_INT(cap.finals, 1);      /* 320 ms 软静音一到就切 */
+            whispr_stream_destroy(st);
+        }
+
+        /* 4) 对照：同一输入 + 默认 tuning 在 8 s 后就软断（8 s/200 ms 未被改动） */
+        whispr_stream_t *df = whispr_stream_create(asr, &iface, &mcfg);
+        CHECK(df != NULL);
+        if (df != NULL) {
+            v5_capture_t cap;
+            memset(&cap, 0, sizeof(cap));
+            whispr_stream_set_event_fn(df, v5_capture_cb, &cap);
+            v5_feed(df, 8.1, 0.5f, true);
+            v5_feed(df, 0.25, 0.0f, false);
+            CHECK_EQ_INT(cap.finals, 1);
+            whispr_stream_destroy(df);
+        }
+    }
+
+    /* ---- 5) tail_keep：240 ms 与默认 100 ms 的 audio_samples 差 140 ms ---- */
+    {
+        whispr_vad_config_t tcfg = vcfg;
+        tcfg.vad_max_speech_ms = 20000;
+        whispr_stream_tuning_t tune;
+        memset(&tune, 0, sizeof(tune));
+        tune.tail_keep_ms = 240;
+
+        v5_capture_t cap_default, cap_tail;
+        memset(&cap_default, 0, sizeof(cap_default));
+        memset(&cap_tail, 0, sizeof(cap_tail));
+
+        whispr_stream_t *a = whispr_stream_create(asr, &iface, &tcfg);
+        whispr_stream_t *b = whispr_stream_create(asr, &iface, &tcfg);
+        CHECK(a != NULL && b != NULL);
+        if (a != NULL && b != NULL) {
+            whispr_stream_set_event_fn(a, v5_capture_cb, &cap_default);
+            whispr_stream_set_event_fn(b, v5_capture_cb, &cap_tail);
+            whispr_stream_set_tuning(b, &tune);
+
+            v5_feed(a, 6.0, 0.5f, true);
+            v5_feed(a, 0.60, 0.0f, false);
+            v5_feed(b, 6.0, 0.5f, true);
+            v5_feed(b, 0.60, 0.0f, false);
+
+            CHECK_EQ_INT(cap_default.finals, 1);
+            CHECK_EQ_INT(cap_tail.finals, 1);
+            if (cap_default.finals == 1 && cap_tail.finals == 1) {
+                size_t diff = cap_tail.audio_len[0] > cap_default.audio_len[0]
+                                  ? cap_tail.audio_len[0] - cap_default.audio_len[0]
+                                  : 0;
+                printf("      tail_keep: 默认 audio=%zu -> 240ms audio=%zu (差 %zu)\n",
+                       cap_default.audio_len[0], cap_tail.audio_len[0], diff);
+                CHECK_EQ_INT(diff, 140 * WHISPR_SAMPLE_RATE / 1000);
+            }
+        }
+        if (a != NULL) {
+            whispr_stream_destroy(a);
+        }
+        if (b != NULL) {
+            whispr_stream_destroy(b);
+        }
+    }
+
+    asr->destroy(asr);
+}
+
+/* 解码真实 WAV 的 [offset_sec, +len_sec) 为 16 kHz mono f32（缺失返回 NULL） */
+static float *v5_decode_wav_slice(const char *wav, double offset_sec,
+                                  double len_sec, size_t *out_n)
+{
+    ma_decoder_config dcfg = ma_decoder_config_init(ma_format_f32, WHISPR_CHANNELS,
+                                                    WHISPR_SAMPLE_RATE);
+    dcfg.resampling.algorithm       = ma_resample_algorithm_linear;
+    dcfg.resampling.linear.lpfOrder = MA_MAX_FILTER_ORDER;
+
+    ma_decoder dec;
+    if (ma_decoder_init_file(wav, &dcfg, &dec) != MA_SUCCESS) {
+        return NULL;
+    }
+    if (ma_decoder_seek_to_pcm_frame(&dec,
+                                    (ma_uint64)(offset_sec * WHISPR_SAMPLE_RATE))
+        != MA_SUCCESS) {
+        ma_decoder_uninit(&dec);
+        return NULL;
+    }
+    size_t total = (size_t)(len_sec * WHISPR_SAMPLE_RATE);
+    float *buf = (float *)malloc(total * sizeof(float));
+    if (buf == NULL) {
+        ma_decoder_uninit(&dec);
+        return NULL;
+    }
+    ma_uint64 got = 0;
+    (void)ma_decoder_read_pcm_frames(&dec, buf, total, &got);
+    ma_decoder_uninit(&dec);
+    if (got == 0) {
+        free(buf);
+        return NULL;
+    }
+    *out_n = (size_t)got;
+    return buf;
+}
+
+/*
+ * [4c] whispr_diarizer_compare_segments（有 CAM++ 模型时）：
+ *   - 同一段真实人声的相邻两半：余弦 > 0.85；
+ *   - 调用前后 whispr_diarizer_list() 簇数保持 0（绝不污染会话状态）；
+ *   - 非法参数（NULL / 采样率不符 / 任一段 < 0.4 s）返回 INVALID_ARG。
+ */
+static void test_diarizer_compare_segments(void)
+{
+    printf(" [4c] CAM++ 纯声纹比较：同人 cos>0.85、零污染、参数非法拒绝\n");
+
+    char model[WHISPR_PATH_MAX];
+    resolve_model(model, sizeof(model), "speaker/campplus_zh_en.onnx");
+    if (model[0] == '\0' || access(model, R_OK) != 0) {
+        printf("      skip: 没有 CAM++ 模型（bash scripts/fetch-models.sh）\n");
+        return;
+    }
+
+    /* 临时 voiceprints 目录：绝不碰宿主的 ~/.whispr/voiceprints */
+    const char *tmp_base = getenv("TMPDIR");
+    if (tmp_base == NULL || tmp_base[0] == '\0') {
+        tmp_base = "/tmp";
+    }
+    char vp_dir[WHISPR_PATH_MAX];
+    snprintf(vp_dir, sizeof(vp_dir), "%s/whispr-v5-compare-%ld-XXXXXX",
+             tmp_base, (long)getpid());
+    char *made = mkdtemp(vp_dir);
+    CHECK(made != NULL);          /* 失败必须计入 g_failures，不得静默 skip */
+    if (made == NULL) {
+        return;
+    }
+
+    whispr_diarizer_t *d = whispr_diarizer_create(model, vp_dir);
+    CHECK(d != NULL);
+    if (d == NULL) {
+        (void)rmdir(vp_dir);
+        return;
+    }
+
+    /*
+     * 同一人真实人声：取 3.0 s 录音，比较 [0, 2.0 s) 与 [0.5, 2.5 s)（50% 重叠、
+     * 均为同一说话人的连续语音）。多份候选录音依次尝试，都没有时退回合成语音
+     * （平稳谐波声，同一说话人等价）。
+     */
+    float *base = NULL;
+    size_t base_n = 0;
+    size_t off_a = 0, len_a = 0, off_b = 0, len_b = 0;
+    bool synthetic = false;
+    {
+        static const struct { const char *path; double off; } kCands[] = {
+            { "~/.whispr/audio/20261215_102114.wav", 30.0 },
+            { "~/.whispr/audio/20261218_203407.wav", 150.0 },
+            { "~/.whispr/audio/20261216_003320.wav", 60.0 },
+        };
+        for (size_t i = 0; i < sizeof(kCands) / sizeof(kCands[0]); i++) {
+            char wav[WHISPR_PATH_MAX];
+            if (whispr_expand_path(kCands[i].path, wav, sizeof(wav)) != WHISPR_OK
+                || access(wav, R_OK) != 0) {
+                continue;
+            }
+            size_t n = 0;
+            float *seg = v5_decode_wav_slice(wav, kCands[i].off, 3.0, &n);
+            if (seg == NULL || n < (size_t)(2.5 * WHISPR_SAMPLE_RATE)) {
+                free(seg);
+                continue;
+            }
+            base   = seg;
+            base_n = n;
+            off_a  = 0;
+            len_a  = (size_t)(2.0 * WHISPR_SAMPLE_RATE);
+            off_b  = (size_t)(0.5 * WHISPR_SAMPLE_RATE);
+            len_b  = (size_t)(2.0 * WHISPR_SAMPLE_RATE);
+            break;
+        }
+        if (base == NULL) {
+            synthetic = true;
+            base_n = (size_t)(3.0 * WHISPR_SAMPLE_RATE);
+            base = (float *)malloc(base_n * sizeof(float));
+            if (base != NULL) {
+                fill_noisy_speech(base, base_n, 0.25, 0.0005, 0);
+            }
+            off_a = 0;
+            len_a = (size_t)(1.5 * WHISPR_SAMPLE_RATE);
+            off_b = len_a;
+            len_b = (size_t)(1.5 * WHISPR_SAMPLE_RATE);
+        }
+    }
+    CHECK(base != NULL);
+    if (base != NULL) {
+        const float *seg_a = base + off_a;
+        const float *seg_b = base + off_b;
+
+        whispr_diarizer_speaker_t items[WHISPR_DIARIZER_MAX_SPEAKERS];
+        CHECK_EQ_INT(whispr_diarizer_list(d, items, 8), 0);
+
+        float cos = 0.0f;
+        whispr_error_t rc = whispr_diarizer_compare_segments(
+            d, seg_a, len_a, seg_b, len_b, WHISPR_SAMPLE_RATE, &cos);
+        printf("      来源=%s 左右各 %.2f s -> cos=%.3f (rc=%d)\n",
+               synthetic ? "合成语音" : "真实会议录音",
+               (double)len_a / (double)WHISPR_SAMPLE_RATE, (double)cos, (int)rc);
+        CHECK_EQ_INT(rc, WHISPR_OK);
+        CHECK(cos >= -1.0f && cos <= 1.0f);
+        CHECK(cos > 0.85f);
+
+        /* 纯比较绝不建簇 / 不改 last_speaker / 不改计数 */
+        CHECK_EQ_INT(whispr_diarizer_list(d, items, 8), 0);
+
+        /* 再来一次必须得到同样的结果（无可变状态） */
+        float cos2 = 0.0f;
+        CHECK_EQ_INT(whispr_diarizer_compare_segments(d, seg_a, len_a, seg_b, len_b,
+                                                     WHISPR_SAMPLE_RATE, &cos2),
+                     WHISPR_OK);
+        CHECK(fabs((double)cos2 - (double)cos) < 1e-4);
+        CHECK_EQ_INT(whispr_diarizer_list(d, items, 8), 0);
+
+        /* ---- 非法参数 ---- */
+        CHECK_EQ_INT(whispr_diarizer_compare_segments(NULL, seg_a, len_a, seg_b,
+                                                     len_b, WHISPR_SAMPLE_RATE, &cos),
+                     WHISPR_ERR_INVALID_ARG);
+        CHECK_EQ_INT(whispr_diarizer_compare_segments(d, NULL, len_a, seg_b,
+                                                     len_b, WHISPR_SAMPLE_RATE, &cos),
+                     WHISPR_ERR_INVALID_ARG);
+        CHECK_EQ_INT(whispr_diarizer_compare_segments(d, seg_a, len_a, NULL,
+                                                     len_b, WHISPR_SAMPLE_RATE, &cos),
+                     WHISPR_ERR_INVALID_ARG);
+        CHECK_EQ_INT(whispr_diarizer_compare_segments(d, seg_a, len_a, seg_b,
+                                                     len_b, WHISPR_SAMPLE_RATE, NULL),
+                     WHISPR_ERR_INVALID_ARG);
+        /* 采样率必须是 16 kHz */
+        CHECK_EQ_INT(whispr_diarizer_compare_segments(d, seg_a, len_a, seg_b, len_b,
+                                                     8000, &cos),
+                     WHISPR_ERR_INVALID_ARG);
+        CHECK_EQ_INT(whispr_diarizer_compare_segments(d, seg_a, len_a, seg_b, len_b,
+                                                     48000, &cos),
+                     WHISPR_ERR_INVALID_ARG);
+        /* 任一段 < 0.4 s（< 6400 样点）同样拒绝 */
+        CHECK_EQ_INT(whispr_diarizer_compare_segments(d, seg_a, 6399, seg_b, len_b,
+                                                     WHISPR_SAMPLE_RATE, &cos),
+                     WHISPR_ERR_INVALID_ARG);
+        CHECK_EQ_INT(whispr_diarizer_compare_segments(d, seg_a, len_a, seg_b, 6399,
+                                                     WHISPR_SAMPLE_RATE, &cos),
+                     WHISPR_ERR_INVALID_ARG);
+        CHECK_EQ_INT(whispr_diarizer_compare_segments(d, seg_a, 0, seg_b, len_b,
+                                                     WHISPR_SAMPLE_RATE, &cos),
+                     WHISPR_ERR_INVALID_ARG);
+        /* 非法调用同样不污染会话状态 */
+        CHECK_EQ_INT(whispr_diarizer_list(d, items, 8), 0);
+
+        free(base);
+    }
+
+    whispr_diarizer_destroy(d);
+    (void)rmdir(vp_dir);
+}
+
+/*
+ * [4d] 净语音判定回归（R1）：pre-roll 与句内静音绝不能冒充“1.6 s 净语音”。
+ *
+ * 墙钟时长 >= 1.6 s、但单侧真实净语音 < 1.6 s 时，绝不能调 turn_splitter：
+ *   A) 800 ms pre-roll 吞掉“左半段”：[2.0 s 静音][1.2 s 语音][350 ms 谷]
+ *      [2.5 s 语音][800 ms 尾静音]：左半墙钟 ~2.18 s，但净语音只有 1.2 s；
+ *   B) 多段静音累加：1.0 s + 250 ms 谷 + 0.4 s + 400 ms 谷 + 2.0 s，
+ *      最宽谷左侧墙钟 ~1.85 s，净语音只有 1.4 s。
+ * 两个用例都必须只产出 1 条 final，且 splitter 调用次数为 0。
+ */
+static void test_turn_split_net_voiced_gate(void)
+{
+    printf(" [4d] 净语音判定：pre-roll / 句内静音不算 1.6 s 净语音\n");
+
+    v5_vad_t fv;
+    memset(&fv, 0, sizeof(fv));
+    fv.threshold = 0.02;
+    whispr_vad_iface_t iface = v5_vad_iface_of(&fv);
+
+    v5_asr_t *fa = NULL;
+    whispr_asr_engine_t *asr = v5_asr_create(&fa);
+    CHECK(asr != NULL);
+    if (asr == NULL) {
+        return;
+    }
+
+    whispr_vad_config_t vcfg;
+    memset(&vcfg, 0, sizeof(vcfg));
+    vcfg.vad_threshold      = 0.5f;
+    vcfg.vad_min_silence_ms = 750;
+    vcfg.vad_min_speech_ms  = 250;
+    vcfg.vad_max_speech_ms  = 20000;
+
+    /* ---- A) pre-roll 冒充左半段 ---- */
+    {
+        whispr_stream_t *st = whispr_stream_create(asr, &iface, &vcfg);
+        CHECK(st != NULL);
+        if (st != NULL) {
+            v5_capture_t cap;
+            memset(&cap, 0, sizeof(cap));
+            v5_splitter_t sp;
+            memset(&sp, 0, sizeof(sp));
+            sp.answer = true;            /* 一旦被调用就一定会拆，便于抓回归 */
+            whispr_stream_set_event_fn(st, v5_capture_cb, &cap);
+            whispr_stream_set_turn_splitter(st, v5_split_cb, &sp);
+
+            v5_feed(st, 2.00, 0.0f, false);  /* 静音 -> 只保留 800 ms pre-roll */
+            v5_feed(st, 1.20, 0.5f, true);   /* 左侧真实语音只有 1.2 s */
+            v5_feed(st, 0.35, 0.0f, false);  /* 句内停顿谷 350 ms */
+            v5_feed(st, 2.50, 0.5f, true);
+            v5_feed(st, 0.80, 0.0f, false);  /* 尾静音 -> 定稿 */
+
+            printf("      pre-roll：finals=%d splitter_calls=%d end=%lld\n",
+                   cap.finals, sp.calls, (long long)cap.end_ms[0]);
+            CHECK_EQ_INT(cap.finals, 1);
+            CHECK_EQ_INT(sp.calls, 0);       /* 净语音 < 1.6 s：绝不拆轮 */
+            CHECK(cap.audio_len[0] > 0);
+            whispr_stream_destroy(st);
+        }
+    }
+
+    /* ---- B) 句内多段静音累加成“假”1.6 s ---- */
+    {
+        whispr_stream_t *st = whispr_stream_create(asr, &iface, &vcfg);
+        CHECK(st != NULL);
+        if (st != NULL) {
+            v5_capture_t cap;
+            memset(&cap, 0, sizeof(cap));
+            v5_splitter_t sp;
+            memset(&sp, 0, sizeof(sp));
+            sp.answer = true;
+            whispr_stream_set_event_fn(st, v5_capture_cb, &cap);
+            whispr_stream_set_turn_splitter(st, v5_split_cb, &sp);
+
+            v5_feed(st, 1.00, 0.5f, true);   /* 语音 1.0 s */
+            v5_feed(st, 0.25, 0.0f, false);  /* 谷 250 ms */
+            v5_feed(st, 0.40, 0.5f, true);   /* 语音 0.4 s（累计净语音 1.4 s） */
+            v5_feed(st, 0.40, 0.0f, false);  /* 谷 400 ms（最宽候选） */
+            v5_feed(st, 2.00, 0.5f, true);
+            v5_feed(st, 0.80, 0.0f, false);  /* 尾静音 -> 定稿 */
+
+            printf("      多段静音：finals=%d splitter_calls=%d end=%lld\n",
+                   cap.finals, sp.calls, (long long)cap.end_ms[0]);
+            CHECK_EQ_INT(cap.finals, 1);
+            CHECK_EQ_INT(sp.calls, 0);       /* 左侧净语音 1.4 s：绝不拆轮 */
+            whispr_stream_destroy(st);
+        }
+    }
+
+    asr->destroy(asr);
+}
+
+/* ---- 滑窗（Whisper 型）假 ASR：固定中文文本 + 固定段级时间戳 ---- */
+typedef struct {
+    int           calls;
+    const char   *text;
+    int64_t       seg_start_ms;
+    int64_t       seg_end_ms;
+} v5_la_asr_t;
+
+static whispr_error_t v5_la_transcribe(whispr_asr_engine_t *self,
+                                       const float *samples, size_t n,
+                                       int sample_rate, whispr_asr_result_t *out)
+{
+    (void)samples;
+    (void)sample_rate;
+    v5_la_asr_t *f = (v5_la_asr_t *)self->impl;
+    whispr_asr_result_init(out);
+    if (n == 0 || f->text == NULL) {
+        return WHISPR_OK;
+    }
+    f->calls++;
+    size_t len = strlen(f->text);
+    out->text = (char *)malloc(len + 1);
+    if (out->text == NULL) {
+        return WHISPR_ERR_OOM;
+    }
+    memcpy(out->text, f->text, len + 1);
+    out->len          = len;
+    out->ok           = true;
+    out->seg_start_ms = f->seg_start_ms;
+    out->seg_end_ms   = f->seg_end_ms;
+    return WHISPR_OK;
+}
+
+/*
+ * 滑窗假 ASR 的结果释放器：impl 是 v5_la_asr_t，**绝不能**用 v5_asr_free_result
+ * （它会按 v5_asr_t 强转 self->impl 并递增 frees，造成严格别名 UB /
+ * 写穿到 text 指针）。这里只释放文本并重置结果。
+ */
+static void v5_la_free_result(whispr_asr_engine_t *self, whispr_asr_result_t *r)
+{
+    (void)self;
+    if (r == NULL) {
+        return;
+    }
+    free(r->text);
+    whispr_asr_result_init(r);
+}
+
+static whispr_asr_engine_t *v5_la_asr_create(v5_la_asr_t **out)
+{
+    whispr_asr_engine_t *e = (whispr_asr_engine_t *)calloc(1, sizeof(*e));
+    v5_la_asr_t *impl = (v5_la_asr_t *)calloc(1, sizeof(*impl));
+    if (e == NULL || impl == NULL) {
+        free(e);
+        free(impl);
+        return NULL;
+    }
+    impl->text         = "一二三四五六七八九十";
+    impl->seg_start_ms = 0;
+    impl->seg_end_ms   = 1600;
+    e->name           = "fake-v5-la";
+    e->sliding_window = true;    /* 走 1.25 s 整窗解码 + Local Agreement */
+    e->init           = v5_asr_init;
+    e->transcribe     = v5_la_transcribe;
+    e->free_result    = v5_la_free_result;
+    e->destroy        = v5_asr_destroy;
+    e->impl           = impl;
+    if (out != NULL) {
+        *out = impl;
+    }
+    return e;
+}
+
+typedef struct {
+    int    partials;
+    int    finals;
+    char   last_partial[WHISPR_ASR_TEXT_MAX];
+    size_t last_partial_len;
+} v5_la_capture_t;
+
+static void v5_la_capture_cb(void *ctx, const whispr_stream_event_t *ev)
+{
+    v5_la_capture_t *c = (v5_la_capture_t *)ctx;
+    if (ev->kind == WHISPR_STREAM_FINAL) {
+        c->finals++;
+        return;
+    }
+    c->partials++;
+    size_t n = ev->text_len < sizeof(c->last_partial) - 1
+                   ? ev->text_len : sizeof(c->last_partial) - 1;
+    memcpy(c->last_partial, ev->text, n);
+    c->last_partial[n] = '\0';
+    c->last_partial_len = n;
+}
+
+/*
+ * [4e] Whisper 中文 Local Agreement 退回契约（R1）：
+ * 会议画像的 tuning 是**零初始化**的（la_* 全 0），调 set_tuning 后中文
+ * 退回单元数必须仍是默认 2，绝不能被当成“明确要求 0”（那样稳定前缀会
+ * 多提交 2 个汉字，把“关键”只提交一半这类腰斩风险交回去）。
+ *
+ * 期望值推导（固定假 ASR：10 个汉字，seg=[0,1600] ms，head_pad 300 ms）：
+ *   window_end = 1900 ms，holdback 400 ms -> 时间阀保留 7 个单元；
+ *   再退回 2 个汉字 -> 稳定前缀 = 5 字 = 15 字节（不退回则为 7 字 = 21）。
+ */
+static void test_la_cjk_holdback_default(void)
+{
+    printf(" [4e] Whisper 中文 LA：会议零初始化 tuning 不得把退回单元清零\n");
+
+    v5_vad_t fv;
+    memset(&fv, 0, sizeof(fv));
+    fv.threshold = 0.02;
+    whispr_vad_iface_t iface = v5_vad_iface_of(&fv);
+
+    v5_la_asr_t *fa = NULL;
+    whispr_asr_engine_t *asr = v5_la_asr_create(&fa);
+    CHECK(asr != NULL);
+    if (asr == NULL) {
+        return;
+    }
+
+    whispr_vad_config_t vcfg;
+    memset(&vcfg, 0, sizeof(vcfg));
+    vcfg.vad_threshold      = 0.5f;
+    vcfg.vad_min_silence_ms = 500;
+    vcfg.vad_min_speech_ms  = 250;
+    vcfg.vad_max_speech_ms  = 12000;
+
+    /* 会议画像 tuning：la_* 全 0（与 main.c 的 session_resolve_cut_profile 一致） */
+    whispr_stream_tuning_t meeting_tuning;
+    memset(&meeting_tuning, 0, sizeof(meeting_tuning));
+    meeting_tuning.soft_break_ms   = 12000;
+    meeting_tuning.soft_silence_ms = 320;
+    meeting_tuning.tail_keep_ms    = 240;
+
+    size_t stable_len[2] = { 0, 0 };
+    for (int variant = 0; variant < 2; variant++) {
+        whispr_stream_t *st = whispr_stream_create(asr, &iface, &vcfg);
+        CHECK(st != NULL);
+        if (st == NULL) {
+            continue;
+        }
+        v5_la_capture_t cap;
+        memset(&cap, 0, sizeof(cap));
+        whispr_stream_set_event_fn(st, v5_la_capture_cb, &cap);
+        CHECK(whispr_stream_uses_sliding_window(st));
+        /* variant 1 = 会议画像（零初始化 la_*）+ 切句 tuning */
+        if (variant == 1) {
+            whispr_stream_set_tuning(st, &meeting_tuning);
+        }
+
+        /* 2.6 s 纯语音：触发两轮 1.25 s 整窗解码（LA 需要两轮一致才提交） */
+        v5_feed(st, 2.60, 0.5f, true);
+        stable_len[variant] = whispr_stream_stable_len(st);
+        printf("      %s：partials=%d 稳定前缀 %zu 字节 = \"%s\"\n",
+               variant == 1 ? "会议 tuning" : "默认     ",
+               cap.partials, stable_len[variant], cap.last_partial);
+        /* 15 字节 = 5 个汉字：时间阀 7 个 - 中文退回 2 个 */
+        CHECK_EQ_INT(stable_len[variant], 15);
+        CHECK(cap.partials >= 1);
+        whispr_stream_destroy(st);
+    }
+    /* 两种形态必须完全一致（会议 tuning 不改变 LA 中文退回契约） */
+    CHECK_EQ_INT(stable_len[1], stable_len[0]);
+    CHECK(fa->calls >= 2);
+
+    /* 显式传正数仍生效（2 与默认等价，验证“>0 才覆盖”的分支） */
+    {
+        whispr_stream_t *st = whispr_stream_create(asr, &iface, &vcfg);
+        CHECK(st != NULL);
+        if (st != NULL) {
+            whispr_stream_tuning_t explicit_tune;
+            memset(&explicit_tune, 0, sizeof(explicit_tune));
+            explicit_tune.la_cjk_holdback_units = 2;
+            whispr_stream_set_tuning(st, &explicit_tune);
+            v5_feed(st, 2.60, 0.5f, true);
+            CHECK_EQ_INT(whispr_stream_stable_len(st), 15);
+            whispr_stream_destroy(st);
+        }
+    }
+
+    asr->destroy(asr);
+}
+
 /* ============================== 入口 ============================== */
 
 int main(void)
@@ -975,6 +1913,14 @@ int main(void)
     test_stage_b_room_tone_passthrough();
     test_stage_b_macro_windows();
     test_should_apply_hpf();
+
+    /* ---- V5-2a：会议对话切句 / 停顿谷 CAM++ 拆轮 / 纯声纹比较 ---- */
+    test_valley_turn_split();
+    test_cut_profile_tuning();
+    test_diarizer_compare_segments();
+    /* ---- V5-2a R1：净语音门槛 / Whisper 中文 LA 退回契约 ---- */
+    test_turn_split_net_voiced_gate();
+    test_la_cjk_holdback_default();
 
     if (g_failures == 0) {
         printf("PASSED: %d checks\n", g_checks);

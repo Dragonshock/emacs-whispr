@@ -42,6 +42,9 @@
 #define DIAR_CLUSTER_THRESHOLD   0.45
 #define DIAR_SHORT_THRESHOLD     0.40
 #define DIAR_NORM_EPS            1e-6
+/* V5-2a：纯声纹比较要求每段至少 0.4 s（6400 样点），更短的片段 CAM++
+ * 抽不出稳定嵌入，直接按参数非法拒绝。 */
+#define DIAR_COMPARE_MIN_SEC     0.4
 
 typedef struct {
     char   id[16];
@@ -75,6 +78,9 @@ struct whispr_diarizer {
     size_t        print_cap;
 
     float        *emb_scratch; /* dim floats，identify 复用 */
+    /* V5-2a：纯比较的第二个嵌入缓冲（与 emb_scratch 同尺寸）。
+     * 独立于会话状态，避免 compare 与 identify 争用同一块 scratch。 */
+    float        *emb_scratch_b;
     unsigned long tmp_counter;
 };
 
@@ -672,6 +678,14 @@ whispr_diarizer_t *whispr_diarizer_create(const char *model_path,
         SherpaOnnxDestroySpeakerEmbeddingExtractor(ex);
         return NULL;
     }
+    d->emb_scratch_b = (float *)calloc((size_t)dim, sizeof(float));
+    if (d->emb_scratch_b == NULL) {
+        free(d->emb_scratch);
+        pthread_mutex_destroy(&d->lock);
+        free(d);
+        SherpaOnnxDestroySpeakerEmbeddingExtractor(ex);
+        return NULL;
+    }
 
     pthread_mutex_lock(&d->lock);
     load_prints_locked(d);
@@ -691,6 +705,7 @@ void whispr_diarizer_destroy(whispr_diarizer_t *d)
         pthread_mutex_unlock(&d->lock);
     }
     free(d->emb_scratch);
+    free(d->emb_scratch_b);
     if (d->extractor != NULL) {
         SherpaOnnxDestroySpeakerEmbeddingExtractor(d->extractor);
         d->extractor = NULL;
@@ -930,6 +945,56 @@ whispr_error_t whispr_diarizer_identify(whispr_diarizer_t *d,
 }
 
 /* ============================== 改名 / 注册 / 列表 ============================== */
+
+/*
+ * 纯声纹比较（V5-2a）。不碰任何会话簇 / 计数 / last_speaker：只借用两次
+ * extract_embedding_locked（它本身也只操作 extractor 与传入的 out_vec），
+ * 结果写进专用的 emb_scratch / emb_scratch_b。
+ */
+whispr_error_t whispr_diarizer_compare_segments(whispr_diarizer_t *d,
+                                                const float *seg_a, size_t n_a,
+                                                const float *seg_b, size_t n_b,
+                                                int sample_rate,
+                                                float *out_cosine)
+{
+    if (out_cosine != NULL) {
+        *out_cosine = 0.0f;
+    }
+    if (d == NULL || seg_a == NULL || seg_b == NULL || out_cosine == NULL
+        || sample_rate != WHISPR_SAMPLE_RATE) {
+        return WHISPR_ERR_INVALID_ARG;
+    }
+    const size_t min_samples =
+        (size_t)(DIAR_COMPARE_MIN_SEC * (double)WHISPR_SAMPLE_RATE);
+    if (n_a < min_samples || n_b < min_samples
+        || n_a > (size_t)INT32_MAX || n_b > (size_t)INT32_MAX) {
+        return WHISPR_ERR_INVALID_ARG;
+    }
+
+    pthread_mutex_lock(&d->lock);
+    whispr_error_t erc = extract_embedding_locked(d, seg_a, n_a, sample_rate,
+                                                  d->emb_scratch);
+    if (erc == WHISPR_OK) {
+        erc = extract_embedding_locked(d, seg_b, n_b, sample_rate,
+                                       d->emb_scratch_b);
+    }
+    double cos = 0.0;
+    if (erc == WHISPR_OK) {
+        cos = cosine_dot(d->emb_scratch, d->emb_scratch_b, d->dim);
+    }
+    pthread_mutex_unlock(&d->lock);
+
+    if (erc != WHISPR_OK) {
+        return WHISPR_ERR_ENGINE;
+    }
+    if (cos > 1.0) {
+        cos = 1.0;
+    } else if (cos < -1.0) {
+        cos = -1.0;
+    }
+    *out_cosine = (float)cos;
+    return WHISPR_OK;
+}
 
 whispr_error_t whispr_diarizer_rename(whispr_diarizer_t *d,
                                       const char *old_label,
