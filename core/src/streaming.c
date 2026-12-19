@@ -493,9 +493,10 @@ static void stream_reset_utterance(whispr_stream_t *s)
     if (s->online_preview != NULL) {
         whispr_online_asr_reset(s->online_preview);
     }
-    if (s->denoiser != NULL) {
-        whispr_denoiser_reset(s->denoiser);
-    }
+    /* V5-1a：句间**不**重置降噪器。OnlineSpeechDenoiser 的 GRU/STFT 记忆
+     * 跨句连续才有效（旧实现每句定稿就清零，等于每秒清空 50 次记忆）。
+     * 显式会话重置（whispr_stream_reset）与长静音（降噪器内部 1.5 s）
+     * 才会真正 Reset 模型。 */
     whispr_la_reset(s->la);
 }
 
@@ -1122,6 +1123,10 @@ void whispr_stream_reset(whispr_stream_t *s)
     }
     pthread_mutex_lock(&s->lock);
     stream_reset_utterance(s);
+    /* 显式会话重置/暂停恢复：这里才清空降噪器的流式记忆 */
+    if (s->denoiser != NULL) {
+        whispr_denoiser_reset(s->denoiser);
+    }
     if (s->vad.clear != NULL) {
         s->vad.clear(s->vad.ctx);
     }

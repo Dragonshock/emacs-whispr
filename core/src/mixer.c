@@ -263,6 +263,30 @@ static void timeline_append(whispr_mixer_t *m, double start_sec, double end_sec,
 
 /* ============================== 单块处理 ============================== */
 
+/*
+ * V5 软膝点限幅：|x| <= 0.90 严格线性（零失真），超过后平滑压向 0.995 上限。
+ * 旧实现对每样点无条件 tanh(raw)：近讲说话人峰值 0.90 会被压成 tanh(0.90)
+ * = 0.716，产生明显谐波失真（谐波落到 440 Hz 的整数倍上，ASR 也跟着退化）。
+ * 现在只有真正叠声过载（|x| > 0.90，例如两路 0.9 + 0.9）才介入。
+ *   |x| <= 0.90 : y = x
+ *   |x| >  0.90 : y = sign(x) * (0.90 + 0.095 * tanh((|x| - 0.90) / 0.095))
+ * 该函数 C^1 连续，且恒在 (-0.995, 0.995) 内。
+ */
+#define MIXER_SOFT_KNEE   0.90
+#define MIXER_SOFT_WIDTH  0.095
+
+static double mixer_soft_clip(double x)
+{
+    double a = fabs(x);
+    if (a <= MIXER_SOFT_KNEE) {
+        return x;
+    }
+    return copysign(MIXER_SOFT_KNEE
+                    + MIXER_SOFT_WIDTH
+                          * tanh((a - MIXER_SOFT_KNEE) / MIXER_SOFT_WIDTH),
+                    x);
+}
+
 static float block_rms(const float *samples, size_t n)
 {
     if (samples == NULL || n == 0) {
@@ -320,14 +344,15 @@ static void mixer_process_block(whispr_mixer_t *m, const float *mic, size_t fram
     float mic_rms = mic_muted ? 0.0f : block_rms(mic, frames);
     float sys_rms = (has_sys && !sys_muted) ? block_rms(m->sys_block, frames) : 0.0f;
 
-    /* 5) 混音：每路独立增益 -> 相加 -> tanhf 软限幅，恒在 (-1, 1) */
+    /* 5) 混音：每路独立增益 -> 相加 -> 0.90 软膝点限幅，恒在 (-0.995, 0.995) */
     double start_sec = (double)m->total_frames / m->sample_rate;
     double end_sec   = (double)(m->total_frames + frames) / m->sample_rate;
 
     for (size_t i = 0; i < frames; i++) {
         double mic_sample = (mic != NULL && !mic_muted) ? (double)mic[i] : 0.0;
         double sys_sample = (has_sys && !sys_muted) ? (double)m->sys_block[i] : 0.0;
-        double mixed = tanh(m->mic_gain * mic_sample + m->sys_gain * sys_sample);
+        double mixed = mixer_soft_clip(m->mic_gain * mic_sample
+                                       + m->sys_gain * sys_sample);
         if (mixed > 1.0) {
             mixed = 1.0;
         } else if (mixed < -1.0) {
