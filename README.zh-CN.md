@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-> 当前版本 **0.4.0**（V4）：会议双场景（线下圆桌远场 / 线上内录）、两级远场 DSP（100 Hz 高通 + 句级对称高斯均衡）、硬件边沿告警在 mode-line 上的中文徽标（合盖断麦 / 麦克风断流 / 语音突显）、第 4 引擎 `apple`（Apple SpeechAnalyzer，ANE 离线，0 MB 模型）；并保留 V3 的 VAD 侧链降噪、480 ms 流式预览、FireRedASR-2 高精度定稿与停录自动断连。
+> 当前版本 **0.5.0**（V5）：双实例有界记忆流式 GTCRN 降噪、无失真软膝点线性混音、包络保持型 Stage-B 增益与 15–45 Hz 低频高通防误伤检测、会议对话切句画像 + 句内停顿谷 `CAM++` 说话人换轮二次切分、可选 `TEN-VAD`、第 5 离线引擎 `qwen3`（`Qwen3-ASR-0.6B-INT8`）+ Apple `AnalysisContext` 热词与 Whisper 滚动上文、外放通话进程探测驱动的智能 `'auto` 会议场景，以及滑动上下文精修 2.0 与 `M-x whispr-refine-buffer` 一键全文重校。
 
 在 macOS（Apple Silicon）的 GNU Emacs 里**实时**把说话变成文字：麦克风 + 电脑系统音频
 双路采集，停顿自动定稿，中英混说，原声可回听，会议自动归档到本地 SQLite 并可用 AI
@@ -23,8 +23,9 @@ M-x whispr-meeting  →  一边开会一边出现 [00:12:34] [我] ……  →  
 | 会议转写 | `M-x whispr-meeting` 独立 org 缓冲区，`[我]` / `[对方]` 区分，双电平条 |
 | 多说话人 | CAM++ 声纹在线聚类（`[发言人 1]` / `[发言人 2]` …），`C-c C-r` / `M-x whispr-meeting-rename-speaker` 改名并可选注册声纹到 `~/.whispr/voiceprints/` |
 | 原声回放 | 会议段落上 `RET` / `C-c C-o` 从该句秒数回听原声（ffplay 精准跳转） |
-| 四引擎 | FireRedASR-2（V3 推荐：480ms 流式预览 + 中英定稿 + 标点 + 声纹聚类）、SenseVoice（轻量兜底，`whispr-engine` 代码默认）、whisper.cpp（大模型高精度，Metal GPU）、apple（V4：Apple SpeechAnalyzer / SpeechTranscriber 走 ANE，macOS 26+，0 MB 模型，`zh_CN` 精确匹配不落繁体） |
-| V4 双场景与告警 | `M-x whispr-meeting` 零提问开录（场景取 `whispr-meeting-default-scene`，代码默认 `auto` = 跟随 `whispr-meeting-system-audio`）；`C-u M-x whispr-meeting` 翻转本次场景；`M-x whispr-meeting-offline` / `M-x whispr-meeting-online` 显式指定场景；会中 `C-c C-f` 经 `set_options` 热切远场增强（0 ms 生效、不重启设备、不截断 WAV），`C-c C-a` 切换场景；硬件告警在 mode-line 显示 `[REC ⚠️ 合盖断麦]` / `[REC ⚠️ 麦克风断流]` / `[REC ⚠️ 语音突显]`，带 help-echo 排障指引、去重、恢复即还原 |
+| 五引擎 | FireRedASR-2（主力推荐：480ms 流式预览 + 中英定稿 + 标点 + 声纹聚类）、Qwen3-ASR-0.6B-INT8（V5：`qwen3`，离线约快 1.5×、原生热词偏置）、SenseVoice（轻量兜底，`whispr-engine` 代码默认）、whisper.cpp（Metal GPU + V5 滚动尾上文）、apple（V4/V5：Apple SpeechAnalyzer 走 ANE，macOS 26+，0 MB 模型，`AnalysisContext` 热词驻留） |
+| V5 精准度与智能场景 | 双实例有界记忆流式 GTCRN、软膝点线性混音、会议对话切句 + `CAM++` 停顿谷拆轮、可选 `TEN-VAD`、智能 `'auto` 场景自动探测外放通话进程（`whispr-meeting-auto-detect-call-audio`）、滑动上下文精修 2.0（前 8 条只读上下文 + `#+TITLE:`）与 `M-x whispr-refine-buffer` 串行全文重校 |
+| V4 双场景与告警 | `M-x whispr-meeting` 零提问开录（场景取 `whispr-meeting-default-scene`，代码默认 `auto`）；`C-u M-x whispr-meeting` 翻转本次场景；`M-x whispr-meeting-offline` / `M-x whispr-meeting-online` 显式指定场景；会中 `C-c C-f` 经 `set_options` 热切远场增强（0 ms 生效、不重启设备、不截断 WAV），`C-c C-a` 切换场景；硬件告警在 mode-line 显示 `[REC ⚠️ 合盖断麦]` / `[REC ⚠️ 麦克风断流]` / `[REC ⚠️ 语音突显]`，带 help-echo 排障指引、去重、恢复即还原 |
 | V2/V3 增强 | GTCRN 神经降噪（静音跳过推理）、统一热词表文件、实时微批 LLM 纠错（可选，默认关闭）、8 秒软断句 + 12 秒硬上限、停录 60 秒自动断连释放核心内存、`whispr-streaming-preview` 极省内存开关、`unload_models` 卸载模型 |
 | 离线转写 | `M-x whispr-transcribe-file` 把 WAV/MP3/FLAC 转成带时间戳的文字 |
 | 历史库 | Emacs 31 内置 `sqlite3`，WAL + FTS5，`M-x whispr-history` / `M-x whispr-search` |
@@ -70,19 +71,24 @@ bash scripts/fetch-models.sh --streaming     # 480ms 流式 Zipformer 中英预�
 bash scripts/fetch-models.sh --firered       # FireRedASR-2 中英高精度定稿
 bash scripts/fetch-models.sh --punct         # CT-Transformer 中英标点恢复
 bash scripts/fetch-models.sh --speaker       # 3D-Speaker CAM++ 声纹识别
+# V5 可选模型（固定 SHA-256 校验）：
+bash scripts/fetch-models.sh --qwen3         # Qwen3-ASR-0.6B-INT8（第 5 离线引擎）
+bash scripts/fetch-models.sh --ten-vad       # 可选 TEN-VAD（ten-vad.onnx）
 ```
 
 默认落在 `~/.whispr/models/`，可用 `--models-dir` 或 `WHISPR_MODELS_DIR` 改路径；
-国内网络可先 `export HF_ENDPOINT=https://hf-mirror.com`。默认模型与 V2 模型路径：
+国内网络可先 `export HF_ENDPOINT=https://hf-mirror.com`。模型目录布局：
 
 | 路径 | 内容 |
 | --- | --- |
-| `~/.whispr/models/silero_vad.onnx` | Silero VAD |
+| `~/.whispr/models/silero_vad.onnx` | Silero VAD（默认） |
+| `~/.whispr/models/ten-vad.onnx` | 可选 TEN-VAD（`--ten-vad`，`vad_backend: "ten"`） |
 | `~/.whispr/models/sense-voice/` | SenseVoice-Small INT8 |
 | `~/.whispr/models/whisper/ggml-large-v3-turbo-q8_0.bin` / `ggml-tiny.bin` | whisper.cpp 模型（`--whisper` / `--whisper-tiny`） |
 | `~/.whispr/models/denoiser/gtcrn_simple.onnx` | GTCRN 神经降噪（`--denoiser` / `--v2`） |
 | `~/.whispr/models/streaming-zh-en/` | 480ms 流式 Zipformer 中英预览（`--streaming` / `--v2`） |
 | `~/.whispr/models/firered-asr2/` | FireRedASR-2 中英定稿（`--firered` / `--v2`） |
+| `~/.whispr/models/qwen3-asr-0.6b-int8/` | Qwen3-ASR-0.6B-INT8（`--qwen3`） |
 | `~/.whispr/models/punct-zh-en/` | CT-Transformer 中英标点恢复（`--punct` / `--v2`） |
 | `~/.whispr/models/speaker/campplus_zh_en.onnx` | CAM++ 声纹模型（`--speaker` / `--v2`） |
 | `~/.whispr/voiceprints/*.vec` | 通过 `C-c C-r` 注册的说话人声纹（按人名保存） |
@@ -138,15 +144,17 @@ bash scripts/install-helper.sh
              whispr-search
              whispr-export
              whispr-doctor
+             whispr-refine-buffer
              whispr-meeting-rename-speaker)
   :custom
-  ;; —— ASR 引擎：代码兜底默认 "sensevoice"，V3 推荐 "firered" ——
-  (whispr-engine "firered")            ; "sensevoice" / "firered" / "whisper" / "apple"
+  ;; —— ASR 引擎：代码兜底默认 "sensevoice"，主力推荐 "firered" ——
+  (whispr-engine "firered")            ; "sensevoice" / "firered" / "qwen3" / "whisper" / "apple"
   (whispr-meeting-engine "firered")    ; whispr-meeting-create 未显式传 engine 时的默认
   (whispr-language "zh")               ; "zh" / "en" / "auto"
 
-  ;; —— V4：会议场景与远场增强（代码默认都是 auto）——
+  ;; —— V4/V5：智能 `auto` 场景（自动探测活跃外放通话）与远场增强 ——
   (whispr-meeting-default-scene 'auto) ; auto / offline / online
+  (whispr-meeting-auto-detect-call-audio t) ; auto 时探测活跃通话/浏览器外放进程
   (whispr-farfield-agc 'auto)          ; auto / t / nil（会中 C-c C-f 热切）
 
   ;; —— V3 性能与资源控制 ——
@@ -213,6 +221,14 @@ SenseVoice 用无参数 `bash scripts/fetch-models.sh`；三个引擎可以在�
 
 `whispr-llm-api-key` 支持：`nil`（本地 Ollama 不需要）、明文字符串、返回字符串的函数、
 或符号 `auth-source`。仓库和文档里不要放真实 key。
+
+### V5 管线精准度全面升级（0.5.0）
+
+- **双实例有界记忆流式 GTCRN 与无失真软膝点混音**：彻底淘汰逐块无状态离线降噪导致的边界断裂，改用 Ping-Pong 双实例 `OnlineSpeechDenoiser`（96–192 ms 有界记忆，20 ms 实时块与 300 ms 离线块逐比特一致）；混音器在 `|x| ≤ 0.90` 内严格线性无谐波失真、上限平滑收束至 `0.995`；Stage-B 远场均衡改为包络保持型（≤ 6 s 整句恒定增益、> 6 s 按 2.0 s 宏观窗平滑），并检测 15–45 Hz 低频轰鸣，干净桌面录音自动跳过 100 Hz 高通，避免损伤低音男声。
+- **会议对话切句画像与停顿谷 `CAM++` 声纹拆轮**：会议模式采用舒展的对话切句参数（阈值 `0.38`、句末静音 `750 ms`、硬上限 `20 s` / 软切 `12 s` / `320 ms`），配合零堆分配句内停顿谷跟踪（≥ 240 ms）与只读线程安全 `CAM++` 余弦比对（`< 0.38` 即拆轮），单人连讲不被切碎、多人抢话自动拆段。
+- **可选 `TEN-VAD` 与第 5 离线引擎 `Qwen3-ASR-0.6B-INT8`**：经 `scripts/fetch-models.sh --ten-vad` / `--qwen3` 拉取；`qwen3` 原生支持 UTF-8 安全热词偏置；Apple 引擎通过 `AnalysisContext.contextualStrings[.general]` 注入热词并启用 `.lingering` 模型驻留；Whisper 引擎通过 `FINAL` 后置回调维护 ≤ 120 字节滚动尾上文，不被流式 partial 污染。
+- **智能 `'auto` 会议场景**：核心实时枚举活跃外放音频进程（`hello` / `list_devices` 上报 `active_call_audio`），`whispr-meeting-default-scene` 为 `'auto` 且开启 `whispr-meeting-auto-detect-call-audio`（默认 `t`）时，检测到活跃通话/浏览器外放自动进线上会议，否则自动进线下圆桌远场单麦（探测不到时透明回退 V4 语义）。
+- **滑动上下文精修 2.0 与一键全文重校**：实时微批与全文精修自动携带前 8 条已定稿/已精修文本作为只读上下文及 `#+TITLE:` 会议主题；采用原生 `json-parse-buffer` JSON 语法级思考块剥离；新增 `M-x whispr-refine-buffer` 对整篇会议或历史记录串行滑窗重校并原地同步 SQLite + FTS5。
 
 ### V4 双场景、远场 DSP 与硬件告警（0.4.0）
 
@@ -310,6 +326,7 @@ SenseVoice 用无参数 `bash scripts/fetch-models.sh`；三个引擎可以在�
 | `M-x whispr-summary-generate` | 流式生成 AI 纪要（会议纪要 / 要点速览 / 口语润色） |
 | `M-x whispr-summary-abort` | 中断正在进行的流式生成（保留已生成部分） |
 | `M-x whispr-refine-flush` | 立即发送当前积压的实时微批 LLM 纠错（需开启 `whispr-live-refine`） |
+| `M-x whispr-refine-buffer` | 对当前或历史会议缓冲区执行串行滑动上下文全文精修并同步 SQLite + FTS5 |
 | `M-x whispr-export` | 导出当前会议或历史会话为 org / md / txt / srt |
 | `M-x whispr-history` | 列出历史会议 |
 | `M-x whispr-search` | 全库全文检索，`RET` 跳回命中那一句 |
@@ -383,6 +400,8 @@ emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-v3.el \
       -f ert-run-tests-batch-and-exit
 emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-v4.el \
       -f ert-run-tests-batch-and-exit
+emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-v5.el \
+      -f ert-run-tests-batch-and-exit
 
 # 字节编译门禁（零警告）
 emacs --batch -L lisp --eval '(setq byte-compile-error-on-warn t)' \
@@ -410,6 +429,13 @@ bash scripts/gate-v4-farfield.sh --runs 2
   `嗯 / 嗯嗯 / 好的 / 好 / 对 / 啊 / 哦 / 嗯，好的 / 嗯，好的。 / 嗯好的 / 嗯好的。 / 嗯，好吧 / 那个 / 呃` 之一；
 - 一条 **抽吸伪影** = 文本里含子串「嗯，好的」或「嗯好的」（门禁要求为 0）；
 - 每条用例跑两次，上报**最差一次**。
+
+**0.5.0 验收结果（2026-12-19，MacBook Pro M2 Pro / macOS 27.3）**：
+
+- CTest **15/15**（默认与 ASan/UBSan 构建均全绿、零泄漏/UB）、ERT **170/170**（7 个测试文件，`test-whispr-v5.el` 40/40）、GNU Emacs 31.1 `byte-compile-error-on-warn t` 严格字节编译零警告；
+- 未改动版 V4 远场门禁（`scripts/gate-v4-farfield.sh --runs 2`）：**PASS** —— 65 s `true` **7 valid / 0 伪影**、60 s `true` **7/0**、三种 30 s 静音/底噪全部 **0**、`20261215_102114.wav` **58 finals（56 valid）**（高于 55/53 基线）、`20261215_223505.wav` **26/26**；
+- 79.9 分钟真实线下圆桌会议完整离线重转写（`4794.7 s`，`firered + silero + meeting_mode: "offline" + farfield_agc: true`）：耗时 `602.4 s`（**RTF 0.1256**），有效语音覆盖 **1394.9 s → 2128.7 s（+52.6%）**，识别字数 **5,712 → 7,426（+30.0%）**，`< 2.5 s` 碎片占比 **46.0% → 25.6%（-20.4 pp）**，中位句长 **2.69 s → 3.76 s**；随后运行 `M-x whispr-refine-buffer` 2.0（8 条滑动上下文）处理全部 403 段：**51/51 批全部成功、0 失败、60.4 s 修正 40 段**（`HTML5`、`CSS`、`JavaScript`、`IE6`、`GPT`、`Claude`、`Emacs`、`DOM`、`GitHub`、`Gmail`、`TCP/UDP`、`Final Cut`、`LM Studio`、`跨境电商`），SQLite 与 FTS5 原地同步生效；
+- `WhisperCore.app` 0.5.0：`codesign --verify --deep --strict` 通过、`otool -L` / `LC_RPATH` 零构建目录残留、`CFBundleIdentifier` 保持 `com.emacs-whispr.whispercore`（TCC 授权不丢失），`hello` 上报 `version: "0.5.0"`、`qwen3_ready: true`、`ten_vad_ready: true`。
 
 **0.4.0 验收结果（2026-12-17，MacBook Pro M2 Pro / macOS 27.3）**：
 
@@ -462,10 +488,14 @@ code-root/emacs-whispr/
 
 ---
 
-## 十一、V4 已知取舍（0.4.0）
+## 十一、已知取舍（0.4.0 / 0.5.0）
 
-这一版按蓝图把远场召回门禁与工程红线全部跑通（`bash scripts/gate-v4-farfield.sh --runs 2`
-可复现），但有下面几条实测取舍，使用前应当知道：
+V5（`0.5.0`）基于真实远场会议切片对比的实测取舍：
+
+- **`firered` vs `qwen3`（`Qwen3-ASR-0.6B-INT8`）**：`qwen3` 离线速度快约 1.5×（RTF `0.10–0.13` vs `firered` `0.12–0.19`）且英文术语/标点更锐利、支持原生热词偏置，但小参数自回归解码器在远场噪声尾音处偶发域外幻觉。正式会议主力仍推荐 **`firered` + `whispr-refine` 2.0**；需要更快离线速转或热词强偏置听写时可选 `qwen3`。
+- **`silero` vs `ten-vad`**：`ten-vad`（`vad_backend: "ten"`）对轻声更灵敏，在多人密集圆桌对话里更容易连续触发 20 s 硬切并将多位发言人合并进同一段；多人会议建议保持默认的 **`silero`**。
+
+V4（`0.4.0`）远场门禁相关取舍（`bash scripts/gate-v4-farfield.sh --runs 2` 持续守护）：
 
 1. **100 Hz 高通会削掉部分低音男声**：Stage-A 是蓝图钉死的 100 Hz 二阶 Butterworth
    （对 50 Hz 衰减 ≥ 12 dB）。85–110 Hz 的男声基频正好落在过渡带——

@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-> Current version **0.4.0** (V4): dual-scene meetings (offline round-table / online with system audio), two-stage far-field DSP (100 Hz high-pass + utterance-level Gaussian normalization), edge-triggered hardware alerts (clamshell mic cut / zero stream / voice isolation) shown as mode-line badges, the 4th ASR engine `apple` (Apple SpeechAnalyzer on the ANE, macOS 26+, zero MB of ONNX models), plus the V3 VAD side-chain denoiser, 480 ms streaming preview, FireRedASR-2 finalization and idle auto-disconnect.
+> Current version **0.5.0** (V5): ping-pong bounded-memory streaming GTCRN denoiser, lossless soft-knee linear mixer, envelope-preserving Stage-B gain with sub-45 Hz HPF skip guard, meeting conversational segmentation + intra-utterance pause-valley CAM++ speaker turn splitting, optional `TEN-VAD` backend, 5th offline ASR engine `qwen3` (`Qwen3-ASR-0.6B-INT8`) + Apple `AnalysisContext` hotwords & Whisper rolling context, smart `'auto` meeting scene with active call-audio process detection, and sliding-context `whispr-live-refine` 2.0 + `M-x whispr-refine-buffer`.
 
 Real-time speech-to-text and meeting transcription inside GNU Emacs on macOS (Apple Silicon): dual-stream capture (microphone + system audio via Core Audio Process Tap without BlackHole), automatic pause-based finalization, bilingual Chinese-English recognition, per-segment audio playback, local SQLite FTS5 archiving, and streaming AI meeting summaries. Built with a pure C/C++/ObjC core (**zero Python**) and an Emacs Lisp frontend.
 
@@ -21,8 +21,9 @@ M-x whispr-meeting  →  Live transcript [00:12:34] [Me] ...  →  C-c C-g AI su
 | **Meeting Mode** | `M-x whispr-meeting` opens a dedicated `org-mode` buffer with `[Me]` / `[Other]` labels and dual level meters |
 | **Speaker Diarization** | 3D-Speaker CAM++ online cosine clustering (`[发言人 1]` / `[发言人 2]` ...), `C-c C-r` / `M-x whispr-meeting-rename-speaker` to rename and optionally enroll voiceprints to `~/.whispr/voiceprints/` |
 | **Audio Playback** | Press `RET` / `C-c C-o` on any transcript segment to play back from that exact timestamp (`ffplay` seeking, fallback `afplay`) |
-| **Four ASR Engines** | `firered` (V3 recommended: 480 ms streaming preview + FireRedASR-2 zh_en INT8 + CT-Transformer punctuation + CAM++ diarization), `sensevoice` (lightweight fallback, code default for `whispr-engine`), `whisper` (whisper.cpp with Metal GPU), `apple` (V4: Apple SpeechAnalyzer / SpeechTranscriber on the ANE, macOS 26+, 0 MB models, exact `zh_CN` locale match) |
-| **V4 Dual Scene & Alerts** | `M-x whispr-meeting` starts with zero questions (scene from `whispr-meeting-default-scene`, code default `auto` = follow `whispr-meeting-system-audio`), `C-u M-x whispr-meeting` flips offline ↔ online for this session, `M-x whispr-meeting-offline` / `M-x whispr-meeting-online` pick a scene explicitly; `C-c C-f` hot-toggles far-field AGC via `set_options` (0 ms, no device restart, no WAV truncation), `C-c C-a` switches scene; hardware alerts appear as mode-line badges `[REC ⚠️ Clamshell mic cut]` / `[REC ⚠️ Mic stream lost]` / `[REC ⚠️ Voice isolation]` with `help-echo` guidance and recover automatically |
+| **Five ASR Engines** | `firered` (recommended default: 480 ms streaming preview + FireRedASR-2 zh_en INT8 + CT-Transformer punctuation + CAM++ diarization), `qwen3` (V5: `Qwen3-ASR-0.6B-INT8` with native hotwords, ~1.5× faster offline), `sensevoice` (lightweight fallback, code default for `whispr-engine`), `whisper` (whisper.cpp with Metal GPU + V5 rolling context), `apple` (V4/V5: Apple SpeechAnalyzer on ANE, macOS 26+, 0 MB models, `AnalysisContext` hotwords) |
+| **V5 Accuracy & Smart Scene** | Ping-pong bounded-memory online GTCRN, soft-knee linear mixer, meeting conversational segmentation + CAM++ pause-valley turn splitting, optional `TEN-VAD`, smart `'auto` meeting scene via active call-audio process detection (`whispr-meeting-auto-detect-call-audio`), sliding-context `whispr-live-refine` 2.0 (8-turn read-only context + `#+TITLE:`), and `M-x whispr-refine-buffer` serial full-transcript refinement |
+| **V4 Dual Scene & Alerts** | `M-x whispr-meeting` starts with zero questions (`whispr-meeting-default-scene`, default `auto`); `C-u M-x whispr-meeting` flips offline ↔ online for this session, `M-x whispr-meeting-offline` / `M-x whispr-meeting-online` pick a scene explicitly; `C-c C-f` hot-toggles far-field AGC via `set_options` (0 ms, no device restart, no WAV truncation), `C-c C-a` switches scene; hardware alerts appear as mode-line badges `[REC ⚠️ Clamshell mic cut]` / `[REC ⚠️ Mic stream lost]` / `[REC ⚠️ Voice isolation]` with `help-echo` guidance and recover automatically |
 | **V2/V3 Enhancements** | GTCRN neural denoiser VAD sidechain (with silence gating), unified `~/.whispr/hotwords.txt`, optional async micro-batch LLM refinement (`whispr-live-refine`), 8 s soft cutoff + 12 s hard cap, 60 s idle auto-disconnect & memory release, `whispr-streaming-preview` low-RAM toggle, `unload_models` IPC command |
 | **File Transcription** | `M-x whispr-transcribe-file` transcribes local WAV/MP3/FLAC files with timestamps |
 | **History & Search** | Emacs 31 built-in `sqlite3` (WAL + FTS5 trigram), `M-x whispr-history` / `M-x whispr-search` |
@@ -67,18 +68,23 @@ bash scripts/fetch-models.sh --streaming     # 480 ms streaming Zipformer zh-en 
 bash scripts/fetch-models.sh --firered       # FireRedASR-2 zh_en INT8 finalization
 bash scripts/fetch-models.sh --punct         # CT-Transformer zh-en punctuation
 bash scripts/fetch-models.sh --speaker       # 3D-Speaker CAM++ speaker embeddings
+# V5 optional models (SHA-256 verified):
+bash scripts/fetch-models.sh --qwen3         # Qwen3-ASR-0.6B-INT8 (5th offline engine)
+bash scripts/fetch-models.sh --ten-vad       # Optional TEN-VAD backend (ten-vad.onnx)
 ```
 
 Models are stored under `~/.whispr/models/` (override with `--models-dir` or `WHISPR_MODELS_DIR`; set `HF_ENDPOINT=https://hf-mirror.com` if needed). Model layout:
 
 | Path | Purpose |
 | --- | --- |
-| `~/.whispr/models/silero_vad.onnx` | Silero VAD |
+| `~/.whispr/models/silero_vad.onnx` | Silero VAD (default) |
+| `~/.whispr/models/ten-vad.onnx` | Optional TEN-VAD (`--ten-vad`, `vad_backend: "ten"`) |
 | `~/.whispr/models/sense-voice/` | SenseVoice-Small INT8 |
 | `~/.whispr/models/whisper/ggml-large-v3-turbo-q8_0.bin` / `ggml-tiny.bin` | `whisper.cpp` models (`--whisper` / `--whisper-tiny`) |
 | `~/.whispr/models/denoiser/gtcrn_simple.onnx` | GTCRN neural denoiser (`--denoiser` / `--v2`) |
 | `~/.whispr/models/streaming-zh-en/` | 480 ms streaming Zipformer preview (`--streaming` / `--v2`) |
 | `~/.whispr/models/firered-asr2/` | FireRedASR-2 zh_en INT8 (`--firered` / `--v2`) |
+| `~/.whispr/models/qwen3-asr-0.6b-int8/` | Qwen3-ASR-0.6B-INT8 (`--qwen3`) |
 | `~/.whispr/models/punct-zh-en/` | CT-Transformer punctuation (`--punct` / `--v2`) |
 | `~/.whispr/models/speaker/campplus_zh_en.onnx` | CAM++ speaker embedding model (`--speaker` / `--v2`) |
 | `~/.whispr/voiceprints/*.vec` | Enrolled speaker voiceprints saved via `C-c C-r` |
@@ -125,14 +131,16 @@ On the first recording, `WhisperCore` requests microphone access via `AVCaptureD
              whispr-search
              whispr-export
              whispr-doctor
+             whispr-refine-buffer
              whispr-meeting-rename-speaker)
   :custom
-  ;; ASR engine: code fallback is "sensevoice"; V3 recommends "firered"
-  (whispr-engine "firered")            ; "sensevoice" / "firered" / "whisper" / "apple"
+  ;; ASR engine: code fallback is "sensevoice"; recommended default is "firered"
+  (whispr-engine "firered")            ; "sensevoice" / "firered" / "qwen3" / "whisper" / "apple"
   (whispr-meeting-engine "firered")
 
-  ;; V4: meeting scenes and far-field AGC (both code defaults are `auto`)
+  ;; V4/V5: smart `auto` scene (probes active call audio) & far-field AGC
   (whispr-meeting-default-scene 'auto) ; auto / offline / online
+  (whispr-meeting-auto-detect-call-audio t) ; auto probes active call/browser audio processes
   (whispr-farfield-agc 'auto)          ; auto / t / nil
   (whispr-language "zh")               ; "zh" / "en" / "auto"
 
@@ -165,6 +173,14 @@ On the first recording, `WhisperCore` requests microphone access via `AVCaptureD
   (global-set-key (kbd "C-c h") #'whispr-history)
   (global-set-key (kbd "C-c s") #'whispr-search))
 ```
+
+### V5 Pipeline Accuracy Upgrade (`0.5.0`)
+
+- **Ping-Pong Bounded-Memory Online GTCRN & Lossless Mixer**: replaces per-chunk stateless GTCRN resets with dual-instance ping-pong `OnlineSpeechDenoiser` (`96–192 ms` bounded memory, bit-exact invariance across 20 ms live vs 300 ms offline chunks) and a soft-knee linear mixer (`|x| ≤ 0.90` unity linear, `0.995` ceiling). Stage-B far-field normalization preserves speech envelope (constant gain ≤ 6 s, 2.0 s macro-window > 6 s) and skips the 100 Hz HPF automatically when 15–45 Hz rumble energy is absent.
+- **Meeting Conversational Segmentation & CAM++ Turn Splitting**: offline/online meetings use a relaxed conversational VAD profile (`0.38` threshold, `750 ms` min silence, `20 s` max / `12 s` soft break) plus zero-allocation pause-valley tracking (≥ 240 ms) that checks read-only `CAM++` speaker cosine similarity (`< 0.38`) to split multi-speaker turns cleanly without chopping single speakers into fragments.
+- **Optional `TEN-VAD` & 5th Engine `Qwen3-ASR-0.6B-INT8`**: download via `scripts/fetch-models.sh --ten-vad` / `--qwen3`. `qwen3` registers as engine `"qwen3"` with native UTF-8 hotwords support; `apple` forwards hotwords via `AnalysisContext.contextualStrings[.general]` with `.lingering` retention; `whisper` maintains a rolling ≤ 120-byte tail prompt updated strictly after hallucination filtering on `FINAL`.
+- **Smart `'auto` Meeting Scene**: CoreAudio active output-process detection (`active_call_audio` in `hello` / `list_devices`) lets `'auto` pick `'online` when a call/browser audio process is running and `'offline` round-table mode otherwise (falling back transparently to V4 semantics if disabled or unsupported).
+- **Sliding-Context Refinement 2.0 & `M-x whispr-refine-buffer`**: passes up to 8 prior turns as read-only context plus `#+TITLE:`, uses native `json-parse-buffer` JSON-aware think-tag stripping, and provides `M-x whispr-refine-buffer` for serial sliding-context refinement over an entire meeting buffer with in-place SQLite + FTS5 updates.
 
 ### V4 Dual Scene, Far-Field DSP & Hardware Alerts (`0.4.0`)
 
@@ -219,6 +235,7 @@ All user data lives under `~/.whispr/`:
 | `M-x whispr-summary-generate` | Stream AI summary (`meeting` / `brief` / `polish`) |
 | `M-x whispr-summary-abort` | Abort active AI summary stream |
 | `M-x whispr-refine-flush` | Flush queued segments for async LLM refinement |
+| `M-x whispr-refine-buffer` | Run serial sliding-context LLM refinement over the entire meeting buffer (updates buffer & SQLite FTS5) |
 | `M-x whispr-export` | Export current or historical session (`org` / `md` / `txt` / `srt`) |
 | `M-x whispr-history` | Browse past sessions |
 | `M-x whispr-search` | Full-text search across all saved sessions |
@@ -255,6 +272,7 @@ emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-storage-summary.el -f ert
 emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-v2.el -f ert-run-tests-batch-and-exit
 emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-v3.el -f ert-run-tests-batch-and-exit
 emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-v4.el -f ert-run-tests-batch-and-exit
+emacs --batch -L lisp -l ert -l lisp/tests/test-whispr-v5.el -f ert-run-tests-batch-and-exit
 
 # Strict byte-compilation (0 warnings)
 emacs --batch -L lisp --eval '(setq byte-compile-error-on-warn t)' -f batch-byte-compile lisp/*.el
@@ -279,6 +297,13 @@ bash scripts/gate-v4-farfield.sh --runs 2
 - one **valid final** = text length ≥ 4 characters **and** (after trimming) the text is not exactly one of `嗯 / 嗯嗯 / 好的 / 好 / 对 / 啊 / 哦 / 嗯，好的 / 嗯，好的。 / 嗯好的 / 嗯好的。 / 嗯，好吧 / 那个 / 呃`;
 - one **pumping artifact** = text containing the substring `嗯，好的` or `嗯好的` (must be 0);
 - every case runs twice and the **worst run** is reported.
+
+**0.5.0 acceptance results (2026-12-19, MacBook Pro M2 Pro / macOS 27.3)**:
+
+- CTest **15/15** (both default and ASan/UBSan builds, zero leaks/UB), ERT **170/170** across 7 test suites (`test-whispr-v5.el` 40/40), GNU Emacs 31.1 strict byte-compilation (`byte-compile-error-on-warn t`) zero warnings;
+- Unmodified V4 far-field gate (`scripts/gate-v4-farfield.sh --runs 2`): **PASS** — 65 s `true` **7 valid / 0 artifacts**, 60 s `true` **7/0**, all three 30 s silence/noise slices **0**, `20261215_102114.wav` **58 finals (56 valid)** (vs 55/53 baseline), `20261215_223505.wav` **26/26**;
+- Full 79.9-minute real offline roundtable re-transcription (`4794.7 s`, `firered + silero + meeting_mode: "offline" + farfield_agc: true`): elapsed `602.4 s` (**RTF 0.1256**), spoken coverage **1394.9 s → 2128.7 s (+52.6%)**, recognized characters **5,712 → 7,426 (+30.0%)**, `< 2.5 s` fragments **46.0% → 25.6% (-20.4 pp)**, median utterance **2.69 s → 3.76 s**; followed by `M-x whispr-refine-buffer` 2.0 (8-turn sliding context) over all 403 segments: **51/51 batches succeeded, 0 failed, 40 segments corrected in 60.4 s** (`HTML5`, `CSS`, `JavaScript`, `IE6`, `GPT`, `Claude`, `Emacs`, `DOM`, `GitHub`, `Gmail`, `TCP/UDP`, `Final Cut`, `LM Studio`, `跨境电商`) with live SQLite + FTS5 sync;
+- `WhisperCore.app` 0.5.0: `codesign --verify --deep --strict` PASS, `otool -L` / `LC_RPATH` zero build/Toolchain leaks, `CFBundleIdentifier` preserved as `com.emacs-whispr.whispercore` (TCC intact), `hello` reports `version: "0.5.0"`, `qwen3_ready: true`, `ten_vad_ready: true`.
 
 **0.4.0 acceptance results (2026-12-17, MacBook Pro M2 Pro / macOS 27.3)**:
 
@@ -317,11 +342,14 @@ emacs-whispr/
 
 ---
 
-## 9. V4 Known Trade-offs (0.4.0)
+## 9. Known Trade-offs (0.4.0 / 0.5.0)
 
-The far-field recall gate and all engineering red lines pass in this release
-(reproduce with `bash scripts/gate-v4-farfield.sh --runs 2`), but a few measured
-trade-offs are worth knowing before use:
+V5 (`0.5.0`) notes from controlled benchmarks on real far-field meetings:
+
+- **`firered` vs `qwen3` (`Qwen3-ASR-0.6B-INT8`)**: `qwen3` is ~1.5× faster offline (RTF `0.10–0.13` vs `firered` `0.12–0.19`) and emits sharp raw English/tech punctuation with native hotword biasing, but small autoregressive LLM decoders can occasionally hallucinate out-of-domain text on noisy/clipped far-field tails. Keep `firered` + `whispr-refine` 2.0 as the default for important meetings; use `qwen3` when you want faster offline passes or hotword-steered dictation.
+- **`silero` vs `ten-vad`**: `ten-vad` (`vad_backend: "ten"`) is more sensitive to soft speech, which can merge multiple speakers up to the 20 s cap in lively roundtables. Keep `silero` (default) for multi-speaker diarization accuracy.
+
+V4 (`0.4.0`) far-field gate trade-offs (still enforced by `bash scripts/gate-v4-farfield.sh --runs 2`):
 
 1. **The 100 Hz high-pass trims some low male voices.** Stage-A is the 100 Hz
    second-order Butterworth fixed by the blueprint (≥ 12 dB attenuation at 50 Hz).
