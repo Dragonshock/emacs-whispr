@@ -1588,5 +1588,466 @@
                     (regexp-quote "请求 0 / 成功 0 / 修正 0 / 失败 0")
                     report))))))))
 
+;;;; ============================== 7. V5-4b 智能 auto 场景 ==============================
+
+(defmacro whispr-v5b-test--with-meeting-state (&rest body)
+  "隔离会议会话 / 场景 / 自动探测的全局状态后执行 BODY。"
+  (declare (indent 0) (debug t))
+  `(let ((whispr--session nil)
+         (whispr--idle-disconnect-timer nil)
+         (whispr-meeting-default-scene 'auto)
+         (whispr-meeting-system-audio t)
+         (whispr-meeting-auto-detect-call-audio t)
+         (whispr--meeting-auto-intent nil)
+         (whispr--meeting-auto-state nil))
+     ,@body))
+
+(defmacro whispr-v5b-test--with-stub-start (scene-var &rest body)
+  "把会议启动的副作用换成「把场景写进 SCENE-VAR」（不建缓冲区 / 不连 IPC）。"
+  (declare (indent 1) (debug t))
+  `(cl-letf (((symbol-function 'whispr-meeting-create)
+              (lambda (&rest _) (get-buffer-create " *whispr-v5b-meeting*")))
+             ((symbol-function 'pop-to-buffer) (lambda (&rest _) nil))
+             ((symbol-function 'whispr--begin-session)
+              (lambda (_mode _buffer _audio &optional scene)
+                (setq ,scene-var scene)
+                t)))
+     ,@body))
+
+(defmacro whispr-v5b-test--with-connected-ipc (replies &rest body)
+  "把 IPC 伪装成已连通；REPLIES 是 (CMD . PLIST) 的 alist。"
+  (declare (indent 1) (debug t))
+  `(cl-letf (((symbol-function 'whispr-ipc-connected-p) (lambda () t))
+             ((symbol-function 'whispr-ipc-call)
+              (lambda (cmd &optional _params _timeout)
+                (or (cdr (assoc cmd ,replies))
+                    (list :ev "error" :code "unknown_command")))))
+     ,@body))
+
+(defmacro whispr-v5b-test--capturing-messages (&rest body)
+  "执行 BODY，返回期间 `message' 收到的文本列表（按时间顺序）。"
+  (declare (indent 0) (debug t))
+  `(let ((messages nil))
+     (cl-letf (((symbol-function 'message)
+                (lambda (format-string &rest args)
+                  (push (apply #'format format-string args) messages))))
+       ,@body)
+     (nreverse messages)))
+
+;;; ----------------------- (a) resolve-scene 真值表 -----------------------
+
+(ert-deftest whispr-v5b-test-resolve-scene-truth-table ()
+  "三态 `active-call-audio' 全真值表：显式场景恒透传，`auto' 按探测结果切换。"
+  ;; offline / online 恒透传，探测结果完全不影响
+  (dolist (state '(nil unknown active inactive t :false))
+    (let ((whispr-meeting-system-audio t))
+      (should (eq (whispr-meeting--resolve-scene 'offline state) 'offline))
+      (should (eq (whispr-meeting--resolve-scene 'online state) 'online)))
+    (let ((whispr-meeting-system-audio nil))
+      (should (eq (whispr-meeting--resolve-scene 'offline state) 'offline))
+      (should (eq (whispr-meeting--resolve-scene 'online state) 'online))))
+  ;; auto + system_audio 开：探测命中就按探测结果，未命中回退线上
+  (let ((whispr-meeting-system-audio t))
+    (should (eq (whispr-meeting--resolve-scene 'auto 'unknown) 'online))
+    (should (eq (whispr-meeting--resolve-scene 'auto nil) 'online))
+    (should (eq (whispr-meeting--resolve-scene 'auto 'active) 'online))
+    (should (eq (whispr-meeting--resolve-scene 'auto t) 'online))
+    (should (eq (whispr-meeting--resolve-scene 'auto 'inactive) 'offline))
+    (should (eq (whispr-meeting--resolve-scene 'auto :false) 'offline)))
+  ;; auto + system_audio 关：一律线下，探测结果不再参与（用户不要系统内录）
+  (let ((whispr-meeting-system-audio nil))
+    (dolist (state '(nil unknown active inactive t :false))
+      (should (eq (whispr-meeting--resolve-scene 'auto state) 'offline))
+      (should (eq (whispr-meeting--resolve-scene nil state) 'offline))
+      (should (eq (whispr-meeting--resolve-scene 'whatever state) 'offline)))
+    ;; 显式 online 依旧透传（这条由用户明说，不归 auto 管）
+    (should (eq (whispr-meeting--resolve-scene 'online 'inactive) 'online)))
+  ;; 未知的 scene 取值按 auto 处理
+  (let ((whispr-meeting-system-audio t))
+    (should (eq (whispr-meeting--resolve-scene 'whatever 'active) 'online))
+    (should (eq (whispr-meeting--resolve-scene 'whatever 'inactive)
+                'offline))
+    (should (eq (whispr-meeting--resolve-scene 'whatever nil) 'online))))
+
+;;; ----------------------- (b) 已连接时的自动探测 -----------------------
+
+(ert-deftest whispr-v5b-test-probe-active-call-audio-tri-state ()
+  "`whispr--probe-active-call-audio' 的三态与回退顺序。"
+  (whispr-v5b-test--with-meeting-state
+   ;; 关闭自动探测 / 未连通：一律 unknown
+   (let ((whispr-meeting-auto-detect-call-audio nil))
+     (whispr-v5b-test--with-connected-ipc
+         '(("list_devices" . (:ev "devices" :active_call_audio t)))
+       (should (eq (whispr--probe-active-call-audio) 'unknown))))
+   (cl-letf (((symbol-function 'whispr-ipc-connected-p) (lambda () nil))
+             ((symbol-function 'whispr-ipc-call)
+              (lambda (&rest _) (error "不该发请求"))))
+     (should (eq (whispr--probe-active-call-audio) 'unknown)))
+   ;; list_devices 优先
+   (whispr-v5b-test--with-connected-ipc
+       '(("list_devices" . (:ev "devices" :active_call_audio t))
+         ("hello" . (:ev "hello" :active_call_audio nil)))
+     (should (eq (whispr--probe-active-call-audio) 'active)))
+   (whispr-v5b-test--with-connected-ipc
+       '(("list_devices" . (:ev "devices" :active_call_audio nil)))
+     (should (eq (whispr--probe-active-call-audio) 'inactive)))
+   (whispr-v5b-test--with-connected-ipc
+       '(("list_devices" . (:ev "devices" :active_call_audio :false)))
+     (should (eq (whispr--probe-active-call-audio) 'inactive)))
+   ;; list_devices 没有该字段：回退现场 hello（不用陈旧缓存）
+   (let ((hello-calls 0))
+     (cl-letf (((symbol-function 'whispr-ipc-connected-p) (lambda () t))
+               ((symbol-function 'whispr-ipc-call)
+                (lambda (cmd &optional _params _timeout)
+                  (cond
+                   ((equal cmd "list_devices")
+                    (list :ev "devices" :devices nil))
+                   ((equal cmd "hello")
+                    (setq hello-calls (1+ hello-calls))
+                    (list :ev "hello" :active_call_audio :false))
+                   (t (list :ev "error" :code "unknown_command"))))))
+       (should (eq (whispr--probe-active-call-audio) 'inactive))
+       (should (eq (whispr--probe-active-call-audio) 'inactive))
+       ;; 每次探测都重新问 hello：外放进程会随时来去，不拿陈旧回复下判断
+       (should (= hello-calls 2))))
+   ;; 旧版核心：两处都没有该字段 → unknown（回退 V4 语义）
+   (whispr-v5b-test--with-connected-ipc
+       '(("list_devices" . (:ev "devices" :devices nil))
+         ("hello" . (:ev "hello" :version "0.4.0")))
+     (should (eq (whispr--probe-active-call-audio) 'unknown)))))
+
+(ert-deftest whispr-v5b-test-meeting-uses-active-call-audio-when-connected ()
+  "已连通时 `M-x whispr-meeting' / `C-u' 按 `active_call_audio' 自动进场景。"
+  ;; 无活跃外放：默认线下，C-u 翻转成线上
+  (whispr-v5b-test--with-meeting-state
+   (let (captured)
+     (whispr-v5b-test--with-stub-start captured
+       (whispr-v5b-test--with-connected-ipc
+           '(("list_devices" . (:ev "devices" :active_call_audio :false)))
+         (let ((messages (whispr-v5b-test--capturing-messages
+                          (whispr-meeting))))
+           (should (eq captured 'offline))
+           ;; 提示写清探测依据，并保留 V4 的热键提示
+           (should (string-match-p "线下圆桌（远场单麦，自动探测无活跃通话）"
+                                   (car messages)))
+           (should (string-match-p "C-c C-f 远场 / C-c C-a 场景"
+                                   (car messages))))
+         (setq captured nil)
+         (whispr-meeting '(4))
+         (should (eq captured 'online))))))
+  ;; 有活跃外放：默认线上，C-u 翻转成线下
+  (whispr-v5b-test--with-meeting-state
+   (let (captured)
+     (whispr-v5b-test--with-stub-start captured
+       (whispr-v5b-test--with-connected-ipc
+           '(("list_devices" . (:ev "devices" :active_call_audio t)))
+         (let ((messages (whispr-v5b-test--capturing-messages
+                          (whispr-meeting))))
+           (should (eq captured 'online))
+           (should (string-match-p "线上会议（自动探测到活跃通话音频）"
+                                   (car messages))))
+         (setq captured nil)
+         (whispr-meeting '(4))
+         (should (eq captured 'offline))))))
+  ;; 系统内录关着：一律线下，且连探测请求都不发（结果本来就不影响场景）
+  (whispr-v5b-test--with-meeting-state
+   (let ((whispr-meeting-system-audio nil) captured)
+     (whispr-v5b-test--with-stub-start captured
+       (cl-letf (((symbol-function 'whispr-ipc-connected-p) (lambda () t))
+                 ((symbol-function 'whispr-ipc-call)
+                  (lambda (&rest _)
+                    (error "系统内录关着时不该发探测请求"))))
+         (whispr-meeting)
+         (should (eq captured 'offline))
+         (setq captured nil)
+         (whispr-meeting '(4))
+         (should (eq captured 'online))))))
+  ;; 关闭自动探测：完全回到 V4（跟随 system_audio，不碰 IPC）
+  (whispr-v5b-test--with-meeting-state
+   (let ((whispr-meeting-auto-detect-call-audio nil)
+         (whispr-meeting-system-audio t)
+         captured)
+     (whispr-v5b-test--with-stub-start captured
+       (cl-letf (((symbol-function 'whispr-ipc-connected-p) (lambda () t))
+                 ((symbol-function 'whispr-ipc-call)
+                  (lambda (&rest _)
+                    (error "关闭自动探测后不该发探测请求"))))
+         (whispr-meeting)
+         (should (eq captured 'online))
+         (setq captured nil)
+         (whispr-meeting '(4))
+         (should (eq captured 'offline)))))))
+
+;;; ----------------------- (c) 冷启动首次握手后探测 -----------------------
+
+(ert-deftest whispr-v5b-test-cold-start-detects-after-connect ()
+  "冷启动（起初未连接）在 `whispr--meeting-start' 里握手后精准切场。"
+  ;; 核心回报无活跃外放：默认线下，C-u 翻转线上
+  (whispr-v5b-test--with-meeting-state
+   (let ((connected nil) (connect-calls 0) captured)
+     (cl-letf (((symbol-function 'whispr-connect)
+                (lambda (&optional _)
+                  (setq connected t)
+                  (setq connect-calls (1+ connect-calls))
+                  t))
+               ((symbol-function 'whispr-ipc-connected-p)
+                (lambda () connected))
+               ((symbol-function 'whispr-ipc-call)
+                (lambda (cmd &optional _params _timeout)
+                  (cond
+                   ((equal cmd "list_devices")
+                    (list :ev "devices" :active_call_audio :false))
+                   ((equal cmd "hello")
+                    (list :ev "hello" :active_call_audio :false))
+                   (t (list :ev "error" :code "unknown_command"))))))
+       (whispr-v5b-test--with-stub-start captured
+         (let ((noninteractive nil))
+           (let ((messages (whispr-v5b-test--capturing-messages
+                            (whispr-meeting))))
+             (should (eq captured 'offline))
+             (should (= connect-calls 1))
+             (should (string-match-p "自动探测无活跃通话" (car messages))))
+           (setq captured nil connected nil connect-calls 0)
+           (whispr-meeting '(4))
+           (should (eq captured 'online))
+           (should (= connect-calls 1)))))))
+  ;; 核心回报有活跃外放（system_audio 开）：进线上，C-u 翻转线下
+  (whispr-v5b-test--with-meeting-state
+   (let ((connected nil) captured)
+     (cl-letf (((symbol-function 'whispr-connect)
+                (lambda (&optional _) (setq connected t) t))
+               ((symbol-function 'whispr-ipc-connected-p)
+                (lambda () connected))
+               ((symbol-function 'whispr-ipc-call)
+                (lambda (cmd &optional _params _timeout)
+                  (if (equal cmd "list_devices")
+                      (list :ev "devices" :active_call_audio t)
+                    (list :ev "error" :code "unknown_command")))))
+       (whispr-v5b-test--with-stub-start captured
+         (let ((noninteractive nil))
+           (let ((messages (whispr-v5b-test--capturing-messages
+                            (whispr-meeting))))
+             (should (eq captured 'online))
+             (should (string-match-p "自动探测到活跃通话音频"
+                                     (car messages))))
+           (setq captured nil connected nil)
+           (whispr-meeting '(4))
+           (should (eq captured 'offline)))))))
+  ;; 系统内录关着：即使冷启动探测到活跃外放也只进线下（不拉守护进程）
+  (whispr-v5b-test--with-meeting-state
+   (let ((whispr-meeting-system-audio nil) captured)
+     (cl-letf (((symbol-function 'whispr-connect)
+                (lambda (&optional _) (error "不该冷启动连接")))
+               ((symbol-function 'whispr-ipc-connected-p) (lambda () nil))
+               ((symbol-function 'whispr-ipc-call)
+                (lambda (&rest _) (error "不该发探测请求"))))
+       (whispr-v5b-test--with-stub-start captured
+         (let ((noninteractive nil))
+           (whispr-meeting)
+           (should (eq captured 'offline))
+           (setq captured nil)
+           (whispr-meeting '(4))
+           (should (eq captured 'online)))))))
+  ;; 探测未命中（旧版核心）：保持 V4 的 system_audio 语义
+  (whispr-v5b-test--with-meeting-state
+   (let ((whispr-meeting-system-audio t)
+         (connected nil) captured)
+     (cl-letf (((symbol-function 'whispr-connect)
+                (lambda (&optional _) (setq connected t) t))
+               ((symbol-function 'whispr-ipc-connected-p)
+                (lambda () connected))
+               ((symbol-function 'whispr-ipc-call)
+                (lambda (&rest _) (list :ev "devices" :devices nil))))
+       (whispr-v5b-test--with-stub-start captured
+         (let ((noninteractive nil))
+           (whispr-meeting)
+           (should (eq captured 'online)))))))
+  ;; 冷启动握手失败：真走到 whispr-connect、不抛错，按 V4 语义进线上
+  ;; （system_audio 开 → auto 未命中的回退就是线上；真实错误留给 begin-session）
+  (whispr-v5b-test--with-meeting-state
+   (let ((connected nil) (connect-calls 0) captured)
+     (cl-letf (((symbol-function 'whispr-connect)
+                (lambda (&optional _)
+                  (setq connect-calls (1+ connect-calls))
+                  (error "找不到 WhisperCore.app")))
+               ((symbol-function 'whispr-ipc-connected-p)
+                (lambda () connected))
+               ((symbol-function 'whispr-ipc-call)
+                (lambda (&rest _) (list :ev "error" :code "disconnected"))))
+       (whispr-v5b-test--with-stub-start captured
+         (let ((noninteractive nil))
+           (let ((messages (whispr-v5b-test--capturing-messages
+                            (whispr-meeting))))
+             (should (= connect-calls 1))
+             (should (eq captured 'online))
+             ;; 探测失败就不谎报“自动探测命中”
+             (should-not (string-match-p "自动探测" (car messages))))))))))
+
+(ert-deftest whispr-v5b-test-explicit-scene-commands-never-probed ()
+  "`whispr-meeting-online' / `-offline' 绝不被自动探测覆写或拉起守护进程。"
+  (whispr-v5b-test--with-meeting-state
+   (let ((connected nil) (connect-calls 0) captured)
+     (cl-letf (((symbol-function 'whispr-connect)
+                (lambda (&optional _)
+                  (setq connected t)
+                  (setq connect-calls (1+ connect-calls))
+                  t))
+               ((symbol-function 'whispr-ipc-connected-p)
+                (lambda () connected))
+               ;; 探测若真的发生，会给出与显式场景相反的答案
+               ((symbol-function 'whispr-ipc-call)
+                (lambda (&rest _)
+                  (list :ev "devices" :active_call_audio t))))
+       (whispr-v5b-test--with-stub-start captured
+         (let ((noninteractive nil))
+           (whispr-meeting-offline)
+           (should (eq captured 'offline))
+           (should (= connect-calls 0))
+           (setq captured nil)
+           (whispr-meeting-online)
+           (should (eq captured 'online))
+           (should (= connect-calls 0))))))))
+
+;;; ------------- 命令级：nil / 未知默认场景同样是 auto 语义 -------------
+
+(ert-deftest whispr-v5b-test-non-symbol-default-scene-still-probes ()
+  "`whispr-meeting-default-scene' 为 nil 或未知值时同样按 auto 探测。
+
+只认 `'auto' 字面符号会漏掉这些值（`whispr-meeting--resolve-scene' 把它
+们当 auto），于是探测被跳过、静默误进线上模式。
+  * 已连接 + 无活跃外放 → `offline'（不探测的话 system_audio 开就是线上）；
+  * `C-u' 翻转 → `online'（证明 base 真是 offline）；
+  * 冷启动（起初未连接）也会握手后按探测结果切场。"
+  (dolist (config '(nil bogus whatever))
+    (whispr-v5b-test--with-meeting-state
+     (let ((whispr-meeting-default-scene config) captured)
+       (whispr-v5b-test--with-stub-start captured
+         (whispr-v5b-test--with-connected-ipc
+             '(("list_devices" . (:ev "devices" :active_call_audio :false)))
+           (whispr-meeting)
+           (should (eq captured 'offline))
+           (setq captured nil)
+           (whispr-meeting '(4))
+           (should (eq captured 'online))))))
+    ;; 冷启动：intent 必须被种下，握手后按 :false 进 offline
+    (whispr-v5b-test--with-meeting-state
+     (let ((whispr-meeting-default-scene config)
+           (connected nil) (connect-calls 0) captured)
+       (cl-letf (((symbol-function 'whispr-connect)
+                  (lambda (&optional _)
+                    (setq connected t)
+                    (setq connect-calls (1+ connect-calls))
+                    t))
+                 ((symbol-function 'whispr-ipc-connected-p)
+                  (lambda () connected))
+                 ((symbol-function 'whispr-ipc-call)
+                  (lambda (cmd &optional _params _timeout)
+                    (if (equal cmd "list_devices")
+                        (list :ev "devices" :active_call_audio :false)
+                      (list :ev "error" :code "unknown_command")))))
+         (whispr-v5b-test--with-stub-start captured
+           (let ((noninteractive nil))
+             (whispr-meeting)
+             (should (= connect-calls 1))
+             (should (eq captured 'offline))
+             (setq captured nil connected nil connect-calls 0)
+             (whispr-meeting '(4))
+             (should (eq captured 'online))
+             (should (= connect-calls 1)))))))))
+
+;;; ----------------------- (d) 原生 custom-type 与 doctor -----------------------
+
+(ert-deftest whispr-v5b-test-engine-choice-is-native-and-doctor-reports ()
+  "`whispr-meeting-engine' 原生含 qwen3（无临时补丁）且 doctor 展示探测依据。"
+  ;; 原生 custom-type：两处定义一致，且不再有 V5-4a 的运行时补丁
+  (should (member "qwen3"
+                  (whispr-v5-test--custom-choice-values 'whispr-meeting-engine)))
+  (should (member "qwen3"
+                  (whispr-v5-test--custom-choice-values 'whispr-engine)))
+  (should-not (fboundp 'whispr--extend-engine-choices))
+  (should-not (boundp 'whispr--v5-qwen3-choice))
+  (dolist (engine '("sensevoice" "whisper" "firered" "apple"))
+    (should (member engine
+                    (whispr-v5-test--custom-choice-values
+                     'whispr-meeting-engine))))
+  ;; doctor：有 / 无 / 旧版核心 / 未连接 / 关闭自动探测
+  (whispr-v5b-test--with-meeting-state
+   (let ((with-audio (list :ev "hello" :active_call_audio t))
+         (without (list :ev "hello" :active_call_audio nil))
+         (legacy (list :ev "hello" :version "0.4.0")))
+     (let ((text (whispr-doctor--v5-section with-audio)))
+       (should (string-match-p "活跃通话音频" text))
+       (should (string-match-p "自动探测进线上会议" text))
+       (should (string-match-p "自动场景 开" text)))
+     (let ((text (whispr-doctor--v5-section without)))
+       (should (string-match-p "自动探测进线下圆桌" text)))
+     (let ((text (whispr-doctor--v5-section legacy)))
+       (should (string-match-p "旧版核心未上报" text)))
+     (let ((text (whispr-doctor--v5-section nil)))
+       (should (string-match-p "未连接" text)))
+     (let ((whispr-meeting-auto-detect-call-audio nil))
+       (should (string-match-p
+                "自动场景 关"
+                (whispr-doctor--v5-section without))))
+     ;; 完整报告里同样出现（既有 V5 段落不被挤掉）
+     (cl-letf (((symbol-function 'whispr-doctor--helper-status)
+                (lambda () (cons 'socket with-audio)))
+               ((symbol-function 'whispr-ipc-call)
+                (lambda (&rest _) '(:ev "devices" :devices nil)))
+               ((symbol-function 'whispr-ipc-connected-p) (lambda () nil)))
+       (let ((report (whispr-doctor--report)))
+         (should (string-match-p "活跃通话音频" report))
+         (should (string-match-p "自动探测进线上会议" report))
+         (should (string-match-p "Qwen3-ASR-0.6B-INT8" report))
+         (should (string-match-p "TEN-VAD" report)))))))
+
+
+(ert-deftest whispr-v5b-test-doctor-active-call-audio-matched-to-dispatch ()
+  "doctor 的「活跃通话音频」必须与真实调度前提一致，不自相矛盾。"
+  (whispr-v5b-test--with-meeting-state
+   (let ((active (list :ev "hello" :active_call_audio t))
+         (idle (list :ev "hello" :active_call_audio nil)))
+     ;; auto 生效：如实报自动探测落点
+     (let ((text (whispr-doctor--active-call-audio-text active)))
+       (should (string-match-p "有（自动探测进线上会议；自动场景 开）" text))
+       (should-not (string-match-p "线下" text)))
+     (let ((text (whispr-doctor--active-call-audio-text idle)))
+       (should (string-match-p
+                (regexp-quote "无（自动探测进线下圆桌（远场单麦）；自动场景 开）")
+                text)))
+     ;; 开关关：禁止再出现“自动探测进…”，说实话“实际按默认策略进…”
+     (let ((whispr-meeting-auto-detect-call-audio nil))
+       (let ((text (whispr-doctor--active-call-audio-text active)))
+         (should (string-match-p "自动场景 关，实际按默认策略进线上会议" text))
+         (should-not (string-match-p "自动探测" text)))
+       (let ((text (whispr-doctor--active-call-audio-text idle)))
+         (should (string-match-p "自动场景 关，实际按默认策略进线上会议" text))
+         (should-not (string-match-p "自动探测" text))))
+     ;; 系统内录关：实际进线下圆桌，并说明原因
+     (let ((whispr-meeting-system-audio nil))
+       (let ((text (whispr-doctor--active-call-audio-text active)))
+         (should (string-match-p "系统内录关，实际进线下圆桌（远场单麦）" text))
+         (should-not (string-match-p "自动探测" text))))
+     ;; 默认场景被硬定为 offline / online：不走自动探测
+     (let ((whispr-meeting-default-scene 'offline))
+       (dolist (hello (list active idle))
+         (let ((text (whispr-doctor--active-call-audio-text hello)))
+           (should (string-match-p
+                    "默认场景固定为线下圆桌（远场单麦），不走自动探测；实际进线下圆桌（远场单麦）"
+                    text))
+           (should-not (string-match-p "自动探测进" text)))))
+     (let ((whispr-meeting-default-scene 'online))
+       (dolist (hello (list active idle))
+         (let ((text (whispr-doctor--active-call-audio-text hello)))
+           (should (string-match-p
+                    "默认场景固定为线上会议，不走自动探测；实际进线上会议" text))
+           (should-not (string-match-p "自动探测进" text)))))
+     ;; 未连接 / 旧版核心不谎报
+     (should (equal (whispr-doctor--active-call-audio-text nil) "未连接"))
+     (should (string-match-p
+              "未知（旧版核心未上报）"
+              (whispr-doctor--active-call-audio-text
+               (list :ev "hello" :version "0.4.0")))))))
+
 (provide 'test-whispr-v5)
 ;;; test-whispr-v5.el ends here

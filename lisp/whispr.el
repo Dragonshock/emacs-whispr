@@ -43,27 +43,18 @@
                  (const :tag "Qwen3-ASR-0.6B-INT8（V5 第 5 引擎）" "qwen3"))
   :group 'whispr)
 
-(defconst whispr--v5-qwen3-choice
-  '(const :tag "Qwen3-ASR-0.6B-INT8（V5 第 5 引擎）" "qwen3")
-  "V5 新增的第 5 引擎在 Customize `choice' 枚举里的条目。")
+(defcustom whispr-meeting-auto-detect-call-audio t
+  "`whispr-meeting-default-scene' 为 `auto' 时是否自动探测活跃外放通话。
 
-(defun whispr--extend-engine-choices ()
-  "把 `qwen3' 补进 `whispr-engine' / `whispr-meeting-engine' 的 choice 枚举。
+开启时（默认）`M-x whispr-meeting' 会先问核心 `active_call_audio'：
+检测到活跃的通话 / 浏览器外放音频就进 `online' 双轨混音，没有就进
+`offline' 线下圆桌远场单麦 —— 不再默认误进线上模式而关掉远场增强。
 
-`whispr-meeting-engine' 定义在 `whispr-meeting'（V5-4a 的文件边界禁止改
-动），因此这里在加载后幂等地补齐它的 Customize 类型；默认值与前四个
-引擎选项一字不变，纯增量。"
-  (dolist (symbol '(whispr-engine whispr-meeting-engine))
-    (let* ((type (get symbol 'custom-type))
-           (choices (and (listp type) (eq (car type) 'choice) (cdr type)))
-           (values (delq nil (mapcar (lambda (entry)
-                                       (and (listp entry) (car (last entry))))
-                                     choices))))
-      (when (and choices (not (member "qwen3" values)))
-        (put symbol 'custom-type
-             (append type (list whispr--v5-qwen3-choice)))))))
-
-(whispr--extend-engine-choices)
+关闭时完全回到 V4 行为：只看 `whispr-meeting-system-audio'。探测不到
+（未连通核心、batch / 离线 ERT、或旧版核心没有该字段）时同样回退 V4
+语义，所以纯离线单元测试与旧核心的行为一个字都不变。"
+  :type 'boolean
+  :group 'whispr)
 
 (defcustom whispr-farfield-agc 'auto
   "会议远场增强（两级 DSP）的缺省开关，V4 起会中可用 C-c C-f 热切换。
@@ -302,6 +293,49 @@ TRANSPORT 为 nil 时用 `whispr-ipc-transport'；不过非交互（`emacs
            (if (and noninteractive (not (whispr-ipc-helper-running-p)))
                'stdio
              whispr-ipc-transport)))))
+
+(defun whispr-ipc-hello-info ()
+  "现场向核心要一次 `hello' 并返回回复；未连接 / 失败时返回 nil。
+
+用于旧版核心（`list_devices' 没带 `:active_call_audio' 字段时）的回退
+探测：每次都重新问，不用缓存 —— 外放通话进程会随时来去，陈旧回复
+比多一次往返代价高。任何失败都只返回 nil，绝不抛错 —— 调用方是启动
+路径上的场景探测。"
+  (when (whispr-ipc-connected-p)
+    (let ((reply (condition-case nil
+                     (whispr-ipc-call "hello" nil 2.0)
+                   (error nil))))
+      (and (listp reply) (equal (plist-get reply :ev) "hello") reply))))
+
+(defun whispr--probe-active-call-audio ()
+  "探测核心当前是否有活跃的外放通话音频。
+
+返回三态：`active'（有） / `inactive'（无） / `unknown'（未探测到）。
+`unknown' 包括：`whispr-meeting-auto-detect-call-audio' 关闭、未连通
+核心、旧版核心没有 `:active_call_audio' 字段 —— 调用方一律回退到 V4
+的 `whispr-meeting-system-audio' 语义。
+
+优先读 `list_devices' 的实时回复（进程起来 / 退出后它就是最新的），
+失败或不含该字段时现场再问一次 `hello'。任何 IPC 失败都不抛错。"
+  (cond
+   ((not whispr-meeting-auto-detect-call-audio) 'unknown)
+   ((not (whispr-ipc-connected-p)) 'unknown)
+   (t
+    (let* ((reply (condition-case nil
+                      (whispr-ipc-call "list_devices" nil 2.0)
+                    (error nil)))
+           (source (if (and (listp reply)
+                            (plist-member reply :active_call_audio))
+                       reply
+                     (whispr-ipc-hello-info))))
+      (cond
+       ((not (and (listp source)
+                  (plist-member source :active_call_audio)))
+        'unknown)
+       ((let ((value (plist-get source :active_call_audio)))
+          (and value (not (eq value :false))))
+        'active)
+       (t 'inactive))))))
 
 (defun whispr--hotword-params ()
   "构造热词相关参数：合并后的 `:hotwords' 向量与可读的 `:hotwords_file'。"
@@ -594,18 +628,52 @@ resume 实现：静音麦克风时对方的声音与主时钟都要继续。"
                            (whispr--next-audio-path 'dictation))
     (message "whispr：开始听写 —— 停顿会自动定稿；再执行一次或 M-x whispr-stop 结束"))))
 
+(defvar whispr--meeting-auto-intent nil
+  "`whispr-meeting' 留给 `whispr--meeting-start' 的自动探测意图。
+
+`auto' = 握手后按核心回报的 `active_call_audio' 推导场景；`flip' =
+同样推导但翻转一次（`C-u M-x whispr-meeting'）；nil = 不需要探测。
+用动态变量而不是函数参数，是为了让 `whispr--meeting-start' 保持
+`(SCENE)' 单参数签名（V4 既有单测的 stub 契约）。")
+
+(defvar whispr--meeting-auto-state nil
+  "本次启动时自动探测命中的状态（`active' / `inactive' / nil 未命中）。
+
+只用于启动提示写清「凭什么判定场景」，不参与任何会话参数。")
+
+(defun whispr--meeting-auto-effective-p ()
+  "当前配置下 `auto' 场景是否真的会走外放通话自动探测。
+
+三个前提缺一不可，且必须与 `whispr-meeting--resolve-scene' 的 auto 语义
+逐个对齐（`whispr-doctor' 也复用这一份计算）：
+  1. 默认场景不是硬定的 `offline' / `online'（nil / 任何未知值都是 auto）；
+  2. 用户要系统内录（`whispr-meeting-system-audio'）；
+  3. 自动探测开关开着（`whispr-meeting-auto-detect-call-audio'）。"
+  (and (not (memq whispr-meeting-default-scene '(offline online)))
+       whispr-meeting-system-audio
+       whispr-meeting-auto-detect-call-audio))
+
 ;;;###autoload
 (defun whispr-meeting (&optional flip)
   "新建会议缓冲区并开始实时转写（**零提问**，按下即开录）。
 
 缺省场景取 `whispr-meeting-default-scene'：
-  * `auto'（代码默认）跟随 `whispr-meeting-system-audio' —— 与 V3 完全一致；
+  * `auto'（代码默认）—— V5 起先问核心 `active_call_audio'：有活跃外放
+    通话 / 浏览器音频则进 `online'，没有则自动进 `offline' 线下圆桌远场
+    单麦；探测不到时回退到旧的 `whispr-meeting-system-audio' 语义（与
+    V4 / V3 完全一致）；
   * `offline' 线下圆桌远场（单麦直录、硬短路系统内录）；
   * `online' 线上会议（可选系统内录 + 双轨混音）。
 
+自动探测可用 `whispr-meeting-auto-detect-call-audio' 关掉（关闭后行为
+与 V4 一字不差）。已连通核心时立刻探测；冷启动（刚启动 Emacs、还没
+连接 Helper）则把意图记进 `whispr--meeting-auto-intent'，由
+`whispr--meeting-start' 在握手后重新判定。
+
 FLIP 非 nil（`C-u M-x whispr-meeting'）时**翻转本次场景**：
 `offline' ↔ `online'，仍然零提问、不改用户配置。两条显式命令
-`whispr-meeting-offline' / `whispr-meeting-online' 等价于直接指定场景。
+`whispr-meeting-offline' / `whispr-meeting-online' 等价于直接指定场景，
+不做自动探测。
 
 缓冲区自带 `#+TITLE:' / `#+ENGINE:' / `#+AUDIO:' 元信息头、
 `* 转写正文' 与 `* AI 会议纪要'；原声默认写到
@@ -615,25 +683,71 @@ C-c C-m 麦克风静音、C-c C-y 电脑系统音频静音、C-c C-s 停止、
 C-c C-f 远场增强热开关、C-c C-a 切换场景、RET / C-c C-o 回放该句原声、
 C-c C-g 生成 AI 纪要、C-c C-e 导出、C-c C-h 打开历史库。"
   (interactive "P")
-  (let* ((base (whispr-meeting--resolve-scene whispr-meeting-default-scene))
+  (let* ((auto-effective (whispr--meeting-auto-effective-p))
+         ;; 智能 `auto'：已连通核心时立刻看外放通话；没连通就留给
+         ;; `whispr--meeting-start' 在握手后判。系统内录关着 / 默认场景
+         ;; 硬定 / 探测开关关闭时探测结果都不影响场景，所以连探测都不发。
+         (detected (and auto-effective
+                        (whispr--probe-active-call-audio)))
+         (known (and (memq detected '(active inactive)) detected))
+         (base (whispr-meeting--resolve-scene whispr-meeting-default-scene
+                                             known))
          (scene (if flip
                     (if (eq base 'online) 'offline 'online)
-                  base)))
+                  base))
+         ;; 动态变量而不是多传一个参数：`whispr--meeting-start' 必须保持
+         ;; 单参数签名（V4 既有单测的 stub 契约）。
+         (whispr--meeting-auto-state known)
+         (whispr--meeting-auto-intent
+          (and auto-effective
+               (not known)
+               (if flip 'flip 'auto))))
     (whispr--meeting-start scene)))
 
+(defun whispr--meeting-scene-name (scene &optional auto-state)
+  "启动提示里的场景名；SCENE 由 AUTO-STATE 自动探测命中时带上依据。"
+  (if (eq scene 'offline)
+      (if (eq auto-state 'inactive)
+          "线下圆桌（远场单麦，自动探测无活跃通话）"
+        "线下圆桌（远场单麦）")
+    (if (eq auto-state 'active)
+        "线上会议（自动探测到活跃通话音频）"
+      "线上会议")))
+
 (defun whispr--meeting-start (&optional scene)
-  "以 SCENE（`offline' / `online'）开始一场会议；SCENE 为 nil 时按缺省值。"
+  "以 SCENE（`offline' / `online'）开始一场会议；SCENE 为 nil 时按缺省值。
+
+`whispr--meeting-auto-intent' 非空（冷启动：`whispr-meeting' 时还没
+连上核心）且 `whispr-meeting-auto-detect-call-audio' 为真时，先握手再
+按核心回报的 `active_call_audio' 重新推导场景（`flip' 时翻转）。
+
+batch（ERT / 脚本）不走这条自动握手：调试无界面会话里静默拉起
+`WhisperCore` 既无用又会把离线测试变成联网测试；连接仍由
+`whispr--begin-session' 照旧负责。"
   (when (whispr--session-active-p)
     (user-error "whispr：已有转写在进行中，先 M-x whispr-stop"))
-  (let* ((scene (or scene
-                    (whispr-meeting--resolve-scene whispr-meeting-default-scene)))
-         (audio (whispr--next-audio-path 'meeting))
-         (buffer (whispr-meeting-create whispr-engine audio whispr-language))
-         (scene-name (if (eq scene 'offline) "线下圆桌（远场单麦）" "线上会议")))
-    (pop-to-buffer buffer)
-    (whispr--begin-session 'meeting buffer audio scene)
-    (message "whispr：%s转写已开始（C-c C-f 远场 / C-c C-a 场景 / C-c C-p 暂停 / C-c C-s 停止）"
-             scene-name)))
+  (let* ((auto-state whispr--meeting-auto-state)
+         (flip (eq whispr--meeting-auto-intent 'flip))
+         (scene (or scene
+                    (whispr-meeting--resolve-scene whispr-meeting-default-scene))))
+    (when (and whispr--meeting-auto-intent
+               whispr-meeting-auto-detect-call-audio
+               (not noninteractive))
+      (condition-case nil (whispr-connect) (error nil))
+      (let ((state (whispr--probe-active-call-audio)))
+        (when (memq state '(active inactive))
+          (setq auto-state state)
+          (let ((resolved (whispr-meeting--resolve-scene
+                           whispr-meeting-default-scene state)))
+            (setq scene (if flip
+                            (if (eq resolved 'online) 'offline 'online)
+                          resolved))))))
+    (let* ((audio (whispr--next-audio-path 'meeting))
+           (buffer (whispr-meeting-create whispr-engine audio whispr-language)))
+      (pop-to-buffer buffer)
+      (whispr--begin-session 'meeting buffer audio scene)
+      (message "whispr：%s转写已开始（C-c C-f 远场 / C-c C-a 场景 / C-c C-p 暂停 / C-c C-s 停止）"
+               (whispr--meeting-scene-name scene auto-state)))))
 
 ;;;###autoload
 (defun whispr-toggle-farfield (&optional state)
@@ -1173,12 +1287,53 @@ realtime_safe_sink_node / apple_speech_ready / apple_speech）。"
         (insert "        （或菜单栏控制中心 > 麦克风 > 取消「语音突显」）。\n"))
       (buffer-string))))
 
+(defun whispr-doctor--active-call-audio-text (&optional hello)
+  "渲染「活跃通话音频」诊断行（探测值 + 实际落点 + 未触发原因）。
+
+HELLO 为 nil 表示未连接；缺 `:active_call_audio' 字段表示旧版核心。
+自动探测的前提与实际调度共用 `whispr--meeting-auto-effective-p' 与
+`whispr-meeting--resolve-scene'，绝不出现「自动探测进线上 / 自动场景关」
+这类自相矛盾的提示。"
+  (let* ((has (and hello (plist-member hello :active_call_audio)))
+         (value (and has (plist-get hello :active_call_audio)))
+         (active (and has value (not (eq value :false))))
+         (auto-effective (whispr--meeting-auto-effective-p))
+         (scene (whispr-meeting--resolve-scene
+                 whispr-meeting-default-scene
+                 (and auto-effective (if active 'active 'inactive))))
+         (scene-name (if (eq scene 'online)
+                         "线上会议"
+                       "线下圆桌（远场单麦）"))
+         (fixed-name (pcase whispr-meeting-default-scene
+                       ('offline "线下圆桌（远场单麦）")
+                       ('online "线上会议")
+                       (_ nil))))
+    (cond
+     ((null hello) "未连接")
+     ((not has) "未知（旧版核心未上报）")
+     (t
+      (format "%s（%s）"
+              (if active "有" "无")
+              (cond
+               (auto-effective
+                (format "自动探测进%s；自动场景 开" scene-name))
+               ;; 默认场景被硬定为 offline / online：不走自动探测
+               (fixed-name
+                (format "默认场景固定为%s，不走自动探测；实际进%s"
+                        fixed-name scene-name))
+               ;; auto 语义下唯一剩下的未触发原因是系统内录关
+               ((not whispr-meeting-system-audio)
+                (format "系统内录关，实际进%s" scene-name))
+               (t
+                (format "自动场景 关，实际按默认策略进%s" scene-name))))))))
+
 (defun whispr-doctor--v5-section (&optional hello)
   "返回「V5 滑动上下文精修与 VAD」诊断段。
 
 HELLO 是核心 hello 回复（nil 表示没连上）：`qwen3_ready' /
-`ten_vad_ready' 是 V5 核心的增量上报；精修统计来自
-`whispr-refine-stats'（请求 / 成功 / 修正 / 失败 / 最近错误）。"
+`ten_vad_ready' 是 V5 核心的增量上报，`active_call_audio' 是智能
+`auto' 场景的依据；精修统计来自 `whispr-refine-stats'（请求 / 成功 /
+修正 / 失败 / 最近错误）。"
   (let* ((qwen3 (and hello (plist-get hello :qwen3_ready)))
          (ten-vad (and hello (plist-get hello :ten_vad_ready)))
          (stats (whispr-refine-stats))
@@ -1197,6 +1352,12 @@ HELLO 是核心 hello 回复（nil 表示没连上）：`qwen3_ready' /
                        ((null hello) "未连接")
                        (ten-vad "就绪（ten-vad.onnx 可选后端已就绪）")
                        (t "未启用（可选：scripts/fetch-models.sh --ten-vad）"))))
+      ;; V5-4b：智能 `auto' 场景的探测依据（外放通话进程）与实际落点。
+      ;; 文本由 `whispr-doctor--active-call-audio-text' 统一计算，与真实
+      ;; 调度逻辑（开关 / 默认场景 / 系统内录 / resolve-scene）严格一致。
+      (insert (format "  %-24s: %s\n"
+                      "活跃通话音频"
+                      (whispr-doctor--active-call-audio-text hello)))
       (insert (format "  %-24s: 请求 %d / 成功 %d / 修正 %d / 失败 %d%s\n"
                       "精修统计"
                       (or (plist-get stats :requests) 0)

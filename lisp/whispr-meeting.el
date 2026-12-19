@@ -49,7 +49,8 @@
   :type '(choice (const :tag "SenseVoice" "sensevoice")
                  (const :tag "Whisper" "whisper")
                  (const :tag "FireRedASR-2 + 480ms 流式预览（V2 推荐）" "firered")
-                 (const :tag "Apple SpeechAnalyzer（ANE，macOS 26+，零模型）" "apple"))
+                 (const :tag "Apple SpeechAnalyzer（ANE，macOS 26+，零模型）" "apple")
+                 (const :tag "Qwen3-ASR-0.6B-INT8（V5 第 5 引擎）" "qwen3"))
   :group 'whispr-meeting)
 
 (defcustom whispr-meeting-default-scene 'auto
@@ -57,8 +58,12 @@
 
 `offline' 线下圆桌远场（单麦直录、硬短路系统内录，无菜单栏紫点）；
 `online' 线上会议（可选系统音频内录与双轨混音）；
-`auto' 跟随旧版 `whispr-meeting-system-audio'：开启则 `online'，否则
-`offline'。
+`auto' V5 起先看核心回报的活跃外放通话音频（`active_call_audio'）：
+有活跃通话 / 浏览器外放就进 `online'，没有就自动进 `offline' 线下圆桌
+远场单麦（不再默认误进线上模式关掉远场增强）。探测不到（未连通核心、
+关掉了 `whispr-meeting-auto-detect-call-audio'、或旧版核心没有这个字段）
+时回退到 V4 语义：跟随 `whispr-meeting-system-audio'，开启则 `online'，
+否则 `offline'。
 
 代码默认值就是 `auto'（而不是蓝图里描述的 `offline'），因为这是 100%
 向后兼容的选项：既有用户的 `whispr-meeting-system-audio' 配置与既有
@@ -168,16 +173,32 @@ C-c C-k 中断流式生成、C-c C-e 导出、C-c C-h 打开历史库、RET / C-
 
 ;;;; ------------------------------ 会议场景 ------------------------------
 
-(defun whispr-meeting--resolve-scene (scene)
+(defun whispr-meeting--resolve-scene (scene &optional active-call-audio)
   "把 SCENE（`auto' / `offline' / `online'）解析成实际场景。
 
-返回 `offline' 或 `online'。`auto'（以及任何未知值）跟随旧版
-`whispr-meeting-system-audio'：开启则线上，否则线下 —— 这就是 V3 行为，
-所以把默认值设为 `auto' 不会改变任何现有用户的行为。"
+返回 `offline' 或 `online'。`offline' / `online' 恒透传。
+
+`auto'（以及任何未知值）在 V5 起参考 ACTIVE-CALL-AUDIO —— 核心回报的
+活跃外放通话探测结果（三态）：
+  * `whispr-meeting-system-audio' 为 nil —— 用户不要系统内录，一律
+    `offline'（探测结果不再参与）；
+  * `active' / t         —— 检测到活跃通话 / 浏览器外放音频，进 `online'；
+  * `inactive' / `:false' —— 没有活跃外放进程，进 `offline' 线下圆桌
+    远场单麦（自动关掉系统内录，不再误进线上模式）；
+  * nil / `unknown'      —— 未探测（未连通守护进程、关掉了自动探测、或
+    旧版核心没有这个字段），回退到线上 —— 这就是 V3 / V4 行为（系统
+    内录开着就是线上），所以把默认值设为 `auto' 既不会改变现有用户的
+    行为，也不改动既有 V4 单测的语义。"
   (pcase scene
     ('offline 'offline)
     ('online 'online)
-    (_ (if whispr-meeting-system-audio 'online 'offline))))
+    (_ (cond
+        ;; 用户关了系统内录：不论探测结果如何都是线下（远场单麦）
+        ((not whispr-meeting-system-audio) 'offline)
+        ((or (eq active-call-audio 'inactive)
+             (eq active-call-audio :false))
+         'offline)
+        (t 'online)))))
 
 (defun whispr-meeting--start-with-autoload (scene)
   "调用 whispr.el 里的会议启动器；被 autoload 单独加载时先 require。"
